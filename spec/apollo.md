@@ -90,9 +90,14 @@ OAuth 交换码，Google Sheets 连接，SSO 授权码），`consume(self, now)`
 **陈述**：每个账户有一个只增不减的认证版本。会话与子系统令牌都记录签发时的版本；
 只有与当前版本相等时才有效。
 
-**哪些事件让版本前进**（与 Go 版一致，另加删除账户）：
-带“所有设备退出”的改密（`PasswordChanged { sign_out_everywhere: true }`）、全局登出（`SessionsRevoked`）、
-删除账户（`Closed`）。普通改密、哈希升级、增删 Passkey 或第三方身份不让版本前进。
+**哪些事件让版本前进**：
+
+- 由用户选择：改密、删除 Passkey、解绑第三方身份。三者都带 `sign_out_everywhere`，
+  用户勾选“让其他设备退出”时版本前进，否则不变。
+- 总是前进：全局登出（`SessionsRevoked`）、删除账户（`Closed`）。
+- 从不前进：哈希升级、绑定 Passkey 或第三方身份、记录 Passkey 断言。
+
+版本前进后，外壳立即为发起操作的当前设备签发新令牌：退出的是“其他设备”，当前设备不掉线。
 
 **为什么**：用户说“让所有设备退出”时，系统必须真的做到，而不是等令牌自然过期。
 
@@ -102,8 +107,7 @@ OAuth 交换码，Google Sheets 连接，SSO 授权码），`consume(self, now)`
 **测试**：`inv06_auth_version_invalidates_old_sessions`（版本从不后退；前进当且仅当事件要求；之后旧版本被拒绝）、
 `inv06_grants_die_with_their_auth_version`。
 
-**待议**：删除 Passkey 或解绑身份是否也应让旧会话失效？更安全，但会让用户在自己的设备上掉线。
-当前从 Go 版行为，留作产品决定。
+**决定**（2026-12-19，Jian）：删除 Passkey 与解绑身份是否让其他设备退出，交给用户选择。
 
 ## INV-07 邮箱明文只出现在内存中
 

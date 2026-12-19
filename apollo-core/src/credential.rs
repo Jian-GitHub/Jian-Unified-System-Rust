@@ -162,8 +162,10 @@ pub enum CredentialCommand {
         id: CredentialId,
         sign_count: u32,
     },
+    /// 删除或解绑时，用户可以选择是否同时让其他设备退出（INV-06）。
     RemovePasskey {
         id: CredentialId,
+        sign_out_everywhere: bool,
     },
     LinkIdentity {
         provider: Provider,
@@ -171,6 +173,7 @@ pub enum CredentialCommand {
     },
     UnlinkIdentity {
         provider: Provider,
+        sign_out_everywhere: bool,
     },
     RevokeAllSessions,
     Close {
@@ -202,6 +205,7 @@ pub enum CredentialEvent {
     },
     PasskeyRemoved {
         id: CredentialId,
+        sign_out_everywhere: bool,
     },
     IdentityLinked {
         provider: Provider,
@@ -209,6 +213,7 @@ pub enum CredentialEvent {
     },
     IdentityUnlinked {
         provider: Provider,
+        sign_out_everywhere: bool,
     },
     SessionsRevoked,
     Closed,
@@ -216,16 +221,22 @@ pub enum CredentialEvent {
 
 impl CredentialEvent {
     /// 这个事件是否让此前签发的全部会话与令牌失效（INV-06）。
-    /// 与 Go 版一致：带“所有设备退出”的改密、全局登出；另加删除账户。
+    /// 改密、删除 Passkey、解绑身份由用户选择是否“让其他设备退出”；全局登出与删除账户总是失效。
+    /// 版本前进后，外壳为发起操作的当前设备重新签发令牌，所以“其他设备”退出，当前设备不掉线。
     pub fn bumps_auth_version(&self) -> bool {
-        matches!(
-            self,
+        match self {
             Self::PasswordChanged {
-                sign_out_everywhere: true,
-                ..
-            } | Self::SessionsRevoked
-                | Self::Closed
-        )
+                sign_out_everywhere, ..
+            }
+            | Self::PasskeyRemoved {
+                sign_out_everywhere, ..
+            }
+            | Self::IdentityUnlinked {
+                sign_out_everywhere, ..
+            } => *sign_out_everywhere,
+            Self::SessionsRevoked | Self::Closed => true,
+            _ => false,
+        }
     }
 }
 
@@ -320,12 +331,18 @@ fn decide_open(state: &CredentialSet, cmd: CredentialCommand) -> Result<Credenti
             let sign_count = current.sign_count.advance(sign_count)?;
             Ok(Ev::PasskeyAsserted { id, sign_count })
         }
-        C::RemovePasskey { id } => {
+        C::RemovePasskey {
+            id,
+            sign_out_everywhere,
+        } => {
             if !state.passkeys.contains_key(&id) {
                 return Err(E::PasskeyNotFound);
             }
             state.ensure_not_last()?;
-            Ok(Ev::PasskeyRemoved { id })
+            Ok(Ev::PasskeyRemoved {
+                id,
+                sign_out_everywhere,
+            })
         }
         C::LinkIdentity { provider, subject } => {
             if state.identities.contains_key(&provider) {
@@ -333,12 +350,18 @@ fn decide_open(state: &CredentialSet, cmd: CredentialCommand) -> Result<Credenti
             }
             Ok(Ev::IdentityLinked { provider, subject })
         }
-        C::UnlinkIdentity { provider } => {
+        C::UnlinkIdentity {
+            provider,
+            sign_out_everywhere,
+        } => {
             if !state.identities.contains_key(&provider) {
                 return Err(E::ProviderNotLinked(provider));
             }
             state.ensure_not_last()?;
-            Ok(Ev::IdentityUnlinked { provider })
+            Ok(Ev::IdentityUnlinked {
+                provider,
+                sign_out_everywhere,
+            })
         }
         C::RevokeAllSessions => Ok(Ev::SessionsRevoked),
         C::Close { old, confirmed: _ } => {
@@ -407,13 +430,13 @@ pub fn evolve(mut state: CredentialSet, event: &CredentialEvent) -> CredentialSe
                 passkey.sign_count = *sign_count;
             }
         }
-        Ev::PasskeyRemoved { id } => {
+        Ev::PasskeyRemoved { id, .. } => {
             state.passkeys.remove(id);
         }
         Ev::IdentityLinked { provider, subject } => {
             state.identities.insert(*provider, subject.clone());
         }
-        Ev::IdentityUnlinked { provider } => {
+        Ev::IdentityUnlinked { provider, .. } => {
             state.identities.remove(provider);
         }
         Ev::SessionsRevoked => {}
@@ -464,6 +487,7 @@ mod tests {
         });
         let cmd = CredentialCommand::RemovePasskey {
             id: CredentialId::new(vec![1]).unwrap(),
+            sign_out_everywhere: false,
         };
         assert_eq!(given(&[opened], cmd), Err(CredentialError::LastCredential));
     }
@@ -482,12 +506,21 @@ mod tests {
         ];
         let cmd = CredentialCommand::UnlinkIdentity {
             provider: Provider::GitHub,
+            sign_out_everywhere: true,
         };
+        let event = given(&history, cmd).unwrap();
         assert_eq!(
-            given(&history, cmd),
-            Ok(CredentialEvent::IdentityUnlinked {
-                provider: Provider::GitHub
-            })
+            event,
+            CredentialEvent::IdentityUnlinked {
+                provider: Provider::GitHub,
+                sign_out_everywhere: true,
+            }
+        );
+        let before = CredentialSet::replay(&history);
+        let after = evolve(before.clone(), &event);
+        assert!(
+            !after.accepts(before.auth_version()),
+            "选择了登出其他设备，旧会话必须失效"
         );
     }
 
@@ -557,9 +590,9 @@ mod tests {
         Rehash,
         Register(u8, u32),
         Assert(u8, u32),
-        Remove(u8),
+        Remove(u8, bool),
         Link(bool, u8),
-        Unlink(bool),
+        Unlink(bool, bool),
         Revoke,
         Close(bool),
     }
@@ -571,9 +604,9 @@ mod tests {
             Just(Seed::Rehash),
             (0u8..2, 0u32..5).prop_map(|(i, c)| Seed::Register(i, c)),
             (0u8..2, 0u32..5).prop_map(|(i, c)| Seed::Assert(i, c)),
-            (0u8..2).prop_map(Seed::Remove),
+            (0u8..2, any::<bool>()).prop_map(|(i, s)| Seed::Remove(i, s)),
             (any::<bool>(), 0u8..3).prop_map(|(g, s)| Seed::Link(g, s)),
-            any::<bool>().prop_map(Seed::Unlink),
+            (any::<bool>(), any::<bool>()).prop_map(|(g, s)| Seed::Unlink(g, s)),
             Just(Seed::Revoke),
             any::<bool>().prop_map(Seed::Close),
         ]
@@ -611,14 +644,18 @@ mod tests {
                 id: CredentialId::new(vec![i]).unwrap(),
                 sign_count: c,
             },
-            Seed::Remove(i) => C::RemovePasskey {
+            Seed::Remove(i, sign_out) => C::RemovePasskey {
                 id: CredentialId::new(vec![i]).unwrap(),
+                sign_out_everywhere: sign_out,
             },
             Seed::Link(g, s) => C::LinkIdentity {
                 provider: provider(g),
                 subject: subject(&format!("s{s}")),
             },
-            Seed::Unlink(g) => C::UnlinkIdentity { provider: provider(g) },
+            Seed::Unlink(g, sign_out) => C::UnlinkIdentity {
+                provider: provider(g),
+                sign_out_everywhere: sign_out,
+            },
             Seed::Revoke => C::RevokeAllSessions,
             Seed::Close(p) => C::Close {
                 old: proof(p),

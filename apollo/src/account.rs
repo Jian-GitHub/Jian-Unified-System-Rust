@@ -112,12 +112,15 @@ struct RegReq {
     confirm_password: String,
     #[serde(default)]
     language: String,
+    #[serde(rename = "cloudflareToken", default)]
+    cloudflare_token: String,
 }
 
 async fn register(State(apollo): State<Arc<Apollo>>, ip: ClientIp, Body(req): Body<RegReq>) -> AppResult<Data<Value>> {
     if req.password != req.confirm_password {
         return Err(AppError::Invalid);
     }
+    crate::oauth::verify_turnstile(&apollo, &req.cloudflare_token, ip.0, "register").await?;
     let email = Email::parse(&req.email)?;
     let password = Password::parse(req.password)?;
     let language = apollo.language_or_default(&req.language)?;

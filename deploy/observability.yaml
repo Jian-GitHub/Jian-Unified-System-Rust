@@ -1,0 +1,580 @@
+# JUS 的监测栈：单节点、小内存、每种数据都有保留期与容量上限。
+#
+#   jus-server ──OTLP──▶ otel-collector ──▶ Tempo            追踪   保留 7 天（慢 SQL 作为事件挂在请求的段上）
+#   Istio 网关 ──OTLP──▶      │
+#   /var/log/pods ─filelog─▶  └──────────▶ VictoriaLogs     日志   保留 14 天，磁盘上限 4 GiB
+#   VictoriaMetrics 自己抓取 jus-server、Envoy、istiod、cAdvisor  指标   保留 30 天
+#   Grafana：三种数据互相跳转（日志 trace_id → 追踪 → 同一请求的日志）
+#
+# 不让监测数据淹没的手段，按从源头到落盘的顺序：
+#   1. 尾部采样：网关与 jus-server 全量产生追踪，Collector 等整条链路到齐后再决定留谁：
+#      出错、慢于 1 秒、4xx 的全留，其余正常请求只留 20%。日志一行不少，靠 trace_id 与追踪互跳。
+#   2. 标签有界：jus 的指标标签来自静态表（路由模板、活动名）；Envoy 只保留 istio_* 指标。
+#   3. 只收需要的日志：jus、istio-system、harmoniacore 三个命名空间；健康检查不写访问日志。
+#   4. 落盘有期限：Tempo block_retention、VictoriaMetrics retentionPeriod、VictoriaLogs retentionPeriod。
+#   5. 落盘有上限：VictoriaLogs 超过 4 GiB 从最旧的数据删起；VictoriaMetrics 在磁盘余量低于 3 GiB 时停写而不是写满主机。
+#   6. 内存有上限：每个组件都有 limits，Collector 用 memory_limiter 在压力下拒收而不是 OOM。
+#
+# 内存预算（limits 合计约 1 GiB，与 JP 节点当前约 1–1.7 GiB 的余量相称；切换后 Go 的四个 Pod 下线还会再空出一些）：
+#   collector 160Mi · tempo 320Mi · victoria-metrics 256Mi · victoria-logs 128Mi · grafana 192Mi
+#
+# 数据目录在主机的 /harmoniacore/observability/ 下（与现有服务的 hostPath 约定一致）。
+# 部署：
+#   kubectl -n observability create secret generic grafana-admin --from-literal=password='…'   # 先建命名空间
+#   kubectl apply -f deploy/observability.yaml
+#   kubectl -n observability port-forward svc/grafana 3000:3000                                 # 不对公网开放
+# Istio 那一半（网关追踪、访问日志、流量镜像）在 deploy/istio.yaml。
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: observability
+  labels: { istio-injection: disabled }
+---
+# ─────────────────────────────── OpenTelemetry Collector ───────────────────────────────
+# DaemonSet：单节点上就是一个 Pod；它既接 OTLP，又读本机的容器日志文件。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: otel-collector
+  namespace: observability
+data:
+  config.yaml: |
+    receivers:
+      otlp:
+        protocols:
+          grpc: { endpoint: 0.0.0.0:4317 }
+          http: { endpoint: 0.0.0.0:4318 }
+      file_log:
+        include:
+          - /var/log/pods/jus_*/*/*.log
+          - /var/log/pods/istio-system_*/*/*.log
+          - /var/log/pods/harmoniacore_*/*/*.log
+        exclude:
+          - /var/log/pods/*/istio-init/*.log
+        start_at: end
+        storage: file_storage          # 记住读到哪里：重启后不丢、不重复
+        include_file_path: true
+        operators:
+          - type: container            # 解析 CRI 格式，并从路径得到 namespace / pod / container
+          - type: json_parser          # jus-server 与 Envoy 的 JSON 行展开成字段
+            if: 'body matches "^\\{"'
+            parse_from: body
+            parse_to: attributes
+            severity: { parse_from: attributes.level, preserve_to: attributes.level }
+            on_error: send_quiet
+          - type: move                 # 正文只留人读的那句话，JSON 原文不重复存一遍
+            if: 'attributes.fields != nil and attributes.fields.message != nil'
+            from: attributes.fields.message
+            to: body
+    processors:
+      memory_limiter:
+        check_interval: 1s
+        limit_mib: 128
+        spike_limit_mib: 32
+      tail_sampling:
+        decision_wait: 10s
+        num_traces: 20000              # 等待决定的链路上限：JUS 的量远低于此，内存因此有界
+        expected_new_traces_per_sec: 20
+        policies:
+          - { name: errors, type: status_code, status_code: { status_codes: [ERROR] } }
+          - { name: slow, type: latency, latency: { threshold_ms: 1000 } }
+          - name: client-errors
+            type: numeric_attribute
+            numeric_attribute: { key: http.response.status_code, min_value: 400, max_value: 499 }
+          - name: gateway-client-errors  # Envoy 的段把状态码记成字符串
+            type: string_attribute
+            string_attribute: { key: http.status_code, values: ["4\\d\\d"], enabled_regex_matching: true }
+          - { name: baseline, type: probabilistic, probabilistic: { sampling_percentage: 20 } }
+      filter/noise:                    # 探针与抓取产生的访问日志没有价值
+        error_mode: ignore
+        logs:
+          log_record:
+            - 'IsMatch(attributes["path"], "^/(healthz|stats/prometheus|metrics)")'
+    exporters:
+      otlp_grpc/tempo:
+        endpoint: tempo.observability:4317
+        tls: { insecure: true }
+        sending_queue: &queue          # 导出端自己攒批；队列满了丢新数据，不撑爆内存
+          queue_size: 5000
+          sizer: items
+          batch: { flush_timeout: 5s, min_size: 1000, max_size: 4000 }
+      otlp_http/logs:
+        logs_endpoint: http://victoria-logs.observability:9428/insert/opentelemetry/v1/logs
+        headers:
+          VL-Stream-Fields: k8s.namespace.name,k8s.container.name
+        sending_queue: *queue
+    extensions:
+      health_check: { endpoint: 0.0.0.0:13133 }
+      file_storage: { directory: /var/lib/otelcol }
+    service:
+      extensions: [health_check, file_storage]
+      telemetry:
+        metrics:
+          readers:
+            - pull: { exporter: { prometheus: { host: 0.0.0.0, port: 8888 } } }
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors: [memory_limiter, tail_sampling]
+          exporters: [otlp_grpc/tempo]
+        logs:
+          receivers: [file_log]
+          processors: [memory_limiter, filter/noise]
+          exporters: [otlp_http/logs]
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: otel-collector
+  namespace: observability
+spec:
+  selector:
+    matchLabels: { app: otel-collector }
+  template:
+    metadata:
+      labels: { app: otel-collector }
+      annotations: { prometheus.io/scrape: "true", prometheus.io/port: "8888" }
+    spec:
+      containers:
+        - name: collector
+          image: otel/opentelemetry-collector-contrib:0.167.0
+          args: ["--config=/etc/otel/config.yaml"]
+          ports:
+            - { containerPort: 4317, name: otlp-grpc }
+            - { containerPort: 4318, name: otlp-http }
+          readinessProbe:
+            httpGet: { path: /, port: 13133 }
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { memory: 160Mi }
+          securityContext: { runAsUser: 0, readOnlyRootFilesystem: true }   # 读主机上 root 所有的日志文件
+          volumeMounts:
+            - { name: config, mountPath: /etc/otel }
+            - { name: pods, mountPath: /var/log/pods, readOnly: true }
+            - { name: state, mountPath: /var/lib/otelcol }
+      volumes:
+        - name: state
+          hostPath: { path: /harmoniacore/observability/collector, type: DirectoryOrCreate }
+        - name: config
+          configMap: { name: otel-collector }
+        - name: pods
+          hostPath: { path: /var/log/pods }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: otel-collector
+  namespace: observability
+spec:
+  selector: { app: otel-collector }
+  ports:
+    - { port: 4317, name: grpc-otlp }
+    - { port: 4318, name: http-otlp }
+---
+# ─────────────────────────────── Tempo（追踪）───────────────────────────────
+# 3.x 的单体模式不需要 Kafka；保留期由 backend_scheduler 的 retention 执行。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tempo
+  namespace: observability
+data:
+  tempo.yaml: |
+    stream_over_http_enabled: true
+    server:
+      http_listen_port: 3200
+      log_level: warn
+    distributor:
+      receivers:
+        otlp:
+          protocols:
+            grpc: { endpoint: 0.0.0.0:4317 }
+    live_store:
+      max_block_duration: 10m
+    backend_scheduler:
+      provider:
+        compaction:
+          compaction:
+            block_retention: 168h          # 7 天
+            compacted_block_retention: 1h
+    storage:
+      trace:
+        backend: local
+        wal: { path: /var/tempo/wal }
+        local: { path: /var/tempo/blocks }
+    overrides:
+      defaults:
+        ingestion:
+          rate_limit_bytes: 2000000        # 每秒 2 MB，远高于 JUS 的正常量；失控时丢新数据而不是撑爆内存
+          burst_size_bytes: 4000000
+        global:
+          max_bytes_per_trace: 2000000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tempo
+  namespace: observability
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app: tempo }
+  template:
+    metadata:
+      labels: { app: tempo }
+      annotations: { prometheus.io/scrape: "true", prometheus.io/port: "3200" }
+    spec:
+      securityContext: { runAsUser: 10001, fsGroup: 10001 }
+      initContainers:   # hostPath 不受 fsGroup 影响，首次创建的目录属于 root
+        - name: own
+          image: busybox:1.37
+          command: ["chown", "-R", "10001:10001", "/var/tempo"]
+          securityContext: { runAsUser: 0 }
+          volumeMounts: [{ name: data, mountPath: /var/tempo }]
+      containers:
+        - name: tempo
+          image: grafana/tempo:3.1.2
+          args: ["-config.file=/etc/tempo/tempo.yaml"]
+          ports:
+            - { containerPort: 3200, name: http }
+            - { containerPort: 4317, name: otlp-grpc }
+          readinessProbe:
+            httpGet: { path: /ready, port: http }
+            initialDelaySeconds: 15
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { memory: 320Mi }
+          volumeMounts:
+            - { name: config, mountPath: /etc/tempo }
+            - { name: data, mountPath: /var/tempo }
+      volumes:
+        - name: config
+          configMap: { name: tempo }
+        - name: data
+          hostPath: { path: /harmoniacore/observability/tempo, type: DirectoryOrCreate }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tempo
+  namespace: observability
+spec:
+  selector: { app: tempo }
+  ports:
+    - { port: 3200, name: http }
+    - { port: 4317, name: grpc-otlp }
+---
+# ─────────────────────────────── VictoriaMetrics（指标）───────────────────────────────
+# 单节点版自己按 Prometheus 的抓取配置工作，不需要另起 Prometheus 或 vmagent。
+# Kiali 也读它（PromQL 兼容），升级 Istio/Kiali 时把 Kiali 的 prometheus.url 指过来，旧 Prometheus 下线。
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: victoria-metrics
+  namespace: observability
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: victoria-metrics-scrape
+rules:
+  - apiGroups: [""]
+    resources: [pods, nodes, nodes/metrics, nodes/proxy, endpoints, services]
+    verbs: [get, list, watch]
+  - nonResourceURLs: [/metrics, /metrics/cadvisor]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: victoria-metrics-scrape
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: victoria-metrics-scrape }
+subjects:
+  - { kind: ServiceAccount, name: victoria-metrics, namespace: observability }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: victoria-metrics
+  namespace: observability
+data:
+  scrape.yaml: |
+    global:
+      scrape_interval: 30s
+    scrape_configs:
+      # 带 prometheus.io/scrape 注解的 Pod：jus-server、Collector、Tempo 等。
+      - job_name: pods
+        kubernetes_sd_configs: [{ role: pod }]
+        relabel_configs:
+          - { source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape], regex: "true", action: keep }
+          - source_labels: [__meta_kubernetes_pod_ip, __meta_kubernetes_pod_annotation_prometheus_io_port]
+            regex: (.+);(.+)
+            replacement: $1:$2
+            target_label: __address__
+          - { source_labels: [__meta_kubernetes_namespace], target_label: namespace }
+          - { source_labels: [__meta_kubernetes_pod_name], target_label: pod }
+          - { source_labels: [__meta_kubernetes_pod_label_app], target_label: app }
+      # Envoy：只要 Istio 的标准指标（Kiali 的拓扑图与请求量全靠它们），其余上千条统计丢掉。
+      - job_name: envoy
+        metrics_path: /stats/prometheus
+        kubernetes_sd_configs: [{ role: pod }]
+        relabel_configs:
+          - { source_labels: [__meta_kubernetes_pod_container_port_name], regex: ".*-envoy-prom", action: keep }
+          - { source_labels: [__meta_kubernetes_namespace], target_label: namespace }
+          - { source_labels: [__meta_kubernetes_pod_name], target_label: pod }
+        metric_relabel_configs:
+          - { source_labels: [__name__], regex: "istio_.*", action: keep }
+      - job_name: istiod
+        kubernetes_sd_configs: [{ role: endpoints, namespaces: { names: [istio-system] } }]
+        relabel_configs:
+          - { source_labels: [__meta_kubernetes_service_name, __meta_kubernetes_endpoint_port_name], regex: "istiod;http-monitoring", action: keep }
+      # 容器的 CPU、内存、OOM：经 API Server 代理读 kubelet 的 cAdvisor。
+      - job_name: cadvisor
+        scheme: https
+        bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+        tls_config: { ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt }
+        kubernetes_sd_configs: [{ role: node }]
+        relabel_configs:
+          - { target_label: __address__, replacement: kubernetes.default.svc:443 }
+          - source_labels: [__meta_kubernetes_node_name]
+            target_label: __metrics_path__
+            replacement: /api/v1/nodes/$1/proxy/metrics/cadvisor
+        metric_relabel_configs:
+          - source_labels: [__name__]
+            regex: "container_(cpu_usage_seconds_total|memory_working_set_bytes|oom_events_total|spec_memory_limit_bytes|network_(receive|transmit)_bytes_total|fs_usage_bytes)"
+            action: keep
+      - job_name: self
+        static_configs:
+          - targets: ["localhost:8428", "victoria-logs.observability:9428"]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: victoria-metrics
+  namespace: observability
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app: victoria-metrics }
+  template:
+    metadata:
+      labels: { app: victoria-metrics }
+    spec:
+      serviceAccountName: victoria-metrics
+      containers:
+        - name: victoria-metrics
+          image: victoriametrics/victoria-metrics:v1.158.0
+          args:
+            - -storageDataPath=/storage
+            - -retentionPeriod=30d
+            - -storage.minFreeDiskSpaceBytes=3GB
+            - -promscrape.config=/etc/vm/scrape.yaml
+            - -memory.allowedPercent=50
+            - -search.maxUniqueTimeseries=100000
+            - -loggerLevel=WARN
+          ports: [{ containerPort: 8428, name: http }]
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { memory: 256Mi }
+          volumeMounts:
+            - { name: config, mountPath: /etc/vm }
+            - { name: data, mountPath: /storage }
+      volumes:
+        - name: config
+          configMap: { name: victoria-metrics }
+        - name: data
+          hostPath: { path: /harmoniacore/observability/victoria-metrics, type: DirectoryOrCreate }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: victoria-metrics
+  namespace: observability
+spec:
+  selector: { app: victoria-metrics }
+  ports: [{ port: 8428, name: http }]
+---
+# ─────────────────────────────── VictoriaLogs（日志）───────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: victoria-logs
+  namespace: observability
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app: victoria-logs }
+  template:
+    metadata:
+      labels: { app: victoria-logs }
+    spec:
+      containers:
+        - name: victoria-logs
+          image: victoriametrics/victoria-logs:v1.56.0
+          args:
+            - -storageDataPath=/storage
+            - -retentionPeriod=14d
+            - -retention.maxDiskSpaceUsageBytes=4GiB   # 超过就从最旧的分区删起，不等 14 天
+            - -storage.minFreeDiskSpaceBytes=3GB
+            - -memory.allowedPercent=50
+            - -loggerLevel=WARN
+          ports: [{ containerPort: 9428, name: http }]
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { memory: 128Mi }
+          volumeMounts:
+            - { name: data, mountPath: /storage }
+      volumes:
+        - name: data
+          hostPath: { path: /harmoniacore/observability/victoria-logs, type: DirectoryOrCreate }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: victoria-logs
+  namespace: observability
+spec:
+  selector: { app: victoria-logs }
+  ports: [{ port: 9428, name: http }]
+---
+# ─────────────────────────────── Grafana ───────────────────────────────
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-provisioning
+  namespace: observability
+data:
+  datasources.yaml: |
+    apiVersion: 1
+    datasources:
+      - name: VictoriaMetrics
+        uid: metrics
+        type: prometheus
+        url: http://victoria-metrics.observability:8428
+        isDefault: true
+        jsonData:
+          exemplarTraceIdDestinations: [{ name: trace_id, datasourceUid: traces }]
+      - name: VictoriaLogs
+        uid: logs
+        type: victoriametrics-logs-datasource
+        url: http://victoria-logs.observability:9428
+        jsonData:
+          derivedFields:                     # 日志里的 trace_id 一点就跳到整条追踪
+            - { name: trace_id, matcherType: label, matcherRegex: span.trace_id, datasourceUid: traces, url: "$${__value.raw}" }
+      - name: Tempo
+        uid: traces
+        type: tempo
+        url: http://tempo.observability:3200
+        jsonData:
+          tracesToLogsV2:                    # 追踪里任何一段都能反查同一 trace_id 的日志
+            datasourceUid: logs
+            customQuery: true
+            query: 'span.trace_id:"$${__trace.traceId}"'
+          serviceMap: { datasourceUid: metrics }
+          nodeGraph: { enabled: true }
+  dashboards.yaml: |
+    apiVersion: 1
+    providers:
+      - name: jus
+        folder: JUS
+        options: { path: /etc/grafana/dashboards }
+  jus.json: |
+    {
+      "title": "JUS",
+      "uid": "jus",
+      "time": { "from": "now-6h", "to": "now" },
+      "refresh": "1m",
+      "panels": [
+        { "type": "timeseries", "title": "请求率（按路由）", "gridPos": { "x": 0, "y": 0, "w": 12, "h": 8 },
+          "targets": [{ "expr": "sum by (route) (rate(jus_http_requests_total[5m]))", "legendFormat": "{{route}}" }] },
+        { "type": "timeseries", "title": "错误率（5xx 占比）", "gridPos": { "x": 12, "y": 0, "w": 12, "h": 8 },
+          "fieldConfig": { "defaults": { "unit": "percentunit" } },
+          "targets": [{ "expr": "sum(rate(jus_http_requests_total{status=\"5xx\"}[5m])) / clamp_min(sum(rate(jus_http_requests_total[5m])), 1e-9)" }] },
+        { "type": "timeseries", "title": "延迟 p50 / p95 / p99", "gridPos": { "x": 0, "y": 8, "w": 12, "h": 8 },
+          "fieldConfig": { "defaults": { "unit": "s" } },
+          "targets": [
+            { "expr": "histogram_quantile(0.5, sum by (le) (rate(jus_http_request_duration_seconds_bucket[5m])))", "legendFormat": "p50" },
+            { "expr": "histogram_quantile(0.95, sum by (le) (rate(jus_http_request_duration_seconds_bucket[5m])))", "legendFormat": "p95" },
+            { "expr": "histogram_quantile(0.99, sum by (le) (rate(jus_http_request_duration_seconds_bucket[5m])))", "legendFormat": "p99" }] },
+        { "type": "timeseries", "title": "最慢的路由（p95）", "gridPos": { "x": 12, "y": 8, "w": 12, "h": 8 },
+          "fieldConfig": { "defaults": { "unit": "s" } },
+          "targets": [{ "expr": "topk(5, histogram_quantile(0.95, sum by (le, route) (rate(jus_http_request_duration_seconds_bucket[15m]))))", "legendFormat": "{{route}}" }] },
+        { "type": "timeseries", "title": "业务活动（成功）", "gridPos": { "x": 0, "y": 16, "w": 12, "h": 8 },
+          "targets": [{ "expr": "sum by (action) (increase(jus_activity_total{outcome=\"ok\"}[15m]))", "legendFormat": "{{action}}" }] },
+        { "type": "timeseries", "title": "业务活动（失败，按种类）", "gridPos": { "x": 12, "y": 16, "w": 12, "h": 8 },
+          "targets": [{ "expr": "sum by (action, outcome) (increase(jus_activity_total{outcome!=\"ok\"}[15m]))", "legendFormat": "{{action}} · {{outcome}}" }] },
+        { "type": "stat", "title": "登录失败（1 小时）", "gridPos": { "x": 0, "y": 24, "w": 6, "h": 5 },
+          "targets": [{ "expr": "sum(increase(jus_activity_total{action=~\"apollo.login.*\", outcome!=\"ok\"}[1h]))" }] },
+        { "type": "stat", "title": "凭证变更（24 小时）", "gridPos": { "x": 6, "y": 24, "w": 6, "h": 5 },
+          "targets": [{ "expr": "sum(increase(jus_activity_total{action=~\"apollo.credential.*\"}[24h]))" }] },
+        { "type": "timeseries", "title": "数据库连接池", "gridPos": { "x": 12, "y": 24, "w": 12, "h": 5 },
+          "targets": [
+            { "expr": "sum(jus_db_pool_connections)", "legendFormat": "打开" },
+            { "expr": "sum(jus_db_pool_idle)", "legendFormat": "空闲" }] },
+        { "type": "timeseries", "title": "容器内存（工作集）", "gridPos": { "x": 0, "y": 29, "w": 24, "h": 8 },
+          "fieldConfig": { "defaults": { "unit": "bytes" } },
+          "targets": [{ "expr": "sum by (namespace, pod) (container_memory_working_set_bytes{namespace=~\"jus|observability|istio-system|harmoniacore\", container!=\"\"})", "legendFormat": "{{namespace}}/{{pod}}" }] }
+      ]
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grafana
+  namespace: observability
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app: grafana }
+  template:
+    metadata:
+      labels: { app: grafana }
+    spec:
+      securityContext: { runAsUser: 472, fsGroup: 472 }
+      initContainers:   # hostPath 不受 fsGroup 影响，首次创建的目录属于 root
+        - name: own
+          image: busybox:1.37
+          command: ["chown", "-R", "472:472", "/var/lib/grafana"]
+          securityContext: { runAsUser: 0 }
+          volumeMounts: [{ name: data, mountPath: /var/lib/grafana }]
+      containers:
+        - name: grafana
+          image: grafana/grafana:13.3.3
+          env:
+            - { name: GF_SECURITY_ADMIN_PASSWORD, valueFrom: { secretKeyRef: { name: grafana-admin, key: password } } }
+            - { name: GF_PLUGINS_PREINSTALL_SYNC, value: victoriametrics-logs-datasource }
+            - { name: GF_ANALYTICS_REPORTING_ENABLED, value: "false" }
+            - { name: GF_USERS_ALLOW_SIGN_UP, value: "false" }
+          ports: [{ containerPort: 3000, name: http }]
+          readinessProbe:
+            httpGet: { path: /api/health, port: http }
+          resources:
+            requests: { cpu: 50m, memory: 96Mi }
+            limits: { memory: 192Mi }
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/grafana }
+            - { name: provisioning, mountPath: /etc/grafana/provisioning/datasources/datasources.yaml, subPath: datasources.yaml }
+            - { name: provisioning, mountPath: /etc/grafana/provisioning/dashboards/dashboards.yaml, subPath: dashboards.yaml }
+            - { name: provisioning, mountPath: /etc/grafana/dashboards/jus.json, subPath: jus.json }
+      volumes:
+        - name: provisioning
+          configMap: { name: grafana-provisioning }
+        - name: data
+          hostPath: { path: /harmoniacore/observability/grafana, type: DirectoryOrCreate }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: grafana
+  namespace: observability
+spec:
+  selector: { app: grafana }
+  ports: [{ port: 3000, name: http }]

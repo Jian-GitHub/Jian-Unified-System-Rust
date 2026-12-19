@@ -56,6 +56,10 @@ spec/apollo.md      Apollo 的全部不变量，一个文件写完
 - **指标**：`:9464/metrics`。`jus_http_requests_total`、`jus_http_request_duration_seconds`（RED）、
   `jus_activity_total{action,outcome}`（业务活动）、`jus_db_pool_*`、`jus_uptime_seconds`。
 
+部署在 `deploy/`：`observability.yaml` 是监测栈（Collector 尾部采样、Tempo 7 天、VictoriaMetrics 30 天、
+VictoriaLogs 14 天且不超过 4 GiB、Grafana 与 JUS 仪表盘），`istio.yaml` 是网关追踪与访问日志、
+切换后的路由、以及把只读流量复制给金丝雀版本的影子验证。
+
 每个对外接口在路由表里有一个活动名（`apollo.login.password`、`hephaestus.import.commit`……），
 失败带具体种类（`denied`、`challenge_failed`、`version_conflict`……）。凭证事件、量子作业、邮件投递
 等后台事实写成 `target: "activity"` 的事件。标签全部来自静态表，时间序列的数量有界。

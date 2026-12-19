@@ -1,0 +1,144 @@
+# Istio 这一半：网关的追踪与访问日志、切换后的路由、以及把真实流量复制给金丝雀版本做影子验证。
+#
+# ── 一次性：在网格配置里登记两个扩展提供方 ──
+# kubectl -n istio-system edit configmap istio，在 mesh: 下加入（升级 Istio 时并入 IstioOperator 的 meshConfig）：
+#
+#   extensionProviders:
+#     - name: otel-tracing
+#       opentelemetry:
+#         service: otel-collector.observability.svc.cluster.local
+#         port: 4317
+#     - name: json-access-log
+#       envoyFileAccessLog:
+#         path: /dev/stdout
+#         logFormat:
+#           labels:
+#             start_time: "%START_TIME%"
+#             method: "%REQ(:METHOD)%"
+#             path: "%REQ(X-ENVOY-ORIGINAL-PATH?:PATH)%"
+#             status: "%RESPONSE_CODE%"
+#             flags: "%RESPONSE_FLAGS%"
+#             duration_ms: "%DURATION%"
+#             upstream_ms: "%RESP(X-ENVOY-UPSTREAM-SERVICE-TIME)%"
+#             bytes_in: "%BYTES_RECEIVED%"
+#             bytes_out: "%BYTES_SENT%"
+#             client_ip: "%REQ(CF-CONNECTING-IP)%"
+#             user_agent: "%REQ(USER-AGENT)%"
+#             request_id: "%REQ(X-REQUEST-ID)%"
+#             trace_id: "%TRACE_ID%"
+#             upstream: "%UPSTREAM_CLUSTER%"
+#
+# 网关为每个请求生成 x-request-id 与 traceparent，jus-server 沿用两者：网关日志、jus-server 日志、
+# 两段追踪用同一个 trace_id 和 request_id 串在一起。
+---
+# 只作用于入口网关：它是所有外部流量的第一跳，也是链路的根。
+# 采样交给 Collector 的尾部采样（出错、慢、4xx 全留），所以这里 100% 产生。
+apiVersion: telemetry.istio.io/v1
+kind: Telemetry
+metadata:
+  name: ingress-gateway
+  namespace: istio-system
+spec:
+  selector:
+    matchLabels: { istio: ingressgateway }
+  tracing:
+    - providers: [{ name: otel-tracing }]
+      randomSamplingPercentage: 100
+  accessLogging:
+    - providers: [{ name: json-access-log }]
+---
+# ── 金丝雀：新版本先吃“复制来的”真实读流量，结果不回给用户 ──
+# 平时 0 副本。验证新镜像：改 image、scale 到 1，在 Grafana 里按 app 对比两版的错误率与延迟，确认后再滚动正式版。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jus-server-canary
+  namespace: jus
+spec:
+  replicas: 0
+  selector:
+    matchLabels: { app: jus-server-canary }
+  template:
+    metadata:
+      labels: { app: jus-server-canary }
+      annotations: { prometheus.io/scrape: "true", prometheus.io/port: "9464" }
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext: { runAsNonRoot: true, runAsUser: 10001 }
+      containers:
+        - name: jus-server
+          image: ikarosu/jian-unified-system-rust:NEW_TAG
+          ports: [{ containerPort: 8080, name: http }, { containerPort: 9464, name: metrics }]
+          volumeMounts:
+            - { name: config, mountPath: /etc/jus, readOnly: true }
+          readinessProbe:
+            httpGet: { path: /healthz, port: http }
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { memory: 256Mi }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true }
+      volumes:
+        - name: config
+          secret: { secretName: jus-config }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: jus-server-canary
+  namespace: jus
+spec:
+  selector: { app: jus-server-canary }
+  ports: [{ port: 8080, targetPort: http, name: http }]
+---
+# ── 切换后的路由（替换现有 apollo-api / hephaestus-api 的 VirtualService）──
+# 用 envsubst 填入现有的 Gateway 名：APOLLO_GATEWAY、HEPHAESTUS_GATEWAY。
+# 同一个 Gateway 上两份同为 "*" 的 VirtualService 会互相冲突：应用这两份之前，先把 harmoniacore 里
+# 原有的两份导出备份再删除；回滚就是删掉这两份、把备份 apply 回去，Go 的 Deployment 一直留着。
+#
+# 只复制“只读”的接口。写接口（登录、改密、导入提交……）绝不复制：金丝雀与正式版共用一个数据库，
+# 复制写操作会把同一件事做两遍；Turnstile 令牌与 OAuth 授权码只能用一次，复制还会让真实用户失败。
+# 复制是发出即忘：金丝雀慢或出错，用户毫无感知；它的响应被网关丢弃。
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: jus-apollo
+  namespace: jus
+spec:
+  hosts: ["*"]
+  gateways: ["harmoniacore/${APOLLO_GATEWAY}"]
+  http:
+    - name: reads-mirrored
+      match:
+        - { uri: { exact: /v1/account/GetUserInfo } }
+        - { uri: { exact: /v1/account/GetUserSecurityInfo } }
+        - { uri: { exact: /v1/account/VerifyToken } }
+        - { uri: { exact: /v1/account/security/GetTenPasskeys } }
+        - { uri: { exact: /v1/account/security/GetTenSubsystemTokens } }
+        - { uri: { exact: /v1/thirdParty/GetInfo } }
+      route: [{ destination: { host: jus-server.jus.svc.cluster.local, port: { number: 80 } } }]
+      mirrors:
+        - destination: { host: jus-server-canary.jus.svc.cluster.local, port: { number: 8080 } }
+          percentage: { value: 100 }
+    - name: everything-else
+      route: [{ destination: { host: jus-server.jus.svc.cluster.local, port: { number: 80 } } }]
+---
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: jus-hephaestus
+  namespace: jus
+spec:
+  hosts: ["*"]
+  gateways: ["harmoniacore/${HEPHAESTUS_GATEWAY}"]
+  http:
+    # 报表与列表是纯读；/api/v1/session 会续期会话、auth/* 与 google/callback 消耗一次性的码，都不复制。
+    - name: reads-mirrored
+      match:
+        - { method: { exact: GET }, uri: { regex: "/api/v1/(work-records|income-[a-z]+|sources|imports)(/.*)?" } }
+        - { method: { exact: GET }, uri: { exact: /api/v1/google/status } }
+      route: [{ destination: { host: jus-server.jus.svc.cluster.local, port: { number: 80 } } }]
+      mirrors:
+        - destination: { host: jus-server-canary.jus.svc.cluster.local, port: { number: 8080 } }
+          percentage: { value: 100 }
+    - name: everything-else
+      route: [{ destination: { host: jus-server.jus.svc.cluster.local, port: { number: 80 } } }]

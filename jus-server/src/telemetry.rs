@@ -2,7 +2,7 @@
 //!
 //! - **日志**：JSON 写到 stdout，由集群的采集器收走。每个请求一行访问日志（健康检查与指标抓取除外）。
 //! - **追踪**：配置了 `[telemetry] otlp_endpoint` 时，经 OTLP/HTTP 发往 OpenTelemetry Collector。
-//!   入站请求按 W3C `traceparent` 接上 Istio 网关的链路，所以一条追踪从网关一直连到 SQL。
+//!   入站请求按 W3C `traceparent` 接上 Istio 网关的链路；超过 1 秒的 SQL（sqlx 的慢语句警告）作为事件挂在请求的段上。
 //! - **指标**：Prometheus 格式，在单独的内部端口（默认 9464）暴露，不经过网关，不对外。
 //!
 //! 业务活动有两个来源，汇到同一条时间序列 `jus_activity_total{action,outcome}`：
@@ -126,7 +126,12 @@ pub fn init(config: &Config) -> anyhow::Result<(Guard, PrometheusHandle)> {
         .map(|p| tracing_opentelemetry::layer().with_tracer(p.tracer("jus-server")));
     tracing_subscriber::registry()
         .with(filter())
-        .with(tracing_subscriber::fmt::layer().json().with_current_span(true).with_span_list(false))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .json()
+                .with_current_span(true)
+                .with_span_list(false),
+        )
         .with(otel)
         .with(ActivityCounter)
         .try_init()?;
@@ -216,7 +221,7 @@ pub async fn observe(mut req: Request, next: Next) -> Response {
     let mut res = next.run(req).instrument(span.clone()).await;
     let status = res.status().as_u16();
     let elapsed = started.elapsed();
-    span.record("http.response.status_code", status);
+    span.record("http.response.status_code", i64::from(status));
     if status >= 500 {
         span.record("otel.status_code", "ERROR");
     }

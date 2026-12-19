@@ -15,8 +15,8 @@
 #   5. 落盘有上限：VictoriaLogs 超过 4 GiB 从最旧的数据删起；VictoriaMetrics 在磁盘余量低于 3 GiB 时停写而不是写满主机。
 #   6. 内存有上限：每个组件都有 limits，Collector 用 memory_limiter 在压力下拒收而不是 OOM。
 #
-# 内存预算（limits 合计约 1 GiB，与 JP 节点当前约 1–1.7 GiB 的余量相称；切换后 Go 的四个 Pod 下线还会再空出一些）：
-#   collector 160Mi · tempo 320Mi · victoria-metrics 256Mi · victoria-logs 128Mi · grafana 192Mi
+# 内存预算（limits 合计约 1.5 GiB；切换后 Go 的四个 Pod 下线，JP 实测可用内存仍有约 5.8 GiB）：
+#   collector 256Mi · tempo 320Mi · victoria-metrics 256Mi · victoria-logs 128Mi · grafana 512Mi（JP 实测后调整）
 #
 # 数据目录在主机的 /harmoniacore/observability/ 下（与现有服务的 hostPath 约定一致）。
 # 部署：
@@ -62,15 +62,23 @@ data:
             parse_to: attributes
             severity: { parse_from: attributes.level, preserve_to: attributes.level }
             on_error: send_quiet
-          - type: move                 # 正文只留人读的那句话，JSON 原文不重复存一遍
+          - type: move                 # jus-server：正文只留人读的那句话，JSON 原文不重复存一遍
             if: 'attributes.fields != nil and attributes.fields.message != nil'
             from: attributes.fields.message
             to: body
+          - type: copy                 # jus-server 的 trace_id 在 span 里；提到顶层，与网关日志同名
+            if: 'attributes.span != nil and attributes.span.trace_id != nil'
+            from: attributes.span.trace_id
+            to: attributes.trace_id
+          - type: add                  # 网关（Envoy）：正文换成一句摘要，字段保留在顶层
+            if: 'attributes.method != nil and attributes.path != nil'
+            field: body
+            value: 'EXPR(attributes.method + " " + attributes.path + " " + string(attributes.status))'
     processors:
       memory_limiter:
         check_interval: 1s
-        limit_mib: 128
-        spike_limit_mib: 32
+        limit_mib: 200
+        spike_limit_mib: 50
       tail_sampling:
         decision_wait: 10s
         num_traces: 20000              # 等待决定的链路上限：JUS 的量远低于此，内存因此有界
@@ -145,8 +153,10 @@ spec:
           readinessProbe:
             httpGet: { path: /, port: 13133 }
           resources:
-            requests: { cpu: 50m, memory: 64Mi }
-            limits: { memory: 160Mi }
+            requests: { cpu: 50m, memory: 96Mi }
+            limits: { memory: 256Mi }
+          env:
+            - { name: GOMEMLIMIT, value: 220MiB }   # Go 运行时在上限前主动回收
           securityContext: { runAsUser: 0, readOnlyRootFilesystem: true }   # 读主机上 root 所有的日志文件
           volumeMounts:
             - { name: config, mountPath: /etc/otel }
@@ -467,7 +477,7 @@ data:
         url: http://victoria-logs.observability:9428
         jsonData:
           derivedFields:                     # 日志里的 trace_id 一点就跳到整条追踪
-            - { name: trace_id, matcherType: label, matcherRegex: span.trace_id, datasourceUid: traces, url: "$${__value.raw}" }
+            - { name: trace_id, matcherType: label, matcherRegex: trace_id, datasourceUid: traces, url: "$${__value.raw}" }
       - name: Tempo
         uid: traces
         type: tempo
@@ -476,7 +486,7 @@ data:
           tracesToLogsV2:                    # 追踪里任何一段都能反查同一 trace_id 的日志
             datasourceUid: logs
             customQuery: true
-            query: 'span.trace_id:"$${__trace.traceId}"'
+            query: 'trace_id:"$${__trace.traceId}"'
           serviceMap: { datasourceUid: metrics }
           nodeGraph: { enabled: true }
   dashboards.yaml: |
@@ -557,8 +567,8 @@ spec:
           readinessProbe:
             httpGet: { path: /api/health, port: http }
           resources:
-            requests: { cpu: 50m, memory: 96Mi }
-            limits: { memory: 192Mi }
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { memory: 512Mi }   # Grafana 13 首次启动的告警预热要 ~260–370Mi，192Mi 会超时退出
           volumeMounts:
             - { name: data, mountPath: /var/lib/grafana }
             - { name: provisioning, mountPath: /etc/grafana/provisioning/datasources/datasources.yaml, subPath: datasources.yaml }

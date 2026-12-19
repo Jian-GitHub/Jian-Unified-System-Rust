@@ -149,6 +149,16 @@ pub async fn append(
                 .execute(&mut *tx)
                 .await?;
         }
+        // 开户时的密码也算一次设置；迁移来的账户已带着 Go 版的时间，不覆盖。
+        E::Opened(SignInMethod::Password(_)) => {
+            sqlx::query(
+                "UPDATE apollo.account SET password_updated_at = COALESCE(password_updated_at, $2) WHERE id = $1",
+            )
+            .bind(id)
+            .bind(at)
+            .execute(&mut *tx)
+            .await?;
+        }
         E::PasswordChanged { .. } => {
             sqlx::query("UPDATE apollo.account SET password_updated_at = $2 WHERE id = $1")
                 .bind(id)

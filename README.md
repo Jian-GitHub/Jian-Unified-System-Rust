@@ -41,6 +41,7 @@ hermes/             通知邮件：事务内写发件箱，后台经 SMTP 投递
 jus-etl/            一次性迁移 Go 版 MySQL → PostgreSQL（默认演练并回滚，打印报告）
   apollo.rs         账户重放成凭证事件、Passkey 格式转换、联系方式加密
 migrations/         PostgreSQL 迁移（每个上下文一个 schema）
+deploy/             镜像（jus-server、JQuantum 计算节点）与 k8s 清单
 jus.example.toml    配置样例
 spec/apollo.md      Apollo 的全部不变量，一个文件写完
 ```

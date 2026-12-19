@@ -1,0 +1,13 @@
+[package]
+name = "jus-server"
+description = "JUS 的组合根：读配置、装配所有上下文、启动 HTTP 与 gRPC"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+apollo.workspace = true

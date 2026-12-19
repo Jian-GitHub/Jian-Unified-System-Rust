@@ -1,2 +1,47 @@
 # Jian-Unified-System-Rust
-Jian Unified System - Rust
+
+Jian Unified System 的 Rust 实现：一个模块化单体，每个限界上下文由一个纯内核 crate 与一个外壳 crate 组成，
+编译进同一个 `jus-server` 二进制，HTTP 与 gRPC 在同一进程里共用同一组用例。
+
+第一个上下文是 **Apollo**（身份与认证），从 Go 版重写而来。
+
+## 布局
+
+```
+Cargo.toml          workspace：统一 lints 与依赖版本
+jus-kernel/         跨上下文的最小共享：AccountId、Timestamp（一个文件）
+jus-server/         组合根：读配置、装配所有上下文、启动
+apollo-core/        Apollo 纯内核：无 async、无 I/O、无 unsafe
+  values.rs         全部值对象（INV-02、05、07、08）
+  credential.rs     CredentialSet：事件溯源的登录方式聚合（INV-01、02、04、06）
+  ceremony.rs       挑战会话的类型状态（INV-03）
+  grant.rs          子系统令牌（INV-05、06）
+  account.rs        账户资料与联系方式
+apollo/             Apollo 外壳：用例、HTTP、gRPC、Postgres、密码学（M1）
+spec/apollo.md      Apollo 的全部不变量，一个文件写完
+```
+
+## 代码组织原则
+
+理解或修改一个功能，最多打开两个文件：内核里一个，外壳里一个。
+
+- 按功能成文件，不按技术层碎拆；一个功能的用例、路由、类型写在同一个文件里。
+- 文件正常 150 到 600 行（含同文件测试）；超过 800 行 CI 警告，按概念拆分。
+- 目录不超过两层；测试与被测代码同文件。
+- trait 只在已有两个实现时存在；不为想象中的将来预建抽象。
+
+## 开发
+
+```sh
+cargo test                       # 全部测试，含性质测试
+cargo test invNN                 # 只跑某条不变量，例如 cargo test inv01
+cargo clippy --all-targets -- -D warnings
+```
+
+## 里程碑
+
+- **M0** 规格与内核：workspace、CI、`spec/apollo.md`、`apollo-core` 与全部性质测试。
+- **M1** 外壳与技术验证：`apollo` 外壳、Postgres 存储、Passkey 与 ML-KEM 两个 spike。
+- **M2** 契约测试：同一套黑盒套件同时跑 Go 版与 Rust 版。
+- **M3** ETL 与切换：MySQL → PostgreSQL 一次性迁移。
+- **M4** 收尾：子系统改用 JWKS 与 v2 gRPC，下线 Go 版。

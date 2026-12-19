@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = ["jus-kernel", "jus-server", "apollo-core", "apollo"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[workspace.dependencies]
+jus-kernel = { path = "jus-kernel" }
+apollo-core = { path = "apollo-core" }
+apollo = { path = "apollo" }
+thiserror = "2"
+zeroize = "1"
+proptest = "1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

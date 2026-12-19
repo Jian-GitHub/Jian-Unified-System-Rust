@@ -1,0 +1,19 @@
+[package]
+name = "apollo-core"
+description = "Apollo 的纯领域内核：无 async、无 I/O、无 unsafe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# 依赖白名单（CI 检查）：jus-kernel、thiserror、zeroize。新增依赖必须先改 spec/apollo.md 的纯度规则。
+[dependencies]
+jus-kernel.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

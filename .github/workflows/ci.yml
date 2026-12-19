@@ -1,0 +1,57 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: fmt
+        run: cargo fmt --all --check
+
+      - name: clippy
+        run: cargo clippy --workspace --all-targets --locked
+
+      - name: test
+        run: cargo test --workspace --locked
+
+      # spec/apollo.md「内核纯度规则」第 1 条：依赖白名单。
+      - name: apollo-core dependency whitelist
+        run: |
+          deps=$(cargo tree -p apollo-core -e normal --depth 1 --prefix none --locked \
+            | tail -n +2 | awk '{print $1}' | sort -u | tr '\n' ' ')
+          echo "apollo-core depends on: $deps"
+          [ "$deps" = "jus-kernel thiserror zeroize " ] || { echo "::error::apollo-core dependencies changed; update spec/apollo.md first"; exit 1; }
+          dev=$(cargo tree -p apollo-core -e dev --depth 1 --prefix none --locked \
+            | tail -n +2 | awk '{print $1}' | sort -u | grep -v -x -e jus-kernel -e thiserror -e zeroize | tr '\n' ' ')
+          [ "$dev" = "proptest " ] || { echo "::error::apollo-core dev-dependencies must be proptest only, got: $dev"; exit 1; }
+
+      # spec/apollo.md「内核纯度规则」第 2 条：无 async、无 I/O、不读时钟。
+      - name: apollo-core purity
+        run: |
+          # 注释行（// 与 //!）不算。
+          if grep -rnE '\basync\b|\bunsafe\b|std::(fs|net|process|thread)|SystemTime|Instant' apollo-core/src \
+            | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//'; then
+            echo "::error::apollo-core must stay pure (see spec/apollo.md)"; exit 1
+          fi
+
+      # 代码组织原则：超过 800 行就该按概念拆分（只警告，不阻断）。
+      - name: file size
+        run: |
+          find . -name '*.rs' -not -path './target/*' | while read -r f; do
+            n=$(wc -l < "$f")
+            if [ "$n" -gt 800 ]; then echo "::warning file=$f::$f has $n lines; split it by concept"; fi
+          done

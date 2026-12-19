@@ -2,6 +2,7 @@
 //!
 //! 用法：
 //!   jus-server                  按 JUS_CONFIG（默认 ./jus.toml）启动
+//!   jus-server worker           JQuantum 计算节点（MPI Pod 里运行，只读 database_url 与 [worker]）
 //!   jus-server keygen           生成一套新的密钥，粘贴进配置
 //!
 //! 所有上下文在同一个进程里，彼此直接调用 Rust 函数；HTTP 是唯一对外的门。
@@ -27,6 +28,15 @@ struct Config {
     apollo: apollo::Config,
     /// 不配置就不挂载 Hephaestus。
     hephaestus: Option<hephaestus::Config>,
+    /// 不配置就不发邮件：信留在发件箱里，配置好之后补发。
+    hermes: Option<hermes::Config>,
+}
+
+/// 计算节点只需要数据库与 MPI 环境，不需要 Apollo 的密钥。
+#[derive(Deserialize)]
+struct WorkerConfig {
+    database_url: String,
+    worker: jquantum::worker::Config,
 }
 
 fn default_listen() -> SocketAddr {
@@ -40,13 +50,23 @@ async fn main() -> anyhow::Result<()> {
         .json()
         .init();
 
-    if std::env::args().nth(1).as_deref() == Some("keygen") {
+    let command = std::env::args().nth(1);
+    if command.as_deref() == Some("keygen") {
         keygen();
         return Ok(());
     }
 
     let path = std::env::var("JUS_CONFIG").unwrap_or_else(|_| "jus.toml".into());
     let text = std::fs::read_to_string(&path).with_context(|| format!("read {path}"))?;
+    if command.as_deref() == Some("worker") {
+        let config: WorkerConfig = toml::from_str(&text).with_context(|| format!("parse {path}"))?;
+        let db = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&config.database_url)
+            .await
+            .context("connect to PostgreSQL")?;
+        return jquantum::worker::run(db, config.worker).await;
+    }
     let config: Config = toml::from_str(&text).with_context(|| format!("parse {path}"))?;
     url_check(&config.apollo.frontend_url)?;
     if config.apollo.turnstile.is_none() {
@@ -72,6 +92,11 @@ async fn main() -> anyhow::Result<()> {
         .route("/healthz", axum::routing::get(|| async { "ok" }));
     if let Some(c) = config.hephaestus {
         app = app.merge(hephaestus::Hephaestus::new(db.clone(), apollo.clone(), c)?.router());
+    }
+    app = app.merge(jquantum::JQuantum::new(db.clone(), apollo.clone()).router());
+    match config.hermes {
+        Some(c) => drop(hermes::spawn(db.clone(), apollo.clone(), c)),
+        None => tracing::warn!("Hermes is not configured: notification emails stay in the outbox"),
     }
     let app = app.layer(cors(&config.cors_origins)?);
 
@@ -134,6 +159,8 @@ mod tests {
         let text = include_str!("../../jus.example.toml");
         let config: super::Config = toml::from_str(text).expect("jus.example.toml must stay valid");
         assert_eq!(config.apollo.sso_clients[0].scope, 4);
-        assert!(config.hephaestus.is_some());
+        assert!(config.hephaestus.is_some() && config.hermes.is_some());
+        let worker: super::WorkerConfig = toml::from_str(text).expect("the worker reads the same file");
+        assert_eq!(worker.worker.mpirun_args, ["--allow-run-as-root"]);
     }
 }

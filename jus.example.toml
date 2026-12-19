@@ -57,3 +57,25 @@ state_secret = "…至少 32 个字符…"
 # cookie_name = "hephaestus_session"
 # cookie_secure = true
 origins = ["https://hephaestus.example.com"]
+
+[hermes]                   # 通知邮件；不配置时信留在发件箱里
+host = "smtp.example.com"
+# port = 465               # 465 直接 TLS；用 587 时把 starttls 设为 true
+# starttls = false
+username = "noreply@example.com"
+password = "…"
+from = "noreply@example.com"
+# display_name = "Hermes"
+
+# JQuantum 计算节点（jus-server worker）读同一个文件里的 database_url 与这一节。
+# work_dir 必须是所有计算节点共享的卷：每个 MPI 进程都要在同一路径看到程序与参数。
+[worker]
+work_dir = "/jquantum/work"
+include_dir = "/jquantum"          # 含 quest/include/quest.h 与 quest/include/jquantum.h
+lib_dir = "/jquantum/lib"          # libQuEST-fp2+mt+mpi.so 与 libjquantum.so
+mpirun_args = ["--allow-run-as-root"]
+# mpicxx = "mpicxx"
+# mpirun = "mpirun"
+# compile_minutes = 10
+# run_hours = 24
+# reserved_mib = 2048

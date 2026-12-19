@@ -1,0 +1,31 @@
+[package]
+name = "jquantum"
+description = "JQuantum：量子电路作业的 HTTP 接口与 MPI 计算节点"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+jquantum-core.workspace = true
+apollo.workspace = true
+apollo-core.workspace = true
+hermes.workspace = true
+jus-kernel.workspace = true
+tokio = { workspace = true, features = ["process", "fs", "sync"] }
+axum.workspace = true
+sqlx.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+base64.workspace = true
+rand_core.workspace = true
+zip.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+tower.workspace = true
+http-body-util.workspace = true

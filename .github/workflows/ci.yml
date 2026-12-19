@@ -57,11 +57,18 @@ jobs:
           echo "hephaestus-core depends on: $deps"
           [ "$deps" = "serde serde_json sha2 " ] || { echo "::error::hephaestus-core dependencies changed"; exit 1; }
 
+      - name: jquantum-core dependency whitelist
+        run: |
+          deps=$(cargo tree -p jquantum-core -e normal --depth 1 --prefix none --locked \
+            | tail -n +2 | awk '{print $1}' | sort -u | tr '\n' ' ')
+          echo "jquantum-core depends on: $deps"
+          [ "$deps" = "serde serde_json " ] || { echo "::error::jquantum-core dependencies changed"; exit 1; }
+
       # spec/apollo.md「内核纯度规则」第 2 条：无 async、无 I/O、不读时钟。所有 *-core 同样适用。
       - name: kernel purity
         run: |
           # 注释行（// 与 //!）不算。
-          if grep -rnE '\basync\b|\bunsafe\b|std::(fs|net|process|thread)|SystemTime|Instant' apollo-core/src hephaestus-core/src \
+          if grep -rnE '\basync\b|\bunsafe\b|std::(fs|net|process|thread)|SystemTime|Instant' apollo-core/src hephaestus-core/src jquantum-core/src \
             | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//'; then
             echo "::error::kernel crates must stay pure (see spec/apollo.md)"; exit 1
           fi

@@ -464,15 +464,25 @@ async fn set_notification(apollo: &Apollo, account: AccountId, sealed: Option<St
     Ok(done())
 }
 
-/// 通知邮箱的明文，供同进程的通知模块发信使用。
-pub async fn notification_email(apollo: &Apollo, account: AccountId) -> AppResult<Option<Email>> {
-    let row = sqlx::query("SELECT notification_email FROM apollo.account WHERE id = $1")
+/// 发通知用：通知邮箱的明文与称呼。没有通知邮箱时为 None；称呼缺省为 "User"。
+pub async fn notification_target(apollo: &Apollo, account: AccountId) -> AppResult<Option<(Email, String)>> {
+    let row = sqlx::query("SELECT notification_email, given_name, family_name FROM apollo.account WHERE id = $1")
         .bind(account.get() as i64)
         .fetch_optional(&apollo.db)
         .await?;
-    Ok(row
-        .and_then(|r| r.get::<Option<String>, _>(0))
-        .and_then(|s| apollo.vault.open_email(&s)))
+    Ok(row.and_then(|r| {
+        let email = apollo.vault.open_email(&r.get::<Option<String>, _>(0)?)?;
+        let name = format!("{} {}", r.get::<String, _>(1), r.get::<String, _>(2))
+            .trim()
+            .to_owned();
+        Some((email, if name.is_empty() { "User".into() } else { name }))
+    }))
+}
+
+/// 测试辅助：用这个 Apollo 的密钥封装一个邮箱，供其他上下文的集成测试直接造数据。
+#[doc(hidden)]
+pub fn seal_for_tests(apollo: &Apollo, email: &str) -> String {
+    apollo.vault.seal_email(&Email::parse(email).expect("test email"))
 }
 
 // ───────────────────────────── 改密与删号 ─────────────────────────────

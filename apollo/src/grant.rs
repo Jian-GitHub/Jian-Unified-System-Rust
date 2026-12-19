@@ -100,6 +100,30 @@ pub(crate) async fn issue(
     Ok((grant, value))
 }
 
+/// 测试辅助：造一个最小账户并签发一个子系统令牌，供其他上下文的集成测试使用。
+#[doc(hidden)]
+pub async fn grant_for_tests(apollo: &Apollo, scope: Scope) -> (AccountId, String) {
+    let id: i64 = sqlx::query_scalar("SELECT nextval('apollo.account_id')")
+        .fetch_one(&apollo.db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO apollo.account (id, language) VALUES ($1, 'en')")
+        .bind(id)
+        .execute(&apollo.db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO apollo.credential_view (account_id, auth_version, has_password) VALUES ($1, 0, false)")
+        .bind(id)
+        .execute(&apollo.db)
+        .await
+        .unwrap();
+    let account = AccountId::new(id as u64).unwrap();
+    let (_, token) = issue(apollo, account, Label::parse("test").unwrap(), scope)
+        .await
+        .unwrap();
+    (account, token)
+}
+
 fn view(g: &Grant, value: String) -> Value {
     json!({
         "id": g.id().get().to_string(),

@@ -1,0 +1,20 @@
+[package]
+name = "hermes"
+description = "Hermes：通知邮件的发件箱与 SMTP 投递"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+apollo.workspace = true
+jus-kernel.workspace = true
+tokio.workspace = true
+sqlx.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+lettre.workspace = true

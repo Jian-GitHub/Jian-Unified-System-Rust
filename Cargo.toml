@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["jus-kernel", "jus-server", "apollo-core", "apollo", "hephaestus-core", "hephaestus"]
+members = ["jus-kernel", "jus-server", "apollo-core", "apollo", "hephaestus-core", "hephaestus", "jquantum-core", "jquantum", "hermes"]
 
 [workspace.package]
 version = "0.1.0"
@@ -15,6 +15,10 @@ apollo-core = { path = "apollo-core" }
 apollo = { path = "apollo" }
 hephaestus-core = { path = "hephaestus-core" }
 hephaestus = { path = "hephaestus" }
+jquantum-core = { path = "jquantum-core" }
+jquantum = { path = "jquantum" }
+hermes = { path = "hermes" }
+lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "tokio1-rustls", "aws-lc-rs", "webpki-roots", "hostname", "pool"] }
 thiserror = "2"
 zeroize = "1"
 proptest = "1"

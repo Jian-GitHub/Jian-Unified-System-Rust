@@ -12,6 +12,8 @@ workspace = true
 [dependencies]
 apollo.workspace = true
 hephaestus.workspace = true
+jquantum.workspace = true
+hermes.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 serde.workspace = true

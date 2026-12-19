@@ -3,7 +3,8 @@
 Jian Unified System 的 Rust 实现：一个模块化单体，每个限界上下文由一个纯内核 crate 与一个外壳 crate 组成，
 编译进同一个 `jus-server` 二进制。上下文之间直接调用 Rust 函数，不走网络；HTTP 是唯一对外的门。
 
-上下文：**Apollo**（身份与认证）、**Hephaestus**（收入记录），从 Go 版重写而来。
+上下文：**Apollo**（身份与认证）、**Hephaestus**（收入记录）、**JQuantum**（量子电路模拟）、**Hermes**（通知邮件），
+从 Go 版重写而来。没有 gRPC：唯一的远端调用者是浏览器和 JQuantum 的 Python 客户端，它们都走 HTTP。
 
 ## 布局
 
@@ -31,6 +32,12 @@ hephaestus-core/    Hephaestus 纯内核：收入记录、AimerHQ 工资规则�
 hephaestus/         Hephaestus 外壳：经 Apollo SSO 登录的收入 API
   session.rs        登录、会话、CSRF；端到端测试
   records.rs imports.rs files.rs   记录与报表、导入与 Google Sheets、CSV/XLSX 解析
+jquantum-core/      JQuantum 纯内核：电路结构校验、QuEST C++ 生成、集群容量
+  codegen.rs        门表与代码生成
+jquantum/           JQuantum 外壳
+  lib.rs            提交、取结果、集群信息（Python 客户端的接口）
+  worker.rs         计算节点：心跳、取作业、mpicxx 编译、mpirun 执行
+hermes/             通知邮件：事务内写发件箱，后台经 SMTP 投递（一个文件）
 migrations/         PostgreSQL 迁移（每个上下文一个 schema）
 jus.example.toml    配置样例
 spec/apollo.md      Apollo 的全部不变量，一个文件写完
@@ -57,6 +64,7 @@ JUS_TEST_DATABASE_URL=postgres://postgres@localhost:5432/jus cargo test
 
 cargo run -p jus-server -- keygen   # 生成密钥
 JUS_CONFIG=jus.toml cargo run -p jus-server
+JUS_CONFIG=jus.toml cargo run -p jus-server -- worker   # JQuantum 计算节点（需要 MPI 与 QuEST）
 ```
 
 ## 里程碑

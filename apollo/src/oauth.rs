@@ -65,8 +65,6 @@ pub struct ProviderConfig {
 pub struct TurnstileConfig {
     pub secret: String,
     pub hostname: String,
-    #[serde(default)]
-    pub action: String,
 }
 
 /// 各提供方的默认端点；测试与自建网关可在配置里覆盖。
@@ -215,7 +213,13 @@ async fn fetch_profile(apollo: &Apollo, provider: Provider, code: &str, verifier
 }
 
 /// Cloudflare Turnstile。未配置时（本地开发）放行，并在启动日志里提示。
-pub(crate) async fn verify_turnstile(apollo: &Apollo, response: &str, ip: Option<IpAddr>) -> AppResult<()> {
+/// `action` 是前端渲染小组件时传的 action（登录表单是 "login"），每个入口各自校验自己的。
+pub(crate) async fn verify_turnstile(
+    apollo: &Apollo,
+    response: &str,
+    ip: Option<IpAddr>,
+    action: &str,
+) -> AppResult<()> {
     let Some(t) = &apollo.config.turnstile else {
         return Ok(());
     };
@@ -237,9 +241,22 @@ pub(crate) async fn verify_turnstile(apollo: &Apollo, response: &str, ip: Option
         .json()
         .await
         .map_err(AppError::unavailable)?;
-    let ok =
-        result["success"] == true && result["hostname"] == t.hostname.as_str() && result["action"] == t.action.as_str();
-    if ok { Ok(()) } else { Err(AppError::Challenge) }
+    if turnstile_accepts(&result, &t.hostname, action) {
+        Ok(())
+    } else {
+        tracing::warn!(
+            target: "activity",
+            error_codes = %result["error-codes"],
+            hostname = %result["hostname"],
+            action = %result["action"],
+            "turnstile rejected"
+        );
+        Err(AppError::Challenge)
+    }
+}
+
+fn turnstile_accepts(result: &Value, hostname: &str, action: &str) -> bool {
+    result["success"] == true && result["hostname"] == hostname && result["action"] == action
 }
 
 // ───────────────────────────── 握手状态的存取 ─────────────────────────────
@@ -562,4 +579,21 @@ async fn remove(State(apollo): State<Arc<Apollo>>, s: Session, Body(req): Body<R
         })
         .await?;
     apollo.after_credential_change(s.account, sign_out).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::turnstile_accepts;
+    use serde_json::json;
+
+    #[test]
+    fn turnstile_checks_success_hostname_and_the_endpoint_action() {
+        let ok = json!({"success": true, "hostname": "account.example.com", "action": "login"});
+        assert!(turnstile_accepts(&ok, "account.example.com", "login"));
+        // 生产事故 2026-12-19：前端传 action="login"，旧代码拿配置里的空串比对，全部拒绝。
+        assert!(!turnstile_accepts(&ok, "account.example.com", ""));
+        assert!(!turnstile_accepts(&ok, "evil.example.com", "login"));
+        let failed = json!({"success": false, "hostname": "account.example.com", "action": "login"});
+        assert!(!turnstile_accepts(&failed, "account.example.com", "login"));
+    }
 }

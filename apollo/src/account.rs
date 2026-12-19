@@ -148,7 +148,7 @@ async fn login(State(apollo): State<Arc<Apollo>>, ip: ClientIp, Body(req): Body<
     if req.email.is_empty() || req.password.is_empty() {
         return Err(AppError::Invalid);
     }
-    crate::oauth::verify_turnstile(&apollo, &req.cloudflare_token, ip.0).await?;
+    crate::oauth::verify_turnstile(&apollo, &req.cloudflare_token, ip.0, "login").await?;
 
     // 不存在的账户与错误密码：同一个错误，同样的耗时（FR-02）。
     let found = match Email::parse(&req.email) {

@@ -23,12 +23,16 @@ spec:
   template:
     metadata:
       labels: { app: jus-server }
+      annotations:   # 指标抓取（VictoriaMetrics / Prometheus 都认这组注解）
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9464"
     spec:
+      terminationGracePeriodSeconds: 30   # SIGTERM 后停止接新连接，把手上的请求做完
       securityContext: { runAsNonRoot: true, runAsUser: 10001 }
       containers:
         - name: jus-server
           image: ghcr.io/jian-github/jus-server:latest
-          ports: [{ containerPort: 8080, name: http }]
+          ports: [{ containerPort: 8080, name: http }, { containerPort: 9464, name: metrics }]
           volumeMounts:
             - { name: config, mountPath: /etc/jus, readOnly: true }
           readinessProbe:

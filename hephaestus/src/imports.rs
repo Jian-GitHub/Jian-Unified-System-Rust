@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use apollo::http::AppError;
+use apollo::http::{AppError, activity};
 use apollo::sso::{SheetsAction, SheetsResult};
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, State};
@@ -24,26 +24,71 @@ use crate::{Body, Ctx, HError, HResult, Hephaestus, Out, Params, owner_id};
 
 pub fn routes() -> Router<Arc<Hephaestus>> {
     Router::new()
-        .route("/api/v1/sources", post(create_source).get(list_sources))
-        .route("/api/v1/sources/{id}", delete(delete_source))
+        .route(
+            "/api/v1/sources",
+            activity("hephaestus.source.create", post(create_source))
+                .merge(activity("hephaestus.source.list", get(list_sources))),
+        )
+        .route(
+            "/api/v1/sources/{id}",
+            activity("hephaestus.source.delete", delete(delete_source)),
+        )
         .route(
             "/api/v1/imports",
-            post(stage)
-                .layer(DefaultBodyLimit::max(crate::files::MAX_FILE + (1 << 20)))
-                .get(list_batches),
+            activity(
+                "hephaestus.import.upload",
+                post(stage).layer(DefaultBodyLimit::max(crate::files::MAX_FILE + (1 << 20))),
+            )
+            .merge(activity("hephaestus.import.list", get(list_batches))),
         )
-        .route("/api/v1/imports/{id}", get(get_batch))
-        .route("/api/v1/imports/{id}/trash", post(trash))
-        .route("/api/v1/imports/{id}/sheet", get(read_sheet))
-        .route("/api/v1/imports/{id}/mapping", put(preview))
-        .route("/api/v1/imports/{id}/rows", get(rows))
-        .route("/api/v1/imports/{id}/commit", post(commit))
-        .route("/api/v1/imports/{id}/cancel", post(cancel))
-        .route("/api/v1/google/status", get(google_status))
-        .route("/api/v1/google/connect", post(google_connect))
-        .route("/api/v1/google/disconnect", post(google_disconnect))
-        .route("/api/v1/google/callback", get(google_callback))
-        .route("/api/v1/google/imports", post(google_stage))
+        .route(
+            "/api/v1/imports/{id}",
+            activity("hephaestus.import.read", get(get_batch)),
+        )
+        .route(
+            "/api/v1/imports/{id}/trash",
+            activity("hephaestus.import.trash", post(trash)),
+        )
+        .route(
+            "/api/v1/imports/{id}/sheet",
+            activity("hephaestus.import.sheet", get(read_sheet)),
+        )
+        .route(
+            "/api/v1/imports/{id}/mapping",
+            activity("hephaestus.import.map", put(preview)),
+        )
+        .route(
+            "/api/v1/imports/{id}/rows",
+            activity("hephaestus.import.rows", get(rows)),
+        )
+        .route(
+            "/api/v1/imports/{id}/commit",
+            activity("hephaestus.import.commit", post(commit)),
+        )
+        .route(
+            "/api/v1/imports/{id}/cancel",
+            activity("hephaestus.import.cancel", post(cancel)),
+        )
+        .route(
+            "/api/v1/google/status",
+            activity("hephaestus.google.status", get(google_status)),
+        )
+        .route(
+            "/api/v1/google/connect",
+            activity("hephaestus.google.connect", post(google_connect)),
+        )
+        .route(
+            "/api/v1/google/disconnect",
+            activity("hephaestus.google.disconnect", post(google_disconnect)),
+        )
+        .route(
+            "/api/v1/google/callback",
+            activity("hephaestus.google.callback", get(google_callback)),
+        )
+        .route(
+            "/api/v1/google/imports",
+            activity("hephaestus.import.google", post(google_stage)),
+        )
 }
 
 // ───────────────────────────── 存储 ─────────────────────────────

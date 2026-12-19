@@ -20,15 +20,24 @@ use sqlx::postgres::PgRow;
 
 use crate::Apollo;
 use crate::account::date_json;
-use crate::http::{AppError, AppResult, Body, Data, Session, done};
+use crate::http::{AppError, AppResult, Body, Data, Session, activity, done};
 use crate::passkey::PageReq;
 use crate::store::{self, from_time, to_time};
 
 pub fn routes() -> Router<Arc<Apollo>> {
     Router::new()
-        .route("/v1/account/security/GenerateSubsystemToken", post(generate))
-        .route("/v1/account/security/GetTenSubsystemTokens", post(list))
-        .route("/v1/account/security/RemoveSubsystemToken", post(remove))
+        .route(
+            "/v1/account/security/GenerateSubsystemToken",
+            activity("apollo.grant.issue", post(generate)),
+        )
+        .route(
+            "/v1/account/security/GetTenSubsystemTokens",
+            activity("apollo.grant.list", post(list)),
+        )
+        .route(
+            "/v1/account/security/RemoveSubsystemToken",
+            activity("apollo.grant.revoke", post(remove)),
+        )
         .route("/.well-known/jwks.json", get(jwks))
 }
 

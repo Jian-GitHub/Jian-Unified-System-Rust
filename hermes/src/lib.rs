@@ -118,10 +118,12 @@ where
                     .bind(id)
                     .execute(&mut *tx)
                     .await?;
+                tracing::info!(target: "activity", action = "hermes.email.send", id, "email sent");
             }
             Err(reason) => {
-                tracing::warn!(%reason, id, "email delivery failed");
                 let give_up = attempts + 1 >= MAX_ATTEMPTS;
+                let outcome = if give_up { "gave_up" } else { "retry" };
+                tracing::warn!(target: "activity", action = "hermes.email.send", outcome, %reason, id, "email delivery failed");
                 sqlx::query(
                     "UPDATE hermes.outbox SET attempts = attempts + 1,
                        next_attempt_at = now() + make_interval(mins => (1 << LEAST(attempts, 10))::int),

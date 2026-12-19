@@ -223,7 +223,7 @@ async fn claim_and_run(db: &PgPool, config: &Config, me: &Me) -> anyhow::Result<
         .await?;
     }
     tx.commit().await?;
-    tracing::info!(job = %job.id, "job started");
+    tracing::info!(target: "activity", action = "jquantum.job.start", job = %job.id, "job started");
 
     let structure: serde_json::Value = row.get("structure");
     let params: Vec<u8> = row.get("params");
@@ -339,7 +339,7 @@ async fn finish(db: &PgPool, job: &Job, outcome: Outcome) -> sqlx::Result<()> {
                 .bind(result)
                 .execute(&mut *tx)
                 .await?;
-            tracing::info!(job = %job.id, "job finished");
+            tracing::info!(target: "activity", action = "jquantum.job.finish", job = %job.id, "job finished");
             ("JQuantum Job is Finished (Success)", String::new())
         }
         Outcome::Failed(state, reason) => {
@@ -349,7 +349,7 @@ async fn finish(db: &PgPool, job: &Job, outcome: Outcome) -> sqlx::Result<()> {
                 .bind(reason)
                 .execute(&mut *tx)
                 .await?;
-            tracing::warn!(job = %job.id, %reason, "job failed");
+            tracing::warn!(target: "activity", action = "jquantum.job.finish", outcome = "failed", job = %job.id, %reason, "job failed");
             ("JQuantum Job is Finished (Failed)", format!("Error info:\n{reason}"))
         }
     };

@@ -30,17 +30,23 @@ use url::Url;
 use crate::Apollo;
 use crate::account::login_data;
 use crate::crypto::{pkce_challenge, random_token, same};
-use crate::http::{AppError, AppResult, Body, ClientIp, Data, Session};
+use crate::http::{AppError, AppResult, Body, ClientIp, Data, Session, activity};
 use crate::store::{self, Codec};
 
 pub fn routes() -> Router<Arc<Apollo>> {
     Router::new()
-        .route("/v1/thirdParty/Continue", post(continue_with))
-        .route("/v1/thirdParty/Bind", post(bind))
-        .route("/v1/thirdParty/Callback/{provider}", get(callback))
-        .route("/v1/thirdParty/handoff", post(handoff))
-        .route("/v1/thirdParty/GetInfo", post(list))
-        .route("/v1/thirdParty/Remove", post(remove))
+        .route(
+            "/v1/thirdParty/Continue",
+            activity("apollo.oauth.start", post(continue_with)),
+        )
+        .route("/v1/thirdParty/Bind", activity("apollo.oauth.bind_start", post(bind)))
+        .route(
+            "/v1/thirdParty/Callback/{provider}",
+            activity("apollo.oauth.callback", get(callback)),
+        )
+        .route("/v1/thirdParty/handoff", activity("apollo.login.oauth", post(handoff)))
+        .route("/v1/thirdParty/GetInfo", activity("apollo.oauth.list", post(list)))
+        .route("/v1/thirdParty/Remove", activity("apollo.oauth.unlink", post(remove)))
 }
 
 // ───────────────────────────── 配置与提供方协议 ─────────────────────────────

@@ -12,6 +12,7 @@ Jian Unified System 的 Rust 实现：一个模块化单体，每个限界上下
 Cargo.toml          workspace：统一 lints 与依赖版本
 jus-kernel/         跨上下文的最小共享：AccountId、Timestamp（一个文件）
 jus-server/         组合根：读配置、装配所有上下文、启动
+  telemetry.rs      可观测性：JSON 日志、OTLP 追踪、Prometheus 指标、活动审计
 apollo-core/        Apollo 纯内核：无 async、无 I/O、无 unsafe
   values.rs         全部值对象（INV-02、05、07、08）
   credential.rs     CredentialSet：事件溯源的登录方式聚合（INV-01、02、04、06）
@@ -45,6 +46,19 @@ deploy/             镜像（jus-server、JQuantum 计算节点）与 k8s 清单
 jus.example.toml    配置样例
 spec/apollo.md      Apollo 的全部不变量，一个文件写完
 ```
+
+## 可观测性
+
+一个请求留下三种信号，用同一组标识串起来（`request_id`、`trace_id`、`enduser.id`）：
+
+- **日志**：stdout 上的 JSON，一个请求一行访问日志，含路由模板、状态、耗时、活动名与结果、账户。
+- **追踪**：OTLP/HTTP 发往 Collector，按 W3C `traceparent` 接上 Istio 网关的链路。
+- **指标**：`:9464/metrics`。`jus_http_requests_total`、`jus_http_request_duration_seconds`（RED）、
+  `jus_activity_total{action,outcome}`（业务活动）、`jus_db_pool_*`、`jus_uptime_seconds`。
+
+每个对外接口在路由表里有一个活动名（`apollo.login.password`、`hephaestus.import.commit`……），
+失败带具体种类（`denied`、`challenge_failed`、`version_conflict`……）。凭证事件、量子作业、邮件投递
+等后台事实写成 `target: "activity"` 的事件。标签全部来自静态表，时间序列的数量有界。
 
 ## 代码组织原则
 

@@ -20,14 +20,14 @@ use url::Url;
 
 use crate::Apollo;
 use crate::crypto::{pkce_challenge, random_token, same, sha256_hex};
-use crate::http::{AppError, AppResult, Body, Data, Session, done};
+use crate::http::{AppError, AppResult, Body, Data, Session, activity, done};
 use crate::oauth::authorize_url;
 use crate::store::{self, Codec, to_time};
 
 pub fn routes() -> Router<Arc<Apollo>> {
     Router::new()
-        .route("/v1/sso/logout", post(logout))
-        .route("/v1/sso/authorize", post(authorize))
+        .route("/v1/sso/logout", activity("apollo.sso.logout", post(logout)))
+        .route("/v1/sso/authorize", activity("apollo.sso.authorize", post(authorize)))
 }
 
 #[derive(Clone, Deserialize)]

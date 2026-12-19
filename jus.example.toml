@@ -67,6 +67,11 @@ password = "…"
 from = "noreply@example.com"
 # display_name = "Hermes"
 
+[telemetry]                # 可观测性；整节可省略：仍有 JSON 日志与本地指标端口
+otlp_endpoint = "http://otel-collector.observability:4318"   # 追踪发往 OpenTelemetry Collector；不写就不发
+# sample_ratio = 0.2       # 根采样率；网关已决定采样时跟随网关
+# metrics_listen = "0.0.0.0:9464"   # Prometheus 指标，只在集群内抓取
+
 # JQuantum 计算节点（jus-server worker）读同一个文件里的 database_url 与这一节。
 # work_dir 必须是所有计算节点共享的卷：每个 MPI 进程都要在同一路径看到程序与参数。
 [worker]

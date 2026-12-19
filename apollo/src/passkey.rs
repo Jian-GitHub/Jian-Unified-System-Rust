@@ -24,20 +24,44 @@ use webauthn_rs::prelude::*;
 
 use crate::account::{date_json, login_data};
 use crate::crypto::random_token;
-use crate::http::{AppError, AppResult, Body, ClientIp, Data, Session};
+use crate::http::{AppError, AppResult, Body, ClientIp, Data, Session, activity};
 use crate::store::{self, Codec};
 use crate::{Apollo, WebAuthnConfig};
 
 pub fn routes() -> Router<Arc<Apollo>> {
     Router::new()
-        .route("/v1/passkeys/registration/start", post(registration_start))
-        .route("/v1/passkeys/registration/finish", post(registration_finish))
-        .route("/v1/passkeys/login/start", post(login_start))
-        .route("/v1/passkeys/login/finish", post(login_finish))
-        .route("/v1/passkeys/bind/start", post(bind_start))
-        .route("/v1/passkeys/bind/finish", post(bind_finish))
-        .route("/v1/account/security/GetTenPasskeys", post(list))
-        .route("/v1/account/security/RemovePasskey", post(remove))
+        .route(
+            "/v1/passkeys/registration/start",
+            activity("apollo.passkey.register_start", post(registration_start)),
+        )
+        .route(
+            "/v1/passkeys/registration/finish",
+            activity("apollo.account.register_passkey", post(registration_finish)),
+        )
+        .route(
+            "/v1/passkeys/login/start",
+            activity("apollo.login.passkey_start", post(login_start)),
+        )
+        .route(
+            "/v1/passkeys/login/finish",
+            activity("apollo.login.passkey", post(login_finish)),
+        )
+        .route(
+            "/v1/passkeys/bind/start",
+            activity("apollo.passkey.bind_start", post(bind_start)),
+        )
+        .route(
+            "/v1/passkeys/bind/finish",
+            activity("apollo.passkey.bind", post(bind_finish)),
+        )
+        .route(
+            "/v1/account/security/GetTenPasskeys",
+            activity("apollo.passkey.list", post(list)),
+        )
+        .route(
+            "/v1/account/security/RemovePasskey",
+            activity("apollo.passkey.remove", post(remove)),
+        )
 }
 
 pub fn build(c: &WebAuthnConfig) -> anyhow::Result<Webauthn> {

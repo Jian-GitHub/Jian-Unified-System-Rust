@@ -2,11 +2,12 @@
 
 use std::sync::Arc;
 
+use apollo::http::activity;
 use axum::Router;
 use axum::extract::{Path, State};
 use axum::http::header;
 use axum::response::IntoResponse;
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hephaestus_core::record::{
@@ -22,16 +23,46 @@ use crate::{Body, Ctx, HError, HResult, Hephaestus, Out, Params, owner_id};
 
 pub fn routes() -> Router<Arc<Hephaestus>> {
     Router::new()
-        .route("/api/v1/work-records", post(create).get(list))
-        .route("/api/v1/work-records/{id}", get(get_one).patch(update))
-        .route("/api/v1/work-records/{id}/archive", post(archive))
-        .route("/api/v1/work-records/{id}/restore", post(restore))
-        .route("/api/v1/work-records/{id}/overrides/{field}", delete(clear_override))
-        .route("/api/v1/work-records/{id}/revisions", get(revisions))
-        .route("/api/v1/income-summary", get(summary))
-        .route("/api/v1/income-calendar", get(calendar))
-        .route("/api/v1/income-series", get(series))
-        .route("/api/v1/income-export.csv", get(export))
+        .route(
+            "/api/v1/work-records",
+            activity("hephaestus.record.create", post(create)).merge(activity("hephaestus.record.list", get(list))),
+        )
+        .route(
+            "/api/v1/work-records/{id}",
+            activity("hephaestus.record.read", get(get_one)).merge(activity("hephaestus.record.update", patch(update))),
+        )
+        .route(
+            "/api/v1/work-records/{id}/archive",
+            activity("hephaestus.record.archive", post(archive)),
+        )
+        .route(
+            "/api/v1/work-records/{id}/restore",
+            activity("hephaestus.record.restore", post(restore)),
+        )
+        .route(
+            "/api/v1/work-records/{id}/overrides/{field}",
+            activity("hephaestus.record.clear_override", delete(clear_override)),
+        )
+        .route(
+            "/api/v1/work-records/{id}/revisions",
+            activity("hephaestus.record.revisions", get(revisions)),
+        )
+        .route(
+            "/api/v1/income-summary",
+            activity("hephaestus.report.summary", get(summary)),
+        )
+        .route(
+            "/api/v1/income-calendar",
+            activity("hephaestus.report.calendar", get(calendar)),
+        )
+        .route(
+            "/api/v1/income-series",
+            activity("hephaestus.report.series", get(series)),
+        )
+        .route(
+            "/api/v1/income-export.csv",
+            activity("hephaestus.report.export", get(export)),
+        )
 }
 
 // ───────────────────────────── 存储 ─────────────────────────────

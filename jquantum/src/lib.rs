@@ -15,7 +15,7 @@ use std::io::Read;
 use std::sync::Arc;
 
 use apollo::Apollo;
-use apollo::http::AppError;
+use apollo::http::{AppError, activity};
 use apollo_core::values::Scope;
 use axum::extract::{DefaultBodyLimit, Multipart, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -47,9 +47,15 @@ impl JQuantum {
 
     pub fn router(self: &Arc<Self>) -> Router {
         Router::new()
-            .route("/v1/job/submit", post(submit))
-            .route("/v1/job/retrieveResult", post(retrieve_result))
-            .route("/v1/job/clusterInfo", post(cluster_info))
+            .route("/v1/job/submit", activity("jquantum.job.submit", post(submit)))
+            .route(
+                "/v1/job/retrieveResult",
+                activity("jquantum.job.result", post(retrieve_result)),
+            )
+            .route(
+                "/v1/job/clusterInfo",
+                activity("jquantum.cluster.info", post(cluster_info)),
+            )
             .layer(DefaultBodyLimit::max(MAX_UPLOAD + 64 * 1024))
             .with_state(self.clone())
     }
@@ -60,14 +66,17 @@ impl JQuantum {
             .and_then(|v| v.to_str().ok())
             .ok_or(JError(StatusCode::UNAUTHORIZED, "missing token".into()))?;
         let token = raw.strip_prefix("Bearer ").unwrap_or(raw).trim();
-        self.apollo
+        let account = self
+            .apollo
             .check_grant(token, Scope::JQUANTUM)
             .await
             .map_err(|e| match e {
                 AppError::Unavailable(reason) => JError::unavailable(reason),
                 AppError::Forbidden => JError(StatusCode::FORBIDDEN, "token lacks JQuantum permission".into()),
                 _ => JError(StatusCode::UNAUTHORIZED, "invalid token".into()),
-            })
+            })?;
+        apollo::http::record_user(account);
+        Ok(account)
     }
 }
 

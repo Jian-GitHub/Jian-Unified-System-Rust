@@ -18,6 +18,8 @@ use serde::Deserialize;
 use sqlx::postgres::PgPoolOptions;
 use tower_http::cors::CorsLayer;
 
+mod telemetry;
+
 #[derive(Deserialize)]
 struct Config {
     database_url: String,
@@ -31,6 +33,9 @@ struct Config {
     hephaestus: Option<hephaestus::Config>,
     /// 不配置就不发邮件：信留在发件箱里，配置好之后补发。
     hermes: Option<hermes::Config>,
+    /// 追踪、指标的去处；不写就只有日志与本地指标端口。
+    #[serde(default)]
+    telemetry: telemetry::Config,
 }
 
 /// 计算节点只需要数据库与 MPI 环境，不需要 Apollo 的密钥。
@@ -46,13 +51,9 @@ fn default_listen() -> SocketAddr {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .json()
-        .init();
-
     let command = std::env::args().nth(1);
     if command.as_deref() == Some("keygen") {
+        telemetry::logs_only();
         keygen();
         return Ok(());
     }
@@ -60,6 +61,7 @@ async fn main() -> anyhow::Result<()> {
     let path = std::env::var("JUS_CONFIG").unwrap_or_else(|_| "jus.toml".into());
     let text = std::fs::read_to_string(&path).with_context(|| format!("read {path}"))?;
     if command.as_deref() == Some("worker") {
+        telemetry::logs_only();
         let config: WorkerConfig = toml::from_str(&text).with_context(|| format!("parse {path}"))?;
         let db = PgPoolOptions::new()
             .max_connections(4)
@@ -69,6 +71,14 @@ async fn main() -> anyhow::Result<()> {
         return jquantum::worker::run(db, config.worker).await;
     }
     let config: Config = toml::from_str(&text).with_context(|| format!("parse {path}"))?;
+    // 命令行用途只要日志；服务进程装上追踪与指标，guard 活到 main 结束，退出前把追踪发完。
+    let (_guard, metrics) = if command.is_some() {
+        telemetry::logs_only();
+        (None, None)
+    } else {
+        let (g, m) = telemetry::init(&config.telemetry)?;
+        (Some(g), Some(m))
+    };
     url_check(&config.apollo.frontend_url)?;
     if config.apollo.turnstile.is_none() {
         tracing::warn!("Turnstile is not configured: password login skips the human check");
@@ -112,16 +122,42 @@ async fn main() -> anyhow::Result<()> {
         Some(c) => drop(hermes::spawn(db.clone(), apollo.clone(), c)),
         None => tracing::warn!("Hermes is not configured: notification emails stay in the outbox"),
     }
-    let app = app.layer(cors(&config.cors_origins)?);
+    // observe 用 route_layer 才能读到匹配的路由模板（/v1/user/{id} 而不是具体 id），指标的基数因此有界。
+    let app = app
+        .route_layer(axum::middleware::from_fn(telemetry::observe))
+        .layer(cors(&config.cors_origins)?);
+    if let Some(handle) = metrics {
+        let (listen, db) = (config.telemetry.metrics_listen, db.clone());
+        tokio::spawn(async move {
+            if let Err(e) = telemetry::serve_metrics(listen, handle, db).await {
+                tracing::error!(error = %e, "metrics endpoint stopped");
+            }
+        });
+    }
 
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!(listen = %config.listen, "jus-server started");
     axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        .with_graceful_shutdown(shutdown())
         .await?;
+    tracing::info!("jus-server stopped");
     Ok(())
+}
+
+/// k8s 先发 SIGTERM 再等宽限期：收到后不再接新连接，把手上的请求做完。
+async fn shutdown() {
+    let term = async {
+        #[cfg(unix)]
+        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            s.recv().await;
+            return;
+        }
+        std::future::pending::<()>().await
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term => {}
+    }
 }
 
 fn url_check(raw: &str) -> anyhow::Result<()> {

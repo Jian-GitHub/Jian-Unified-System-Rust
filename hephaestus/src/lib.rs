@@ -284,7 +284,26 @@ impl IntoResponse for HError {
             _ => StatusCode::SERVICE_UNAVAILABLE,
         };
         let body = json!({ "code": self.0.code, "message": self.0.message, "field_errors": [] });
-        (status, Json(body)).into_response()
+        let mut res = (status, Json(body)).into_response();
+        res.extensions_mut().insert(apollo::http::Outcome(outcome(self.0.code)));
+        res
+    }
+}
+
+/// 审计里的结果名：错误码的小写形式（静态表，避免为每个请求分配字符串）。
+fn outcome(code: &str) -> &'static str {
+    match code {
+        "INVALID_ARGUMENT" => "invalid",
+        "NOT_FOUND" => "not_found",
+        "UNAUTHENTICATED" => "denied",
+        "FORBIDDEN" => "forbidden",
+        "VERSION_CONFLICT" => "version_conflict",
+        "IDEMPOTENCY_CONFLICT" => "idempotency_conflict",
+        "CONFLICT" => "conflict",
+        "PRECONDITION_REQUIRED" => "precondition_required",
+        "TOO_LARGE" => "too_large",
+        "RATE_LIMITED" => "rate_limited",
+        _ => "error",
     }
 }
 

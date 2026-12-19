@@ -145,10 +145,13 @@ impl Apollo {
             .verify_account(token, self.now())
             .ok_or(AppError::Credentials)?;
         match store::auth_version(&self.db, account).await? {
-            Some(current) if current == version.get() => Ok(Session {
-                account,
-                auth_version: version,
-            }),
+            Some(current) if current == version.get() => {
+                http::record_user(account);
+                Ok(Session {
+                    account,
+                    auth_version: version,
+                })
+            }
             _ => Err(AppError::Credentials),
         }
     }
@@ -163,6 +166,7 @@ impl Apollo {
         let version = store::auth_version(&self.db, account)
             .await?
             .ok_or(AppError::Credentials)?;
+        http::record_user(account);
         Ok(self
             .tokens
             .issue_account(account, AuthVersion::new(version), self.now()))
@@ -194,6 +198,7 @@ impl Apollo {
             match store::append(&mut tx, account, loaded.seq, &after, &event, self.now()).await {
                 Ok(_) => {
                     tx.commit().await?;
+                    audit_credential(account, &event);
                     return Ok((event, after));
                 }
                 Err(AppError::Unavailable(reason)) if attempt == 0 && reason.starts_with("concurrent") => continue,
@@ -225,6 +230,18 @@ impl Apollo {
     pub async fn introspect_sso(&self, client: &str, token: &str) -> AppResult<sso::SessionView> {
         sso::introspect(self, client, token).await
     }
+}
+
+/// 凭证聚合的每个已提交事件都留一条审计：它是账户安全史的事实，与触发它的接口（访问日志里的活动）互相印证。
+/// 只记事件种类与是否让其他设备退出，从不记哈希、密钥材料或外部账号。
+fn audit_credential(account: AccountId, event: &apollo_core::credential::CredentialEvent) {
+    tracing::info!(
+        target: "activity",
+        action = %format_args!("apollo.credential.{}", store::encode_event(event).0),
+        account = account.get(),
+        signed_out_everywhere = event.bumps_auth_version(),
+        "credential event"
+    );
 }
 
 impl Config {

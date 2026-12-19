@@ -18,25 +18,64 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::Apollo;
-use crate::http::{AppError, AppResult, Body, ClientIp, Data, Session, done};
+use crate::http::{AppError, AppResult, Body, ClientIp, Data, Session, activity, done};
 use crate::store::{self, date_of, region_str};
 
 pub fn routes() -> Router<Arc<Apollo>> {
     Router::new()
-        .route("/v1/account/registration", post(register))
-        .route("/v1/account/login", post(login))
-        .route("/v1/account/GetUserInfo", post(user_info))
-        .route("/v1/account/GetUserSecurityInfo", post(security_info))
-        .route("/v1/account/VerifyToken", post(verify_token))
-        .route("/v1/account/UpdateName", post(update_name))
-        .route("/v1/account/UpdateBirthday", post(update_birthday))
-        .route("/v1/account/UpdateLanguage", post(update_language))
-        .route("/v1/account/AddContact", post(add_contact))
-        .route("/v1/account/RemoveContact", post(remove_contact))
-        .route("/v1/account/ChangePassword", post(change_password))
-        .route("/v1/account/ChangeNotificationEmail", post(change_notification_email))
-        .route("/v1/account/RemoveNotificationEmail", post(remove_notification_email))
-        .route("/v1/account/DeleteAccount", post(delete_account))
+        .route(
+            "/v1/account/registration",
+            activity("apollo.account.register", post(register)),
+        )
+        .route("/v1/account/login", activity("apollo.login.password", post(login)))
+        .route(
+            "/v1/account/GetUserInfo",
+            activity("apollo.account.read", post(user_info)),
+        )
+        .route(
+            "/v1/account/GetUserSecurityInfo",
+            activity("apollo.security.read", post(security_info)),
+        )
+        .route(
+            "/v1/account/VerifyToken",
+            activity("apollo.token.verify", post(verify_token)),
+        )
+        .route(
+            "/v1/account/UpdateName",
+            activity("apollo.profile.name", post(update_name)),
+        )
+        .route(
+            "/v1/account/UpdateBirthday",
+            activity("apollo.profile.birthday", post(update_birthday)),
+        )
+        .route(
+            "/v1/account/UpdateLanguage",
+            activity("apollo.profile.language", post(update_language)),
+        )
+        .route(
+            "/v1/account/AddContact",
+            activity("apollo.contact.add", post(add_contact)),
+        )
+        .route(
+            "/v1/account/RemoveContact",
+            activity("apollo.contact.remove", post(remove_contact)),
+        )
+        .route(
+            "/v1/account/ChangePassword",
+            activity("apollo.password.change", post(change_password)),
+        )
+        .route(
+            "/v1/account/ChangeNotificationEmail",
+            activity("apollo.notification_email.set", post(change_notification_email)),
+        )
+        .route(
+            "/v1/account/RemoveNotificationEmail",
+            activity("apollo.notification_email.remove", post(remove_notification_email)),
+        )
+        .route(
+            "/v1/account/DeleteAccount",
+            activity("apollo.account.delete", post(delete_account)),
+        )
 }
 
 impl Apollo {

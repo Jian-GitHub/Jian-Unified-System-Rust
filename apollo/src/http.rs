@@ -11,7 +11,9 @@ use axum::Json;
 use axum::extract::{ConnectInfo, FromRequest, FromRequestParts, Request};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use axum::routing::MethodRouter;
 use jus_kernel::AccountId;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -46,6 +48,20 @@ impl AppError {
         Self::Unavailable(e.to_string())
     }
 
+    /// 审计里的结果名：比状态码细（人机验证失败与密码错误都是 401）。
+    pub fn outcome(&self) -> &'static str {
+        match self {
+            Self::Invalid => "invalid",
+            Self::Credentials => "denied",
+            Self::Challenge => "challenge_failed",
+            Self::Forbidden => "forbidden",
+            Self::NotFound => "not_found",
+            Self::Conflict => "conflict",
+            Self::LastCredential => "last_credential",
+            Self::Unavailable(_) => "error",
+        }
+    }
+
     fn status_and_message(&self) -> (StatusCode, &'static str) {
         match self {
             Self::Invalid => (StatusCode::BAD_REQUEST, "invalid input"),
@@ -66,7 +82,9 @@ impl IntoResponse for AppError {
             tracing::error!(%reason, "request failed");
         }
         let (status, message) = self.status_and_message();
-        (status, Json(json!({ "code": status.as_u16(), "message": message }))).into_response()
+        let mut res = (status, Json(json!({ "code": status.as_u16(), "message": message }))).into_response();
+        res.extensions_mut().insert(Outcome(self.outcome()));
+        res
     }
 }
 
@@ -100,6 +118,35 @@ impl From<apollo_core::credential::CredentialError> for AppError {
 }
 
 pub type AppResult<T> = Result<T, AppError>;
+
+// ───────────────────────────── 活动审计 ─────────────────────────────
+//
+// 每个对外接口都有一个业务活动名（例如 `apollo.login`）。名字和结果随响应的扩展一路带回
+// jus-server 的观测中间件：它把两者写进那一行访问日志、追踪的属性和 `jus_activity_total{action,outcome}`。
+// 所以一次请求只有一行日志，却同时回答“谁（enduser.id）、做了什么、结果如何、花了多久、链路在哪”。
+// 各上下文（Hephaestus、JQuantum）用同一套名字约定，在这里集中定义一次。
+
+/// 接口的业务活动名，形如 `上下文.对象.动作`。
+#[derive(Clone, Copy, Debug)]
+pub struct Activity(pub &'static str);
+
+/// 失败的具体种类；没有它时按状态码归类。
+#[derive(Clone, Copy, Debug)]
+pub struct Outcome(pub &'static str);
+
+/// 给路由起一个活动名。
+pub fn activity<S: Clone + Send + Sync + 'static>(name: &'static str, route: MethodRouter<S>) -> MethodRouter<S> {
+    route.layer(axum::middleware::from_fn(move |req: Request, next: Next| async move {
+        let mut res = next.run(req).await;
+        res.extensions_mut().insert(Activity(name));
+        res
+    }))
+}
+
+/// 认证成功后把账户写进当前请求的追踪（`enduser.id`），访问日志与审计因此知道“是谁”。
+pub fn record_user(account: AccountId) {
+    tracing::Span::current().record("enduser.id", account.get());
+}
 
 /// 成功响应的信封。
 pub struct Data<T>(pub T);

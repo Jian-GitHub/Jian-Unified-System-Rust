@@ -3,14 +3,14 @@
 
 use std::sync::Arc;
 
-use apollo::http::{AppError, ClientIp};
+use apollo::http::{AppError, ClientIp, activity};
 use axum::Router;
 use axum::extract::{FromRequestParts, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
+use axum::routing::{delete, get};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hephaestus_core::Error;
@@ -22,9 +22,18 @@ use crate::{HError, HResult, Hephaestus, Out, Params, random_hex};
 
 pub fn routes() -> Router<Arc<Hephaestus>> {
     Router::new()
-        .route("/api/v1/auth/start", get(auth_start))
-        .route("/api/v1/auth/callback", get(auth_callback))
-        .route("/api/v1/session", get(session).delete(logout))
+        .route(
+            "/api/v1/auth/start",
+            activity("hephaestus.login.start", get(auth_start)),
+        )
+        .route(
+            "/api/v1/auth/callback",
+            activity("hephaestus.login.finish", get(auth_callback)),
+        )
+        .route(
+            "/api/v1/session",
+            activity("hephaestus.session.read", get(session)).merge(activity("hephaestus.logout", delete(logout))),
+        )
         .route("/api/v1/health/ready", get(health))
 }
 
@@ -82,10 +91,12 @@ impl FromRequestParts<Arc<Hephaestus>> for Ctx {
         if unsafe_method && !apollo::crypto::same(csrf.as_bytes(), view.csrf_token.as_bytes()) {
             return Err(Error::new("FORBIDDEN", "invalid CSRF token").into());
         }
+        let owner = view
+            .account
+            .ok_or_else(|| Error::new("UNAUTHENTICATED", "Apollo login required"))?;
+        apollo::http::record_user(owner);
         Ok(Self {
-            owner: view
-                .account
-                .ok_or_else(|| Error::new("UNAUTHENTICATED", "Apollo login required"))?,
+            owner,
             display_name: view.display_name,
             csrf_token: view.csrf_token,
             expires_at: view.expires_at,

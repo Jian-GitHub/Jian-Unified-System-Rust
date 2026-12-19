@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["jus-kernel", "jus-server", "apollo-core", "apollo", "hephaestus-core", "hephaestus", "jquantum-core", "jquantum", "hermes"]
+members = ["jus-kernel", "jus-server", "apollo-core", "apollo", "hephaestus-core", "hephaestus", "jquantum-core", "jquantum", "hermes", "jus-etl"]
 
 [workspace.package]
 version = "0.1.0"

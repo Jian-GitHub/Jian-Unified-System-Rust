@@ -134,8 +134,8 @@ fn ceremony_id() -> CeremonyId {
     CeremonyId::parse(&random_token()).expect("random token is a valid ceremony id")
 }
 
-/// webauthn-rs 的 Passkey 序列化后就是内核保管的不透明材料。
-fn verified(passkey: &Passkey) -> AppResult<VerifiedPasskey> {
+/// webauthn-rs 的 Passkey 序列化后就是内核保管的不透明材料。ETL 也用它转换 Go 版的 Passkey。
+pub fn verified(passkey: &Passkey) -> AppResult<VerifiedPasskey> {
     let counter = serde_json::to_value(passkey)
         .ok()
         .and_then(|v| v["cred"]["counter"].as_u64())

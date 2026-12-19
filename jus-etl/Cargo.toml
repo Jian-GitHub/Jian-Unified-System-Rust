@@ -1,0 +1,26 @@
+[package]
+name = "jus-etl"
+description = "一次性迁移：Go 版的 MySQL 数据 → Rust 版的 PostgreSQL"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+apollo.workspace = true
+apollo-core.workspace = true
+jus-kernel.workspace = true
+anyhow.workspace = true
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx = { workspace = true, features = ["mysql"] }
+time.workspace = true
+tokio.workspace = true
+toml.workspace = true
+webauthn-rs.workspace = true
+webauthn-rs-core = "0.5"
+serde_cbor_2 = "0.13"

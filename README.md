@@ -38,6 +38,8 @@ jquantum/           JQuantum 外壳
   lib.rs            提交、取结果、集群信息（Python 客户端的接口）
   worker.rs         计算节点：心跳、取作业、mpicxx 编译、mpirun 执行
 hermes/             通知邮件：事务内写发件箱，后台经 SMTP 投递（一个文件）
+jus-etl/            一次性迁移 Go 版 MySQL → PostgreSQL（默认演练并回滚，打印报告）
+  apollo.rs         账户重放成凭证事件、Passkey 格式转换、联系方式加密
 migrations/         PostgreSQL 迁移（每个上下文一个 schema）
 jus.example.toml    配置样例
 spec/apollo.md      Apollo 的全部不变量，一个文件写完
@@ -65,6 +67,10 @@ JUS_TEST_DATABASE_URL=postgres://postgres@localhost:5432/jus cargo test
 cargo run -p jus-server -- keygen   # 生成密钥
 JUS_CONFIG=jus.toml cargo run -p jus-server
 JUS_CONFIG=jus.toml cargo run -p jus-server -- worker   # JQuantum 计算节点（需要 MPI 与 QuEST）
+
+# 切换：先演练，读报告，再加 --commit。[apollo.keys] 的邮箱密钥必须沿用 Go 版的 ML-KEM 密钥。
+JUS_CONFIG=jus.toml cargo run -p jus-etl -- --apollo mysql://… --hephaestus mysql://… \
+    --jquantum mysql://… --jquantum-dir /path/to/BaseUserDir
 ```
 
 ## 里程碑

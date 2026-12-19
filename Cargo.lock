@@ -1559,6 +1559,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "jus-etl"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "apollo",
+ "apollo-core",
+ "base64 0.22.1",
+ "jus-kernel",
+ "serde",
+ "serde_cbor_2",
+ "serde_json",
+ "sqlx",
+ "time",
+ "tokio",
+ "toml",
+ "webauthn-rs",
+ "webauthn-rs-core",
+]
+
+[[package]]
 name = "jus-kernel"
 version = "0.1.0"
 dependencies = [

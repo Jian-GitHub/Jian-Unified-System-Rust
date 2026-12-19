@@ -30,7 +30,7 @@ use url::Url;
 use crate::Apollo;
 use crate::account::login_data;
 use crate::crypto::{pkce_challenge, random_token, same};
-use crate::http::{AppError, AppResult, Body, ClientIp, Data, Session, done};
+use crate::http::{AppError, AppResult, Body, ClientIp, Data, Session};
 use crate::store::{self, Codec};
 
 pub fn routes() -> Router<Arc<Apollo>> {
@@ -555,5 +555,5 @@ async fn remove(State(apollo): State<Arc<Apollo>>, s: Session, Body(req): Body<R
             })
         })
         .await?;
-    Ok(done())
+    apollo.after_credential_change(s.account, sign_out).await
 }

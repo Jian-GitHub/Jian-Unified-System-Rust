@@ -24,7 +24,7 @@ use webauthn_rs::prelude::*;
 
 use crate::account::{date_json, login_data};
 use crate::crypto::random_token;
-use crate::http::{AppError, AppResult, Body, ClientIp, Data, Session, done};
+use crate::http::{AppError, AppResult, Body, ClientIp, Data, Session};
 use crate::store::{self, Codec};
 use crate::{Apollo, WebAuthnConfig};
 
@@ -442,7 +442,7 @@ async fn remove(State(apollo): State<Arc<Apollo>>, s: Session, Body(req): Body<R
             })
         })
         .await?;
-    Ok(done())
+    apollo.after_credential_change(s.account, sign_out).await
 }
 
 #[cfg(test)]

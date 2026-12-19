@@ -529,8 +529,7 @@ async fn change_password(
             })
         })
         .await?;
-    // 选择了“登出其他设备”时，旧令牌（包括当前这个）已失效；前端据此重新登录或换新令牌。
-    Ok(done())
+    apollo.after_credential_change(s.account, sign_out).await
 }
 
 #[derive(Deserialize)]

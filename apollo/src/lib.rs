@@ -28,7 +28,8 @@ use sqlx::PgPool;
 pub use apollo_core as core;
 
 use crate::crypto::{Passwords, Tokens, Vault};
-use crate::http::{AppError, AppResult, Session};
+use crate::http::{AppError, AppResult, Data, Session};
+use serde_json::{Value, json};
 
 /// Apollo 的全部配置，来自 jus.toml 的 `[apollo]` 段。密钥一律 Base64。
 #[derive(Clone, Deserialize)]
@@ -160,6 +161,16 @@ impl Apollo {
         Ok(self
             .tokens
             .issue_account(account, AuthVersion::new(version), self.now()))
+    }
+
+    /// 改密、删 Passkey、解绑身份之后的回应。选择了“让其他设备退出”时，认证版本已前进，
+    /// 包括当前令牌在内的旧令牌全部失效；这里为发起操作的当前设备签发新令牌，它不掉线（INV-06）。
+    pub(crate) async fn after_credential_change(&self, account: AccountId, signed_out: bool) -> AppResult<Data<Value>> {
+        if signed_out {
+            Ok(Data(json!({ "ok": true, "token": self.issue(account).await? })))
+        } else {
+            Ok(http::done())
+        }
     }
 
     /// 对凭证聚合执行一条命令：加载 → 内核判断 → 同一事务追加事件并更新投影。
@@ -473,15 +484,20 @@ pub(crate) mod flow {
         assert!(c.apollo.introspect_sso("hephaestus", &session.token).await.is_err());
 
         // 改密并登出其他设备：所有旧令牌与子系统令牌同时失效（INV-06）
-        c.ok(
-            "/v1/account/ChangePassword",
-            Some(&token),
-            json!({"current_password": pw2, "new_password": PW, "confirm_new_password": PW,
-                   "sign_out_everywhere": true}),
-        )
-        .await;
+        let changed = c
+            .ok(
+                "/v1/account/ChangePassword",
+                Some(&token),
+                json!({"current_password": pw2, "new_password": PW, "confirm_new_password": PW,
+                       "sign_out_everywhere": true}),
+            )
+            .await;
         let (s, _) = c.call("/v1/account/VerifyToken", Some(&token), json!({})).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED);
+        let current = changed["token"]
+            .as_str()
+            .expect("the current device gets a fresh token");
+        c.ok("/v1/account/VerifyToken", Some(current), json!({})).await;
         assert!(
             c.apollo
                 .check_grant(&grant, core::values::Scope::JQUANTUM)

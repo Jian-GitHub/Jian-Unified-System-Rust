@@ -1,7 +1,7 @@
 # Jian-Unified-System-Rust
 
 Jian Unified System 的 Rust 实现：一个模块化单体，每个限界上下文由一个纯内核 crate 与一个外壳 crate 组成，
-编译进同一个 `jus-server` 二进制，HTTP 与 gRPC 在同一进程里共用同一组用例。
+编译进同一个 `jus-server` 二进制。上下文之间直接调用 Rust 函数，不走网络；HTTP 是唯一对外的门。
 
 第一个上下文是 **Apollo**（身份与认证），从 Go 版重写而来。
 
@@ -17,7 +17,15 @@ apollo-core/        Apollo 纯内核：无 async、无 I/O、无 unsafe
   ceremony.rs       挑战会话的类型状态（INV-03）
   grant.rs          子系统令牌（INV-05、06）
   account.rs        账户资料与联系方式
-apollo/             Apollo 外壳：用例、HTTP、gRPC、Postgres、密码学（M1）
+apollo/             Apollo 外壳：每个功能一个文件，用例与路由写在一起
+  account.rs        注册、登录、资料、联系方式、改密、删号
+  passkey.rs        Passkey 注册、登录、绑定
+  oauth.rs          GitHub / Google 登录与绑定、一次性 handoff 码
+  grant.rs          子系统令牌、JWKS、在线校验
+  sso.rs            浏览器 SSO（授权码 + PKCE）、Google Sheets 代理
+  http.rs store.rs crypto.rs   共用：错误与信封、Postgres、密码学
+migrations/         PostgreSQL 迁移（每个上下文一个 schema）
+jus.example.toml    配置样例
 spec/apollo.md      Apollo 的全部不变量，一个文件写完
 ```
 
@@ -36,6 +44,12 @@ spec/apollo.md      Apollo 的全部不变量，一个文件写完
 cargo test                       # 全部测试，含性质测试
 cargo test invNN                 # 只跑某条不变量，例如 cargo test inv01
 cargo clippy --all-targets -- -D warnings
+
+# 集成测试需要 PostgreSQL；不设置这个变量时自动跳过
+JUS_TEST_DATABASE_URL=postgres://postgres@localhost:5432/jus cargo test
+
+cargo run -p jus-server -- keygen   # 生成密钥
+JUS_CONFIG=jus.toml cargo run -p jus-server
 ```
 
 ## 里程碑
@@ -44,4 +58,4 @@ cargo clippy --all-targets -- -D warnings
 - **M1** 外壳与技术验证：`apollo` 外壳、Postgres 存储、Passkey 与 ML-KEM 两个 spike。
 - **M2** 契约测试：同一套黑盒套件同时跑 Go 版与 Rust 版。
 - **M3** ETL 与切换：MySQL → PostgreSQL 一次性迁移。
-- **M4** 收尾：子系统改用 JWKS 与 v2 gRPC，下线 Go 版。
+- **M4** 收尾：其余上下文并入同一进程，下线 Go 版。

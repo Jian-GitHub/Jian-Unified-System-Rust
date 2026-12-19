@@ -1,0 +1,51 @@
+# jus-server 的配置样例。复制为 jus.toml，或用环境变量 JUS_CONFIG 指向它。
+# 密钥用 `jus-server keygen` 生成，整段粘贴到 [apollo.keys]。真实配置不要提交进仓库。
+
+database_url = "postgres://jus:password@localhost:5432/jus"
+listen = "0.0.0.0:8080"
+cors_origins = ["https://account.example.com", "https://hephaestus.example.com"]
+
+[apollo]
+frontend_url = "https://account.example.com"
+default_language = "en"
+session_hours = 168        # 账户令牌有效期
+grant_days = 90            # 子系统令牌有效期
+# geoip = "/data/GeoLite2-Country.mmdb"
+
+[apollo.keys]
+email_public = "…"         # ML-KEM-768 公钥（Base64），与 Go 版兼容
+email_private = "…"
+email_index = "…"          # 邮箱盲索引的 HMAC 密钥
+signing = "…"              # Ed25519 种子：账户令牌与子系统令牌
+# previous_signing = "…"   # 轮换期间仍接受的旧签名密钥
+cookie = "…"               # OAuth 浏览器绑定 Cookie 的 HMAC 密钥
+
+[apollo.webauthn]
+rp_id = "example.com"
+rp_name = "Jian Unified System"
+origins = ["https://account.example.com"]
+
+# [apollo.turnstile]
+# secret = "…"
+# hostname = "account.example.com"
+
+# [apollo.github]
+# client_id = "…"
+# client_secret = "…"
+# redirect_url = "https://api.example.com/v1/thirdParty/Callback/github"
+
+# [apollo.google]
+# client_id = "…"
+# client_secret = "…"
+# redirect_url = "https://api.example.com/v1/thirdParty/Callback/google"
+
+# [apollo.sheets]          # Hephaestus 的 Google Sheets 导入，复用 Google 客户端也可以
+# client_id = "…"
+# client_secret = "…"
+# redirect_url = "https://hephaestus.example.com/sheets/callback"
+
+[[apollo.sso_clients]]
+id = "hephaestus"
+secret = "…至少 32 个字符…"
+redirect_uris = ["https://hephaestus.example.com/auth/callback"]
+scope = 4

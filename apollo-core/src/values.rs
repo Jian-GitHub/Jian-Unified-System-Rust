@@ -29,7 +29,8 @@ pub struct Invalid(pub &'static str);
 pub struct Email(Box<str>);
 
 impl Email {
-    /// 规则与 Go 版保持一致：总长不超过 254；不做大小写折叠与去空白，值按原样作为身份。
+    /// 格式规则与 Go 版一致：总长不超过 254，不去空白。显示值按原样保存；
+    /// 身份比较用 [`Email::canonical`]，大小写不同的同一地址是同一个人（Go 版允许重复注册，这里修正）。
     pub fn parse(raw: &str) -> Result<Self, Invalid> {
         const INVALID: Invalid = Invalid("email");
         if raw.len() > 254 {
@@ -45,6 +46,11 @@ impl Email {
         } else {
             Err(INVALID)
         }
+    }
+
+    /// 用于身份比较与盲索引的规范形式：整体转小写。
+    pub fn canonical(&self) -> String {
+        self.0.to_ascii_lowercase()
     }
 
     /// 取出明文。名字故意不叫 `as_str`：每一次调用都应当是一次有意识的决定。

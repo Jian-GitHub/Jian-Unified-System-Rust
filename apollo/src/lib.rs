@@ -1,6 +1,579 @@
-//! Apollo 的外壳：用例编排、HTTP（axum）与 gRPC（tonic）入口、Postgres 与密码学适配。
+//! Apollo 的外壳：用例编排、HTTP 入口、Postgres 与密码学适配。
 //!
-//! M0 只有内核；外壳从 M1 开始按功能逐个文件落地（account、passkey、oauth、grant、sso、
-//! store、crypto、ports、error），每个功能的用例与两种入口写在同一个文件里。
+//! 每个功能一个文件，用例与路由写在一起，从上到下一次读完：
+//! `account`（注册、登录、资料）、`passkey`、`oauth`、`grant`（子系统令牌）、`sso`（浏览器 SSO 与 Sheets）。
+//! 共用的部分：`http`（错误与信封）、`store`（事件流、资料、握手）、`crypto`。
+//!
+//! 同一进程里的其他上下文（Hephaestus、JQuantum）直接调用 [`Apollo`] 的公开方法，不走网络。
+
+pub mod account;
+pub mod crypto;
+pub mod grant;
+pub mod http;
+pub mod oauth;
+pub mod passkey;
+pub mod sso;
+pub mod store;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use apollo_core::credential::{CredentialCommand, CredentialEvent, CredentialSet, decide, evolve};
+use apollo_core::values::AuthVersion;
+use axum::Router;
+use jus_kernel::{AccountId, Timestamp};
+use serde::Deserialize;
+use sqlx::PgPool;
 
 pub use apollo_core as core;
+
+use crate::crypto::{Passwords, Tokens, Vault};
+use crate::http::{AppError, AppResult, Session};
+
+/// Apollo 的全部配置，来自 jus.toml 的 `[apollo]` 段。密钥一律 Base64。
+#[derive(Clone, Deserialize)]
+pub struct Config {
+    /// OAuth 回调结束后跳回的前端地址。
+    pub frontend_url: String,
+    #[serde(default = "default_language")]
+    pub default_language: String,
+    /// 账户令牌有效期（小时）。
+    #[serde(default = "default_session_hours")]
+    pub session_hours: u64,
+    /// 子系统令牌有效期（天）。
+    #[serde(default = "default_grant_days")]
+    pub grant_days: u64,
+    /// GeoLite2 数据库路径；不配置则地区一律为 UNKNOWN。
+    pub geoip: Option<String>,
+    pub keys: Keys,
+    pub webauthn: WebAuthnConfig,
+    pub turnstile: Option<oauth::TurnstileConfig>,
+    pub github: Option<oauth::ProviderConfig>,
+    pub google: Option<oauth::ProviderConfig>,
+    pub sheets: Option<oauth::ProviderConfig>,
+    #[serde(default)]
+    pub sso_clients: Vec<sso::ClientConfig>,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct Keys {
+    pub email_public: String,
+    pub email_private: String,
+    pub email_index: String,
+    pub signing: String,
+    pub previous_signing: Option<String>,
+    /// OAuth 浏览器绑定 Cookie 的 HMAC 密钥。
+    pub cookie: String,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct WebAuthnConfig {
+    pub rp_id: String,
+    pub rp_name: String,
+    pub origins: Vec<String>,
+}
+
+fn default_language() -> String {
+    "en".into()
+}
+fn default_session_hours() -> u64 {
+    24 * 7
+}
+fn default_grant_days() -> u64 {
+    90
+}
+
+pub struct Apollo {
+    pub(crate) db: PgPool,
+    pub(crate) config: Config,
+    pub(crate) vault: Vault,
+    pub(crate) passwords: Passwords,
+    pub(crate) tokens: Tokens,
+    pub(crate) webauthn: webauthn_rs::Webauthn,
+    pub(crate) geo: Option<maxminddb::Reader<Vec<u8>>>,
+    pub(crate) web: reqwest::Client,
+}
+
+impl Apollo {
+    pub fn new(db: PgPool, config: Config) -> anyhow::Result<Arc<Self>> {
+        let k = &config.keys;
+        let vault = Vault::new(&k.email_public, &k.email_private, &k.email_index)?;
+        let tokens = Tokens::new(
+            &k.signing,
+            k.previous_signing.as_deref(),
+            Duration::from_secs(config.session_hours * 3600),
+        )?;
+        let webauthn = passkey::build(&config.webauthn)?;
+        let geo = config
+            .geoip
+            .as_deref()
+            .map(maxminddb::Reader::open_readfile)
+            .transpose()?;
+        let web = reqwest::Client::builder().timeout(Duration::from_secs(8)).build()?;
+        Ok(Arc::new(Self {
+            db,
+            config,
+            vault,
+            passwords: Passwords::new(),
+            tokens,
+            webauthn,
+            geo,
+            web,
+        }))
+    }
+
+    /// 前端与子系统可见的全部路由。
+    pub fn router(self: &Arc<Self>) -> Router {
+        Router::new()
+            .merge(account::routes())
+            .merge(passkey::routes())
+            .merge(oauth::routes())
+            .merge(grant::routes())
+            .merge(sso::routes())
+            .with_state(self.clone())
+    }
+
+    pub(crate) fn now(&self) -> Timestamp {
+        store::from_time(time::OffsetDateTime::now_utc())
+    }
+
+    /// 校验账户令牌：签名、到期、以及认证版本与当前一致（INV-06）。
+    pub async fn authenticate(&self, token: &str) -> AppResult<Session> {
+        let (account, version) = self
+            .tokens
+            .verify_account(token, self.now())
+            .ok_or(AppError::Credentials)?;
+        match store::auth_version(&self.db, account).await? {
+            Some(current) if current == version.get() => Ok(Session {
+                account,
+                auth_version: version,
+            }),
+            _ => Err(AppError::Credentials),
+        }
+    }
+
+    /// 为账户当前的认证版本签发令牌。
+    pub(crate) async fn issue(&self, account: AccountId) -> AppResult<String> {
+        let version = store::auth_version(&self.db, account)
+            .await?
+            .ok_or(AppError::Credentials)?;
+        Ok(self
+            .tokens
+            .issue_account(account, AuthVersion::new(version), self.now()))
+    }
+
+    /// 对凭证聚合执行一条命令：加载 → 内核判断 → 同一事务追加事件并更新投影。
+    /// 并发写入导致乐观锁失败时，整条命令重试一次。`make` 在看到当前状态后才构造命令
+    /// （例如先验证旧密码），所以它可能被调用两次。
+    pub(crate) async fn execute(
+        &self,
+        account: AccountId,
+        mut make: impl FnMut(&CredentialSet) -> AppResult<CredentialCommand>,
+    ) -> AppResult<(CredentialEvent, CredentialSet)> {
+        for attempt in 0..2 {
+            let mut tx = self.db.begin().await?;
+            let loaded = store::load_credentials(&mut tx, account).await?;
+            let event = decide(&loaded.state, make(&loaded.state)?)?;
+            let after = evolve(loaded.state, &event);
+            match store::append(&mut tx, account, loaded.seq, &after, &event, self.now()).await {
+                Ok(_) => {
+                    tx.commit().await?;
+                    return Ok((event, after));
+                }
+                Err(AppError::Unavailable(reason)) if attempt == 0 && reason.starts_with("concurrent") => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(AppError::unavailable("credential change kept conflicting"))
+    }
+
+    /// 在同一事务里建账户并写下它的第一个事件。
+    pub(crate) async fn open(
+        &self,
+        tx: &mut sqlx::PgConnection,
+        account: AccountId,
+        cmd: CredentialCommand,
+    ) -> AppResult<()> {
+        let event = decide(&CredentialSet::default(), cmd)?;
+        let after = evolve(CredentialSet::default(), &event);
+        store::append(tx, account, 0, &after, &event, self.now()).await?;
+        Ok(())
+    }
+
+    /// 子系统令牌的在线校验，供同进程的 JQuantum 等上下文调用。
+    pub async fn check_grant(&self, token: &str, required: apollo_core::values::Scope) -> AppResult<AccountId> {
+        grant::check(self, token, required).await
+    }
+
+    /// 浏览器 SSO 会话的内省，供同进程的 Hephaestus 调用。
+    pub async fn introspect_sso(&self, client: &str, secret: &str, token: &str) -> AppResult<sso::SessionView> {
+        sso::introspect(self, client, secret, token).await
+    }
+}
+
+impl Config {
+    /// 一套临时密钥的最小配置：本地开发与集成测试用，进程退出即作废。
+    pub fn ephemeral(frontend_url: &str) -> Self {
+        use base64::Engine;
+        let (email_public, email_private) = Vault::generate();
+        let random = || {
+            use rand_core::RngCore;
+            let mut b = [0u8; 32];
+            rand_core::OsRng.fill_bytes(&mut b);
+            base64::engine::general_purpose::STANDARD.encode(b)
+        };
+        let host = url::Url::parse(frontend_url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_owned))
+            .unwrap_or_else(|| "localhost".into());
+        Self {
+            frontend_url: frontend_url.into(),
+            default_language: default_language(),
+            session_hours: default_session_hours(),
+            grant_days: default_grant_days(),
+            geoip: None,
+            keys: Keys {
+                email_public,
+                email_private,
+                email_index: random(),
+                signing: Tokens::generate_seed(),
+                previous_signing: None,
+                cookie: random(),
+            },
+            webauthn: WebAuthnConfig {
+                rp_id: host,
+                rp_name: "JUS".into(),
+                origins: vec![frontend_url.into()],
+            },
+            turnstile: None,
+            github: None,
+            google: None,
+            sheets: None,
+            sso_clients: Vec::new(),
+        }
+    }
+}
+
+/// 端到端流程：真实的 Postgres，真实的路由，从注册一路走到 SSO 与删号。
+/// 需要环境变量 `JUS_TEST_DATABASE_URL`；没有就跳过（CI 里有 Postgres 服务）。
+#[cfg(test)]
+pub(crate) mod flow {
+    use super::*;
+    use axum::body::Body as HttpBody;
+    use axum::http::{Request, StatusCode};
+    use http_body_util::BodyExt;
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+
+    pub async fn database() -> Option<PgPool> {
+        let url = std::env::var("JUS_TEST_DATABASE_URL").ok()?;
+        let db = PgPool::connect(&url).await.expect("connect test database");
+        sqlx::migrate!("../migrations").run(&db).await.expect("migrate");
+        Some(db)
+    }
+
+    pub struct Client {
+        pub apollo: Arc<Apollo>,
+        router: Router,
+    }
+
+    impl Client {
+        pub async fn new(mut config: Config) -> Option<Self> {
+            let db = database().await?;
+            config.sso_clients.push(sso::ClientConfig {
+                id: "hephaestus".into(),
+                secret: "s".repeat(32),
+                redirect_uris: vec!["https://h.test/callback".into()],
+                scope: 4,
+                enabled: true,
+            });
+            let apollo = Apollo::new(db, config).expect("apollo");
+            Some(Self {
+                router: apollo.router(),
+                apollo,
+            })
+        }
+
+        pub async fn call(&self, path: &str, token: Option<&str>, body: Value) -> (StatusCode, Value) {
+            let mut req = Request::post(path).header("content-type", "application/json");
+            if let Some(t) = token {
+                req = req.header("authorization", format!("Bearer {t}"));
+            }
+            let res = self
+                .router
+                .clone()
+                .oneshot(req.body(HttpBody::from(body.to_string())).unwrap())
+                .await
+                .unwrap();
+            let status = res.status();
+            let bytes = res.into_body().collect().await.unwrap().to_bytes();
+            (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+        }
+
+        /// 期望成功并取出 data。
+        pub async fn ok(&self, path: &str, token: Option<&str>, body: Value) -> Value {
+            let (status, v) = self.call(path, token, body).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {v}");
+            v["data"].clone()
+        }
+    }
+
+    pub fn unique_email() -> String {
+        format!(
+            "t{}@example.com",
+            crypto::random_token()[..12].to_lowercase().replace(['-', '_'], "x")
+        )
+    }
+
+    const PW: &str = "Correct-Horse-9";
+
+    #[tokio::test]
+    async fn password_account_lifecycle() {
+        let Some(c) = Client::new(Config::ephemeral("https://id.test")).await else {
+            return;
+        };
+        let email = unique_email();
+        let reg = c
+            .ok(
+                "/v1/account/registration",
+                None,
+                json!({"email": email, "password": PW, "confirm_password": PW, "language": "zh"}),
+            )
+            .await;
+        let first = reg["token"].as_str().unwrap().to_owned();
+
+        // 重复注册与错误密码
+        let (s, v) = c
+            .call(
+                "/v1/account/registration",
+                None,
+                json!({"email": email.to_uppercase(), "password": PW, "confirm_password": PW}),
+            )
+            .await;
+        assert_eq!(s, StatusCode::CONFLICT, "{v}");
+        let (s, v) = c
+            .call(
+                "/v1/account/login",
+                None,
+                json!({"email": email, "password": "Wrong-Horse-9"}),
+            )
+            .await;
+        assert_eq!(
+            (s, v["message"].as_str()),
+            (StatusCode::UNAUTHORIZED, Some("invalid credentials"))
+        );
+        let (s, _) = c
+            .call(
+                "/v1/account/login",
+                None,
+                json!({"email": unique_email(), "password": PW}),
+            )
+            .await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "不存在的账户与错误密码同一回应");
+
+        let login = c
+            .ok("/v1/account/login", None, json!({"email": email, "password": PW}))
+            .await;
+        let token = login["token"].as_str().unwrap().to_owned();
+        assert_eq!(login["language"], "zh");
+
+        // 资料
+        c.ok(
+            "/v1/account/UpdateName",
+            Some(&token),
+            json!({"given_name": "Jian", "family_name": "Qi"}),
+        )
+        .await;
+        let info = c.ok("/v1/account/GetUserInfo", Some(&token), json!({})).await;
+        assert_eq!(info["given_name"], "Jian", "{info}");
+        let added = c
+            .ok(
+                "/v1/account/AddContact",
+                Some(&token),
+                json!({"value": "+64 21 123 4567", "type": 2, "phone_region": "NZ"}),
+            )
+            .await;
+        let (s, _) = c
+            .call(
+                "/v1/account/AddContact",
+                Some(&token),
+                json!({"value": "+64 21 123 4567", "type": 2, "phone_region": "NZ"}),
+            )
+            .await;
+        assert_eq!(s, StatusCode::CONFLICT);
+        let contact_id = added["contact"]["id"].as_str().unwrap().to_owned();
+        c.ok("/v1/account/RemoveContact", Some(&token), json!({"id": contact_id}))
+            .await;
+
+        // 改密但不登出其他设备：旧令牌仍然有效
+        let pw2 = "Battery-Staple-7";
+        c.ok(
+            "/v1/account/ChangePassword",
+            Some(&token),
+            json!({"current_password": PW, "new_password": pw2, "confirm_new_password": pw2}),
+        )
+        .await;
+        c.ok("/v1/account/VerifyToken", Some(&first), json!({})).await;
+
+        // 子系统令牌：签发、在线校验、权限不足
+        let g = c
+            .ok(
+                "/v1/account/security/GenerateSubsystemToken",
+                Some(&token),
+                json!({"scope": [1]}),
+            )
+            .await;
+        let grant = g["token"]["value"].as_str().unwrap().to_owned();
+        let me = c.apollo.check_grant(&grant, core::values::Scope::JQUANTUM).await;
+        assert!(me.is_ok(), "{me:?}");
+        let denied = c.apollo.check_grant(&grant, core::values::Scope::HEPHAESTUS).await;
+        assert!(matches!(denied, Err(AppError::Forbidden)));
+
+        // SSO：授权码 + PKCE 换会话，内省，吊销
+        let verifier = crypto::random_token();
+        let code = c
+            .ok(
+                "/v1/sso/authorize",
+                Some(&token),
+                json!({"client_id": "hephaestus", "redirect_uri": "https://h.test/callback",
+                       "code_challenge": crypto::pkce_challenge(&verifier)}),
+            )
+            .await["code"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let secret = "s".repeat(32);
+        let wrong = sso::exchange(
+            &c.apollo,
+            "hephaestus",
+            &secret,
+            &code,
+            "https://h.test/callback",
+            &crypto::random_token(),
+        )
+        .await;
+        assert!(wrong.is_err(), "错误的 verifier");
+        let session = sso::exchange(
+            &c.apollo,
+            "hephaestus",
+            &secret,
+            &code,
+            "https://h.test/callback",
+            &verifier,
+        )
+        .await;
+        assert!(session.is_err(), "授权码只能用一次，即便上一次失败");
+        let code = c
+            .ok(
+                "/v1/sso/authorize",
+                Some(&token),
+                json!({"client_id": "hephaestus", "redirect_uri": "https://h.test/callback",
+                       "code_challenge": crypto::pkce_challenge(&verifier)}),
+            )
+            .await["code"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let session = sso::exchange(
+            &c.apollo,
+            "hephaestus",
+            &secret,
+            &code,
+            "https://h.test/callback",
+            &verifier,
+        )
+        .await
+        .unwrap();
+        assert_eq!(session.display_name, "Jian Qi");
+        let seen = c
+            .apollo
+            .introspect_sso("hephaestus", &secret, &session.token)
+            .await
+            .unwrap();
+        assert_eq!(seen.subject, session.subject);
+        sso::revoke(&c.apollo, "hephaestus", &secret, &session.token)
+            .await
+            .unwrap();
+        assert!(
+            c.apollo
+                .introspect_sso("hephaestus", &secret, &session.token)
+                .await
+                .is_err()
+        );
+
+        // 改密并登出其他设备：所有旧令牌与子系统令牌同时失效（INV-06）
+        c.ok(
+            "/v1/account/ChangePassword",
+            Some(&token),
+            json!({"current_password": pw2, "new_password": PW, "confirm_new_password": PW,
+                   "sign_out_everywhere": true}),
+        )
+        .await;
+        let (s, _) = c.call("/v1/account/VerifyToken", Some(&token), json!({})).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        assert!(
+            c.apollo
+                .check_grant(&grant, core::values::Scope::JQUANTUM)
+                .await
+                .is_err()
+        );
+
+        // 删号：确认词错误被拒，正确后账户消失
+        let token = c
+            .ok("/v1/account/login", None, json!({"email": email, "password": PW}))
+            .await["token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (s, _) = c
+            .call(
+                "/v1/account/DeleteAccount",
+                Some(&token),
+                json!({"current_password": PW, "confirmation": "delete"}),
+            )
+            .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        c.ok(
+            "/v1/account/DeleteAccount",
+            Some(&token),
+            json!({"current_password": PW, "confirmation": "DELETE"}),
+        )
+        .await;
+        let (s, _) = c
+            .call("/v1/account/login", None, json!({"email": email, "password": PW}))
+            .await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn concurrent_commands_serialise() {
+        let Some(c) = Client::new(Config::ephemeral("https://id.test")).await else {
+            return;
+        };
+        let token = c
+            .ok(
+                "/v1/account/registration",
+                None,
+                json!({"email": unique_email(), "password": PW, "confirm_password": PW}),
+            )
+            .await["token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let session = c.apollo.authenticate(&token).await.unwrap();
+        // 两条命令同时到达：乐观锁让其中一条重试，事件序号不重不漏。
+        let a = c
+            .apollo
+            .execute(session.account, |_| Ok(CredentialCommand::RevokeAllSessions));
+        let b = c
+            .apollo
+            .execute(session.account, |_| Ok(CredentialCommand::RevokeAllSessions));
+        let (a, b) = tokio::join!(a, b);
+        assert!(a.is_ok() && b.is_ok(), "{:?} {:?}", a.err(), b.err());
+        let version = store::auth_version(&c.apollo.db, session.account)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(version, session.auth_version.get() + 2);
+    }
+}

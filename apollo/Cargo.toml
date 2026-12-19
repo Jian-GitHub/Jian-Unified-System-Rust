@@ -1,6 +1,6 @@
 [package]
 name = "apollo"
-description = "Apollo 的外壳：用例、HTTP、gRPC、Postgres 与密码学适配（M1 实现）"
+description = "Apollo 的外壳：用例、HTTP、Postgres 与密码学适配"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,3 +12,29 @@ workspace = true
 [dependencies]
 apollo-core.workspace = true
 jus-kernel.workspace = true
+tokio.workspace = true
+axum.workspace = true
+sqlx.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+tracing.workspace = true
+reqwest.workspace = true
+url.workspace = true
+base64.workspace = true
+rand_core.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+argon2.workspace = true
+bcrypt.workspace = true
+ml-kem.workspace = true
+aes-gcm.workspace = true
+ed25519-dalek.workspace = true
+webauthn-rs.workspace = true
+maxminddb.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tower.workspace = true
+http-body-util.workspace = true

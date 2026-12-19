@@ -31,7 +31,7 @@ use std::time::Duration;
 use jus_kernel::{AccountId, Timestamp};
 use thiserror::Error;
 
-use crate::values::{Invalid, Label, Language, Provider, Region};
+use crate::values::{AuthVersion, Invalid, Label, Language, Provider, Region};
 
 /// 一种握手流程。`TAG` 写进数据库，用来核对“是谁发起的”；一经发布不可改名。
 pub trait CeremonyKind {
@@ -219,6 +219,8 @@ impl CeremonyKind for SheetsConnect {
 pub struct SsoCode;
 pub struct SsoCodePayload {
     pub account: AccountId,
+    /// 授权时的认证版本：交换前若用户已全局登出，授权码随之作废（INV-06）。
+    pub auth_version: AuthVersion,
     pub client_id: String,
     pub redirect_uri: String,
     pub code_challenge: String,

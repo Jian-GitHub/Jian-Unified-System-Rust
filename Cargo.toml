@@ -1,11 +1,11 @@
 [workspace]
 resolver = "3"
-members = ["jus-kernel", "jus-server", "apollo-core", "apollo"]
+members = ["jus-kernel", "jus-server", "apollo-core", "apollo", "hephaestus-core", "hephaestus"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.94"
 publish = false
 
 [workspace.dependencies]
@@ -13,11 +13,13 @@ anyhow = "1"
 jus-kernel = { path = "jus-kernel" }
 apollo-core = { path = "apollo-core" }
 apollo = { path = "apollo" }
+hephaestus-core = { path = "hephaestus-core" }
+hephaestus = { path = "hephaestus" }
 thiserror = "2"
 zeroize = "1"
 proptest = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
-axum = "0.8"
+axum = { version = "0.8", features = ["multipart"] }
 tower-http = { version = "0.7", features = ["cors", "limit", "trace"] }
 sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls", "macros", "migrate", "json", "time"] }
 serde = { version = "1", features = ["derive"] }
@@ -41,6 +43,9 @@ maxminddb = "0.26"
 toml = "0.9"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+quick-xml = "0.38"
+csv = "1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

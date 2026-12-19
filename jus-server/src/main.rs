@@ -25,6 +25,8 @@ struct Config {
     #[serde(default)]
     cors_origins: Vec<String>,
     apollo: apollo::Config,
+    /// 不配置就不挂载 Hephaestus。
+    hephaestus: Option<hephaestus::Config>,
 }
 
 fn default_listen() -> SocketAddr {
@@ -63,11 +65,15 @@ async fn main() -> anyhow::Result<()> {
         .context("run migrations")?;
 
     let apollo = apollo::Apollo::new(db.clone(), config.apollo)?;
-    let app = apollo
+    // 每个上下文自带请求体上限：Apollo 只收小 JSON，Hephaestus 要收表格文件。
+    let mut app = apollo
         .router()
-        .route("/healthz", axum::routing::get(|| async { "ok" }))
         .layer(DefaultBodyLimit::max(64 * 1024))
-        .layer(cors(&config.cors_origins)?);
+        .route("/healthz", axum::routing::get(|| async { "ok" }));
+    if let Some(c) = config.hephaestus {
+        app = app.merge(hephaestus::Hephaestus::new(db.clone(), apollo.clone(), c)?.router());
+    }
+    let app = app.layer(cors(&config.cors_origins)?);
 
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!(listen = %config.listen, "jus-server started");
@@ -93,7 +99,14 @@ fn cors(origins: &[String]) -> anyhow::Result<CorsLayer> {
     Ok(CorsLayer::new()
         .allow_origin(origins)
         .allow_methods([Method::GET, Method::POST, Method::PUT, Method::PATCH, Method::DELETE])
-        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, "x-csrf-token".parse()?])
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::IF_MATCH,
+            "x-csrf-token".parse()?,
+            "idempotency-key".parse()?,
+        ])
+        .expose_headers([header::ETAG, "x-request-id".parse()?])
         .allow_credentials(true))
 }
 
@@ -121,5 +134,6 @@ mod tests {
         let text = include_str!("../../jus.example.toml");
         let config: super::Config = toml::from_str(text).expect("jus.example.toml must stay valid");
         assert_eq!(config.apollo.sso_clients[0].scope, 4);
+        assert!(config.hephaestus.is_some());
     }
 }

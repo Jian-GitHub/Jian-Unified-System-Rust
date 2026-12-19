@@ -28,16 +28,11 @@ pub fn routes() -> Router<Arc<Apollo>> {
     Router::new()
         .route("/v1/sso/logout", post(logout))
         .route("/v1/sso/authorize", post(authorize))
-        .route("/v1/sso/exchange", post(exchange_route))
-        .route("/v1/sso/introspect", post(introspect_route))
-        .route("/v1/sso/revoke", post(revoke_route))
-        .route("/v1/sso/google-sheets", post(sheets_route))
 }
 
 #[derive(Clone, Deserialize)]
 pub struct ClientConfig {
     pub id: String,
-    pub secret: String,
     pub redirect_uris: Vec<String>,
     /// 当前只有 Hephaestus（4）。
     pub scope: u8,
@@ -74,17 +69,14 @@ fn is_verifier(raw: &str) -> bool {
 }
 
 impl Apollo {
-    /// 认出一个 SSO 客户端。`secret` 为 None 时只查身份不验密钥（浏览器授权阶段）。
-    fn client(&self, id: &str, secret: Option<&str>) -> AppResult<&ClientConfig> {
+    /// 认出一个 SSO 客户端。客户端都在同一进程里，所以只核对身份与是否启用，没有密钥。
+    fn client(&self, id: &str) -> AppResult<&ClientConfig> {
         let c = self
             .config
             .sso_clients
             .iter()
             .find(|c| c.id == id)
             .ok_or(AppError::Credentials)?;
-        if secret.is_some_and(|s| !same(s.as_bytes(), c.secret.as_bytes())) {
-            return Err(AppError::Credentials);
-        }
         if !c.enabled {
             return Err(AppError::Forbidden);
         }
@@ -146,7 +138,7 @@ async fn authorize(
     s: Session,
     Body(req): Body<AuthorizeReq>,
 ) -> AppResult<Data<Value>> {
-    let c = apollo.client(&req.client_id, None)?;
+    let c = apollo.client(&req.client_id)?;
     if !c.redirect_uris.contains(&req.redirect_uri) || !is_proof(&req.code_challenge) {
         return Err(AppError::Invalid);
     }
@@ -167,18 +159,17 @@ async fn authorize(
     Ok(Data(json!({ "code": code.as_str() })))
 }
 
-// ───────────────────────────── 客户端服务端调用 ─────────────────────────────
+// ───────────────────────────── 客户端在进程内的调用 ─────────────────────────────
 
 /// 授权码换会话。成功时同时签发一个 Hephaestus 子系统授权，用户可在 Apollo 里看到并吊销它。
 pub async fn exchange(
     apollo: &Apollo,
     client: &str,
-    secret: &str,
     code: &str,
     redirect: &str,
     verifier: &str,
 ) -> AppResult<SessionView> {
-    let c = apollo.client(client, Some(secret))?.clone();
+    let c = apollo.client(client)?.clone();
     if !is_proof(code) || !is_verifier(verifier) {
         return Err(AppError::Credentials);
     }
@@ -207,14 +198,14 @@ pub async fn exchange(
     .bind(expires)
     .execute(&apollo.db)
     .await?;
-    let mut view = introspect(apollo, client, secret, &token).await?;
+    let mut view = introspect(apollo, client, &token).await?;
     view.token = token;
     Ok(view)
 }
 
 /// 会话是否仍然有效：未过期、认证版本未变、背后的子系统授权未被吊销且权限覆盖客户端。
-pub async fn introspect(apollo: &Apollo, client: &str, secret: &str, token: &str) -> AppResult<SessionView> {
-    let c = apollo.client(client, Some(secret))?;
+pub async fn introspect(apollo: &Apollo, client: &str, token: &str) -> AppResult<SessionView> {
+    let c = apollo.client(client)?;
     if !is_proof(token) {
         return Err(AppError::Credentials);
     }
@@ -257,16 +248,7 @@ pub async fn introspect(apollo: &Apollo, client: &str, secret: &str, token: &str
 }
 
 /// 结束一个会话并吊销它背后的授权。停用的客户端也必须能关闭自己的会话，所以不检查 enabled。
-pub async fn revoke(apollo: &Apollo, client: &str, secret: &str, token: &str) -> AppResult<()> {
-    let c = apollo
-        .config
-        .sso_clients
-        .iter()
-        .find(|c| c.id == client)
-        .ok_or(AppError::Credentials)?;
-    if !same(secret.as_bytes(), c.secret.as_bytes()) {
-        return Err(AppError::Credentials);
-    }
+pub async fn revoke(apollo: &Apollo, client: &str, token: &str) -> AppResult<()> {
     if !is_proof(token) {
         return Ok(());
     }
@@ -281,47 +263,6 @@ pub async fn revoke(apollo: &Apollo, client: &str, secret: &str, token: &str) ->
         let _ = crate::grant::revoke(apollo, store::id(row.get("account_id"))?, row.get("grant_id")).await;
     }
     Ok(())
-}
-
-#[derive(Deserialize)]
-struct ExchangeReq {
-    client_id: String,
-    client_secret: String,
-    code: String,
-    redirect_uri: String,
-    code_verifier: String,
-}
-
-async fn exchange_route(State(apollo): State<Arc<Apollo>>, Body(r): Body<ExchangeReq>) -> AppResult<Data<SessionView>> {
-    Ok(Data(
-        exchange(
-            &apollo,
-            &r.client_id,
-            &r.client_secret,
-            &r.code,
-            &r.redirect_uri,
-            &r.code_verifier,
-        )
-        .await?,
-    ))
-}
-
-#[derive(Deserialize)]
-struct TokenReq {
-    client_id: String,
-    client_secret: String,
-    token: String,
-}
-
-async fn introspect_route(State(apollo): State<Arc<Apollo>>, Body(r): Body<TokenReq>) -> AppResult<Data<SessionView>> {
-    Ok(Data(
-        introspect(&apollo, &r.client_id, &r.client_secret, &r.token).await?,
-    ))
-}
-
-async fn revoke_route(State(apollo): State<Arc<Apollo>>, Body(r): Body<TokenReq>) -> AppResult<Data<Value>> {
-    revoke(&apollo, &r.client_id, &r.client_secret, &r.token).await?;
-    Ok(done())
 }
 
 // ───────────────────────────── Google Sheets 代理 ─────────────────────────────
@@ -571,42 +512,6 @@ async fn read_sheet(
         .flatten()
         .map(|row| row.as_array().into_iter().flatten().map(cell).collect())
         .collect())
-}
-
-#[derive(Deserialize)]
-struct SheetsReq {
-    client_id: String,
-    client_secret: String,
-    token: String,
-    action: String,
-    #[serde(default)]
-    state: String,
-    #[serde(default)]
-    code: String,
-    #[serde(default)]
-    spreadsheet: String,
-    #[serde(default)]
-    range: String,
-}
-
-async fn sheets_route(State(apollo): State<Arc<Apollo>>, Body(r): Body<SheetsReq>) -> AppResult<Data<SheetsResult>> {
-    let session = introspect(&apollo, &r.client_id, &r.client_secret, &r.token).await?;
-    let account = session.account.ok_or(AppError::Credentials)?;
-    let action = match r.action.as_str() {
-        "status" => SheetsAction::Status,
-        "start" => SheetsAction::Start,
-        "finish" => SheetsAction::Finish {
-            state: &r.state,
-            code: &r.code,
-        },
-        "read" => SheetsAction::Read {
-            spreadsheet: &r.spreadsheet,
-            range: &r.range,
-        },
-        "disconnect" => SheetsAction::Disconnect,
-        _ => return Err(AppError::Invalid),
-    };
-    Ok(Data(sheets(&apollo, account, action).await?))
 }
 
 #[cfg(test)]

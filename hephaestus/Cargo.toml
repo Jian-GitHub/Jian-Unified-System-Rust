@@ -1,0 +1,35 @@
+[package]
+name = "hephaestus"
+description = "Hephaestus 的外壳：HTTP、Postgres、表格解析；经由同进程的 Apollo 登录"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hephaestus-core.workspace = true
+apollo.workspace = true
+jus-kernel.workspace = true
+tokio.workspace = true
+axum.workspace = true
+sqlx.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+tracing.workspace = true
+url.workspace = true
+base64.workspace = true
+rand_core.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+zip.workspace = true
+quick-xml.workspace = true
+csv.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+tower.workspace = true
+http-body-util.workspace = true

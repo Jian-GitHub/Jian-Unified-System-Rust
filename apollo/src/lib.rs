@@ -206,8 +206,8 @@ impl Apollo {
     }
 
     /// 浏览器 SSO 会话的内省，供同进程的 Hephaestus 调用。
-    pub async fn introspect_sso(&self, client: &str, secret: &str, token: &str) -> AppResult<sso::SessionView> {
-        sso::introspect(self, client, secret, token).await
+    pub async fn introspect_sso(&self, client: &str, token: &str) -> AppResult<sso::SessionView> {
+        sso::introspect(self, client, token).await
     }
 }
 
@@ -282,7 +282,6 @@ pub(crate) mod flow {
             let db = database().await?;
             config.sso_clients.push(sso::ClientConfig {
                 id: "hephaestus".into(),
-                secret: "s".repeat(32),
                 redirect_uris: vec!["https://h.test/callback".into()],
                 scope: 4,
                 enabled: true,
@@ -442,26 +441,16 @@ pub(crate) mod flow {
             .as_str()
             .unwrap()
             .to_owned();
-        let secret = "s".repeat(32);
         let wrong = sso::exchange(
             &c.apollo,
             "hephaestus",
-            &secret,
             &code,
             "https://h.test/callback",
             &crypto::random_token(),
         )
         .await;
         assert!(wrong.is_err(), "错误的 verifier");
-        let session = sso::exchange(
-            &c.apollo,
-            "hephaestus",
-            &secret,
-            &code,
-            "https://h.test/callback",
-            &verifier,
-        )
-        .await;
+        let session = sso::exchange(&c.apollo, "hephaestus", &code, "https://h.test/callback", &verifier).await;
         assert!(session.is_err(), "授权码只能用一次，即便上一次失败");
         let code = c
             .ok(
@@ -474,32 +463,14 @@ pub(crate) mod flow {
             .as_str()
             .unwrap()
             .to_owned();
-        let session = sso::exchange(
-            &c.apollo,
-            "hephaestus",
-            &secret,
-            &code,
-            "https://h.test/callback",
-            &verifier,
-        )
-        .await
-        .unwrap();
+        let session = sso::exchange(&c.apollo, "hephaestus", &code, "https://h.test/callback", &verifier)
+            .await
+            .unwrap();
         assert_eq!(session.display_name, "Jian Qi");
-        let seen = c
-            .apollo
-            .introspect_sso("hephaestus", &secret, &session.token)
-            .await
-            .unwrap();
+        let seen = c.apollo.introspect_sso("hephaestus", &session.token).await.unwrap();
         assert_eq!(seen.subject, session.subject);
-        sso::revoke(&c.apollo, "hephaestus", &secret, &session.token)
-            .await
-            .unwrap();
-        assert!(
-            c.apollo
-                .introspect_sso("hephaestus", &secret, &session.token)
-                .await
-                .is_err()
-        );
+        sso::revoke(&c.apollo, "hephaestus", &session.token).await.unwrap();
+        assert!(c.apollo.introspect_sso("hephaestus", &session.token).await.is_err());
 
         // 改密并登出其他设备：所有旧令牌与子系统令牌同时失效（INV-06）
         c.ok(

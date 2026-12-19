@@ -3,7 +3,7 @@
 Jian Unified System 的 Rust 实现：一个模块化单体，每个限界上下文由一个纯内核 crate 与一个外壳 crate 组成，
 编译进同一个 `jus-server` 二进制。上下文之间直接调用 Rust 函数，不走网络；HTTP 是唯一对外的门。
 
-第一个上下文是 **Apollo**（身份与认证），从 Go 版重写而来。
+上下文：**Apollo**（身份与认证）、**Hephaestus**（收入记录），从 Go 版重写而来。
 
 ## 布局
 
@@ -24,6 +24,13 @@ apollo/             Apollo 外壳：每个功能一个文件，用例与路由�
   grant.rs          子系统令牌、JWKS、在线校验
   sso.rs            浏览器 SSO（授权码 + PKCE）、Google Sheets 代理
   http.rs store.rs crypto.rs   共用：错误与信封、Postgres、密码学
+hephaestus-core/    Hephaestus 纯内核：收入记录、AimerHQ 工资规则、导入预览、报表
+  record.rs         记录、覆盖层、汇总、周期、CSV 导出
+  import.rs         表格映射、预览与提交计划
+  aimerhq.rs        AimerHQ 规则档
+hephaestus/         Hephaestus 外壳：经 Apollo SSO 登录的收入 API
+  session.rs        登录、会话、CSRF；端到端测试
+  records.rs imports.rs files.rs   记录与报表、导入与 Google Sheets、CSV/XLSX 解析
 migrations/         PostgreSQL 迁移（每个上下文一个 schema）
 jus.example.toml    配置样例
 spec/apollo.md      Apollo 的全部不变量，一个文件写完

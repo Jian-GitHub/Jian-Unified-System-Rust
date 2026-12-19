@@ -1,0 +1,18 @@
+[package]
+name = "hephaestus-core"
+description = "Hephaestus 纯内核：收入记录、导入预览与报表计算。无 async、无 I/O、不读时钟"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

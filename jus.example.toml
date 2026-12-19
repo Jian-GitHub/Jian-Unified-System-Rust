@@ -46,6 +46,14 @@ origins = ["https://account.example.com"]
 
 [[apollo.sso_clients]]
 id = "hephaestus"
-secret = "…至少 32 个字符…"
-redirect_uris = ["https://hephaestus.example.com/auth/callback"]
+redirect_uris = ["https://hephaestus.example.com/api/v1/auth/callback"]
 scope = 4
+
+[hephaestus]
+client_id = "hephaestus"                                  # 与上面的 sso_clients 对应
+authorize_url = "https://account.example.com/authorize"   # Apollo 账户站的授权页
+public_url = "https://hephaestus.example.com"
+state_secret = "…至少 32 个字符…"
+# cookie_name = "hephaestus_session"
+# cookie_secure = true
+origins = ["https://hephaestus.example.com"]

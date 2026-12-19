@@ -28,6 +28,12 @@ import urllib.request
 EXPECTED = {
     "GetTenSubsystemTokens:data/tokens/*/value": "Rust 不保存令牌本身，列表里没有值",
     "GetUserInfo:data/last_login_time": "两边各自记录最近一次登录",
+    "GetTenSubsystemTokens:data/tokens": "子系统令牌由 Go 的密钥签发，按设计不迁移，用户重新生成",
+    "GetTenSubsystemTokens:data/tokens/*/id": "同上",
+    "GetTenSubsystemTokens:data/tokens/*/name": "同上",
+    "GetTenSubsystemTokens:data/tokens/*/date/*": "同上",
+    "ThirdPartyGetInfo:data/accounts/*/id": "Go 是雪花 id（超出 JS 安全整数），Rust 用自增 id；只在解绑时回传，内部一致",
+    "imports:items/*/mapping/id": "Go 把请求路径里的 id 混进了映射；前端不读",
 }
 
 
@@ -79,7 +85,10 @@ def hephaestus_session(apollo, hephaestus, token):
         {"authorization": f"Bearer {token}"},
     )
     body = parse(raw)
-    code = (body.get("data") or {}).get("code") if isinstance(body, dict) else None
+    # 与 Go 版一致：这个接口不套信封，直接是 {"code": "…"}（线上前端读 response.data.code）。
+    code = body.get("code") if isinstance(body, dict) else None
+    if not isinstance(code, str):
+        code = None
     if status != 200 or not code:
         raise RuntimeError(f"sso/authorize returned {status}: {body}")
     cookie = "; ".join(f"{k}={v}" for k, v in cookies.items())

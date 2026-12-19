@@ -1,13 +1,15 @@
 //! 一次性迁移：Go 版的 MySQL → Rust 版的 PostgreSQL。停机切换时运行一次，没有双写。
 //!
 //! 用法：
-//!   JUS_CONFIG=jus.toml jus-etl --apollo mysql://… [--hephaestus mysql://…] [--jquantum mysql://… --jquantum-dir /path] [--commit]
+//!   JUS_CONFIG=jus.toml jus-etl --datetime-offset +08:00 --apollo mysql://… [--hephaestus mysql://…] [--jquantum mysql://… --jquantum-dir /path] [--commit]
 //!
 //! 目标库读 jus.toml 的 database_url，邮箱密钥读 [apollo.keys]（必须与 Go 版的 ML-KEM 密钥相同，
 //! 否则旧信封解不开）。整个迁移在一个事务里：默认只演练并回滚，打印报告；确认报告后加 `--commit`。
 //! 目标库必须是空的（已跑过迁移、没有账户）。
 //!
-//! MySQL 的 DATETIME 没有时区，按 UTC 解释（Go 版连接串使用 loc=UTC）。
+//! MySQL 的 DATETIME 没有时区：Go 版按连接串的 loc 写入当地时间。线上 Apollo 的连接串是
+//! loc=Asia/Shanghai，所以必须明确给出 `--datetime-offset +08:00`；这个参数没有默认值，
+//! 因为猜错会让所有时间整体偏移几个小时（第一次黑盒对比就是这样发现的）。
 
 mod apollo;
 
@@ -20,7 +22,7 @@ use serde_json::{Value, json};
 use sqlx::mysql::MySqlPool;
 use sqlx::postgres::PgPool;
 use sqlx::{Connection, PgConnection, Row};
-use time::{OffsetDateTime, PrimitiveDateTime};
+use time::{OffsetDateTime, PrimitiveDateTime, UtcOffset};
 
 #[derive(Deserialize)]
 struct Config {
@@ -65,8 +67,18 @@ impl Report {
     }
 }
 
+/// Go 写入 DATETIME 时所用的时区偏移；由 `--datetime-offset` 设定一次。
+static DATETIME_OFFSET: std::sync::OnceLock<UtcOffset> = std::sync::OnceLock::new();
+
+/// MySQL 的无时区时间 → 绝对时刻。
 pub fn utc(t: PrimitiveDateTime) -> OffsetDateTime {
-    t.assume_utc()
+    let offset = DATETIME_OFFSET.get().copied().unwrap_or(UtcOffset::UTC);
+    t.assume_offset(offset).to_offset(UtcOffset::UTC)
+}
+
+fn parse_offset(raw: &str) -> anyhow::Result<UtcOffset> {
+    let format = time::macros::format_description!("[offset_hour sign:mandatory]:[offset_minute]");
+    UtcOffset::parse(raw, &format).with_context(|| format!("--datetime-offset {raw}: expected like +08:00 or +00:00"))
 }
 
 struct Args {
@@ -74,6 +86,7 @@ struct Args {
     hephaestus: Option<String>,
     jquantum: Option<String>,
     jquantum_dir: Option<PathBuf>,
+    offset: Option<UtcOffset>,
     commit: bool,
 }
 
@@ -83,6 +96,7 @@ fn args() -> anyhow::Result<Args> {
         hephaestus: None,
         jquantum: None,
         jquantum_dir: None,
+        offset: None,
         commit: false,
     };
     let mut it = std::env::args().skip(1);
@@ -93,6 +107,7 @@ fn args() -> anyhow::Result<Args> {
             "--hephaestus" => a.hephaestus = Some(value()?),
             "--jquantum" => a.jquantum = Some(value()?),
             "--jquantum-dir" => a.jquantum_dir = Some(value()?.into()),
+            "--datetime-offset" => a.offset = Some(parse_offset(&value()?)?),
             "--commit" => a.commit = true,
             other => bail!("unknown argument {other}"),
         }
@@ -100,6 +115,10 @@ fn args() -> anyhow::Result<Args> {
     if a.apollo.is_empty() {
         bail!("--apollo mysql://… is required");
     }
+    let Some(offset) = a.offset else {
+        bail!("--datetime-offset is required: the time zone of Go's MySQL DSN (loc=Asia/Shanghai → +08:00)");
+    };
+    let _ = DATETIME_OFFSET.set(offset);
     Ok(a)
 }
 
@@ -363,6 +382,18 @@ fn job_state(status: i64, has_result: bool) -> (i16, Option<&'static str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shanghai_local_times_become_utc() {
+        let offset = parse_offset("+08:00").unwrap();
+        let local = time::macros::datetime!(2026-09-20 07:44:21);
+        assert_eq!(
+            local.assume_offset(offset).to_offset(UtcOffset::UTC),
+            time::macros::datetime!(2026-09-19 23:44:21 UTC)
+        );
+        assert_eq!(parse_offset("+00:00").unwrap(), UtcOffset::UTC);
+        assert!(parse_offset("8").is_err() && parse_offset("Asia/Shanghai").is_err());
+    }
 
     #[test]
     fn unfinished_jobs_become_failures() {

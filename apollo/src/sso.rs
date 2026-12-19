@@ -8,9 +8,11 @@ use std::sync::Arc;
 use apollo_core::ceremony::{Ceremony, CeremonyId, SheetsConnect, SheetsConnectPayload, SsoCode, SsoCodePayload};
 use apollo_core::credential::CredentialCommand;
 use apollo_core::values::{AuthVersion, Label, Scope};
-use axum::Router;
 use axum::extract::State;
+use axum::http::header;
+use axum::response::{IntoResponse, Response};
 use axum::routing::post;
+use axum::{Json, Router};
 use jus_kernel::AccountId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -137,7 +139,7 @@ async fn authorize(
     State(apollo): State<Arc<Apollo>>,
     s: Session,
     Body(req): Body<AuthorizeReq>,
-) -> AppResult<Data<Value>> {
+) -> AppResult<Response> {
     let c = apollo.client(&req.client_id)?;
     if !c.redirect_uris.contains(&req.redirect_uri) || !is_proof(&req.code_challenge) {
         return Err(AppError::Invalid);
@@ -156,7 +158,13 @@ async fn authorize(
         Some(s.account),
     )
     .await?;
-    Ok(Data(json!({ "code": code.as_str() })))
+    // 与 Go 版逐字节一致：这个接口不套 {code,message,data} 信封，直接返回 {"code":"…"}，
+    // 线上前端读的就是 response.data.code。授权码只能用一次，禁止任何缓存。
+    Ok((
+        [(header::CACHE_CONTROL, "no-store"), (header::PRAGMA, "no-cache")],
+        Json(json!({ "code": code.as_str() })),
+    )
+        .into_response())
 }
 
 // ───────────────────────────── 客户端在进程内的调用 ─────────────────────────────

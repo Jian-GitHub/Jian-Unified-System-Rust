@@ -359,6 +359,21 @@ pub(crate) mod flow {
 
     const PW: &str = "Correct-Horse-9";
 
+    /// SSO 授权接口不套信封（与 Go 版一致），直接返回 {"code":"…"}。
+    async fn authorize(c: &flow::Client, token: &str, verifier: &str) -> String {
+        let (status, body) = c
+            .call(
+                "/v1/sso/authorize",
+                Some(token),
+                json!({"client_id": "hephaestus", "redirect_uri": "https://h.test/callback",
+                       "code_challenge": crypto::pkce_challenge(verifier)}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.get("data").is_none(), "no envelope: {body}");
+        body["code"].as_str().unwrap().to_owned()
+    }
+
     #[tokio::test]
     async fn password_account_lifecycle() {
         let Some(c) = Client::new(Config::ephemeral("https://id.test")).await else {
@@ -463,17 +478,7 @@ pub(crate) mod flow {
 
         // SSO：授权码 + PKCE 换会话，内省，吊销
         let verifier = crypto::random_token();
-        let code = c
-            .ok(
-                "/v1/sso/authorize",
-                Some(&token),
-                json!({"client_id": "hephaestus", "redirect_uri": "https://h.test/callback",
-                       "code_challenge": crypto::pkce_challenge(&verifier)}),
-            )
-            .await["code"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let code = authorize(&c, &token, &verifier).await;
         let wrong = sso::exchange(
             &c.apollo,
             "hephaestus",
@@ -485,17 +490,7 @@ pub(crate) mod flow {
         assert!(wrong.is_err(), "错误的 verifier");
         let session = sso::exchange(&c.apollo, "hephaestus", &code, "https://h.test/callback", &verifier).await;
         assert!(session.is_err(), "授权码只能用一次，即便上一次失败");
-        let code = c
-            .ok(
-                "/v1/sso/authorize",
-                Some(&token),
-                json!({"client_id": "hephaestus", "redirect_uri": "https://h.test/callback",
-                       "code_challenge": crypto::pkce_challenge(&verifier)}),
-            )
-            .await["code"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let code = authorize(&c, &token, &verifier).await;
         let session = sso::exchange(&c.apollo, "hephaestus", &code, "https://h.test/callback", &verifier)
             .await
             .unwrap();

@@ -418,7 +418,7 @@ mod flow {
                     .unwrap(),
             )
             .await;
-            let code = code.json["data"]["code"].as_str().unwrap().to_owned();
+            let code = code.json["code"].as_str().unwrap().to_owned();
             let back = send(
                 &app,
                 axum::http::Request::get(format!("/api/v1/auth/callback?code={code}&state={}", q["state"]))

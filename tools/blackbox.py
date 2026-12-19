@@ -32,6 +32,7 @@ EXPECTED = {
     "GetTenSubsystemTokens:data/tokens/*/id": "同上",
     "GetTenSubsystemTokens:data/tokens/*/name": "同上",
     "GetTenSubsystemTokens:data/tokens/*/date/*": "同上",
+    "GetUserSecurityInfo:data/accountSecurityTokenNum": "有效子系统令牌的计数，令牌不迁移，同上",
     "ThirdPartyGetInfo:data/accounts/*/id": "Go 是雪花 id（超出 JS 安全整数），Rust 用自增 id；只在解绑时回传，内部一致",
     "imports:items/*/mapping/id": "Go 把请求路径里的 id 混进了映射；前端不读",
 }

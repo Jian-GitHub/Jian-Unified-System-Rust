@@ -1,0 +1,32 @@
+# 构建 jus-server 的 arm64 镜像（JP 节点是 arm64），作为 GitHub Release 的附件发布：
+# 公开仓库的 Release 附件不需要任何凭据就能下载，部署机 `docker load` 之后再推到自己的镜像仓库。
+name: image
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["**/*.rs", "**/Cargo.toml", "Cargo.lock", "migrations/**", "deploy/Dockerfile", ".github/workflows/image.yml"]
+
+permissions:
+  contents: write
+
+jobs:
+  arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: build
+        run: |
+          tag="$(git rev-parse --short=12 HEAD)"
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          docker build -f deploy/Dockerfile -t "jus-server:$tag" .
+          docker run --rm --entrypoint jus-server "jus-server:$tag" keygen > /dev/null
+          docker save "jus-server:$tag" | gzip -1 > "jus-server-$tag-arm64.tar.gz"
+          sha256sum "jus-server-$tag-arm64.tar.gz" > "jus-server-$tag-arm64.tar.gz.sha256"
+      - name: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "image-$TAG" "jus-server-$TAG-arm64.tar.gz" "jus-server-$TAG-arm64.tar.gz.sha256" \
+            --title "jus-server $TAG (arm64)" --notes "docker load -i jus-server-$TAG-arm64.tar.gz" --target "$GITHUB_SHA"

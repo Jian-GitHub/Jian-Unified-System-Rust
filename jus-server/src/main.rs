@@ -4,6 +4,7 @@
 //!   jus-server                  按 JUS_CONFIG（默认 ./jus.toml）启动
 //!   jus-server worker           JQuantum 计算节点（MPI Pod 里运行，只读 database_url 与 [worker]）
 //!   jus-server keygen           生成一套新的密钥，粘贴进配置
+//!   jus-server token <账户 id>  运维：为某个账户签发登录令牌（黑盒对比、排障；能读配置的人本来就握有全部密钥）
 //!
 //! 所有上下文在同一个进程里，彼此直接调用 Rust 函数；HTTP 是唯一对外的门。
 
@@ -85,6 +86,19 @@ async fn main() -> anyhow::Result<()> {
         .context("run migrations")?;
 
     let apollo = apollo::Apollo::new(db.clone(), config.apollo)?;
+    if command.as_deref() == Some("token") {
+        let id: u64 = std::env::args()
+            .nth(2)
+            .context("usage: jus-server token <account-id>")?
+            .parse()?;
+        let account = jus_kernel::AccountId::new(id).context("account id must be non-zero")?;
+        let token = apollo
+            .issue_for_operator(account)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        println!("{token}");
+        return Ok(());
+    }
     // 每个上下文自带请求体上限：Apollo 只收小 JSON，Hephaestus 要收表格文件。
     let mut app = apollo
         .router()

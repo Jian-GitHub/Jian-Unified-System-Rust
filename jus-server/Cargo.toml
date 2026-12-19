@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 apollo.workspace = true
+jus-kernel.workspace = true
 hephaestus.workspace = true
 jquantum.workspace = true
 hermes.workspace = true

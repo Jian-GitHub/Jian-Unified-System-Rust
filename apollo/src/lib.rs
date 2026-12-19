@@ -153,6 +153,11 @@ impl Apollo {
         }
     }
 
+    /// 运维命令 `jus-server token` 用：与登录签发的令牌完全相同。
+    pub async fn issue_for_operator(&self, account: AccountId) -> AppResult<String> {
+        self.issue(account).await
+    }
+
     /// 为账户当前的认证版本签发令牌。
     pub(crate) async fn issue(&self, account: AccountId) -> AppResult<String> {
         let version = store::auth_version(&self.db, account)

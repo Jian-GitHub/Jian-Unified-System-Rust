@@ -8,6 +8,8 @@
 #
 # 端口：4222 集群内客户端；8443 WebSocket（家里的发信端经 Cloudflare Tunnel 的 bus.jianunifiedsystem.com 进来，
 # TLS 在 Cloudflare 终结）；8222 监测。ClusterIP 固定，因为 Tunnel 在宿主机上按 IP 访问它。
+# 2026-12-20 隧道 JP-Osaka-01 配置 v15 加了 bus.jianunifiedsystem.com → http://10.96.42.22:8443（不经入口网关）。
+# NATS 不注入 sidecar，istio-authz 里 nats 的授权对它不起作用：公网进来的连接只靠 NKey 认证把关（每个用户只有自己的主题权限）。
 # 数据：本地 PV /var/lib/jus-nats（2Gi，JetStream 文件存储上限 1GB），Retain，删 PVC 不丢数据。
 apiVersion: v1
 kind: PersistentVolume

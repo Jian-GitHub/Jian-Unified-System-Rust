@@ -39,7 +39,7 @@ spec:
       securityContext: { runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001 }
       containers:
         - name: jus-server
-          image: ikarosu/jian-unified-system-rust:41d7da92aa5b
+          image: ikarosu/jian-unified-system-rust:3a699b0aa84d
           imagePullPolicy: IfNotPresent
           env:
             - { name: JUS_CONFIG, value: /etc/jus/jus.toml }

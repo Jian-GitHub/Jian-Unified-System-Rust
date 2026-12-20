@@ -4,7 +4,7 @@
 # 看几个小时只有 agree、没有 guard_looser，再把路由切过来；回滚就是把路由切回去。
 #
 # 配置在宿主机 /harmoniacore/jquantum-api/（不进仓库）：
-#   jquantum-api.toml  见 README「JQuantum 独立部署」；jwks_url 指 jus-server 的 Service（Apollo 拆出前）
+#   jquantum-api.toml  见 README「JQuantum 独立部署」；jwks_url 指 apollo 的 Service
 #   nats.nkey          NATS 用户 jquantum 的种子（hermes keygen-nkey 生成，公钥在 render 的 users.toml）
 # 两个文件属主 10003、权限 600。
 apiVersion: v1
@@ -43,7 +43,7 @@ spec:
       securityContext: { runAsUser: 10003, runAsGroup: 10003, runAsNonRoot: true }
       initContainers:
         - name: migrate
-          image: docker.io/library/jquantum-api:fp-c06573ef995b
+          image: docker.io/library/jquantum-api:fp-4f941670f7bc
           imagePullPolicy: IfNotPresent
           args: ["--migrate-only"]
           resources:
@@ -53,7 +53,7 @@ spec:
           volumeMounts: [{ name: config, mountPath: /etc/jquantum, readOnly: true }]
       containers:
         - name: jquantum-api
-          image: docker.io/library/jquantum-api:fp-c06573ef995b
+          image: docker.io/library/jquantum-api:fp-4f941670f7bc
           imagePullPolicy: IfNotPresent
           ports:
             - { containerPort: 8080, name: http }

@@ -1,0 +1,59 @@
+# Hermes 管理端（hermes --role=manager）：邮件账本的入账、逐封交付给家里的发信端、回报、死信、发信端心跳，
+# 以及邮件发件箱的指标。收件地址不在这里：交付时经 Apollo 内部接口取封好的密文。
+#
+# 配置是 Secret hermes-manager-config（不进仓库）：hermes.toml + nats.nkey。
+#   database_url = "…"                               # 池固定 4
+#   [bus] url = "nats://nats.jus.svc:4222"  nkey_file = "/etc/hermes/nats.nkey"  name = "hermes-manager"
+#   [hermes_manager] apollo_internal_url = "http://apollo-internal.jus.svc:8081"
+#   [telemetry] otlp_endpoint = "http://otel-collector.observability:4318"   # 9464 出指标
+# jus.toml 顶层 hermes_control_plane = false 之后，jus-server 不再跑控制面，只剩这里一份。
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: hermes-manager, namespace: jus }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hermes-manager
+  namespace: jus
+spec:
+  replicas: 1
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxSurge: 1, maxUnavailable: 0 }
+  selector: { matchLabels: { app: hermes-manager } }
+  template:
+    metadata:
+      labels: { app: hermes-manager }
+      annotations: { prometheus.io/scrape: "true", prometheus.io/port: "9464" }
+    spec:
+      serviceAccountName: hermes-manager
+      securityContext: { runAsUser: 10002, runAsGroup: 10002, runAsNonRoot: true, fsGroup: 10002 }
+      initContainers:
+        - name: migrate
+          image: docker.io/library/hermes:fp-a9608f2c6647
+          imagePullPolicy: IfNotPresent
+          args: ["--role=manager", "--migrate-only"]
+          resources:
+            requests: { cpu: 5m, memory: 16Mi }
+            limits: { cpu: 300m, memory: 64Mi }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          volumeMounts: [{ name: config, mountPath: /etc/hermes, readOnly: true }]
+      containers:
+        - name: hermes-manager
+          image: docker.io/library/hermes:fp-a9608f2c6647
+          imagePullPolicy: IfNotPresent
+          args: ["--role=manager"]
+          ports: [{ containerPort: 9464, name: metrics }]
+          resources:
+            requests: { cpu: 15m, memory: 24Mi }
+            limits: { cpu: 300m, memory: 96Mi }
+          livenessProbe:
+            tcpSocket: { port: metrics }
+            periodSeconds: 20
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          volumeMounts: [{ name: config, mountPath: /etc/hermes, readOnly: true }]
+      volumes:
+        - name: config
+          secret: { secretName: hermes-manager-config, defaultMode: 0440 }

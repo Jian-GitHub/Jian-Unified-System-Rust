@@ -44,7 +44,7 @@ spec:
       securityContext: { runAsUser: 10004, runAsGroup: 10004, runAsNonRoot: true, fsGroup: 10004 }
       initContainers:
         - name: migrate
-          image: docker.io/library/hephaestus:fp-36daadb5a2bf
+          image: docker.io/library/hephaestus:fp-159ea5a55d59
           imagePullPolicy: IfNotPresent
           args: ["--migrate-only"]
           resources:
@@ -54,7 +54,7 @@ spec:
           volumeMounts: [{ name: config, mountPath: /etc/hephaestus, readOnly: true }]
       containers:
         - name: hephaestus
-          image: docker.io/library/hephaestus:fp-36daadb5a2bf
+          image: docker.io/library/hephaestus:fp-159ea5a55d59
           imagePullPolicy: IfNotPresent
           ports:
             - { containerPort: 8080, name: http }

@@ -1,0 +1,77 @@
+# Apollo（身份与认证）的独立服务。对外接口 8080（网关 harmoniacore/apollo-api-vs 的 "/" 指到这里，
+# /v1/job/ 仍到 jquantum-api），内部接口 8081（Service apollo-internal，只在集群内，Hermes 管理端与 Hephaestus 经它
+# 找 Apollo）。Cookie、令牌、密钥与单体相同，切换、回滚都不用重新登录。
+#
+# 配置是 Secret apollo-config（不进仓库）：apollo.toml（由 jus.toml 的顶层与 [apollo] 整段生成，含密钥；
+# geoip 指向下面挂的库文件）+ nats.nkey（NATS 用户 apollo）。内容见 README「Apollo 独立部署」。
+# 回滚：apollo-api-vs 的 "/" 与 apollo-internal 的 selector 改回 jus-server（单体代码不变，一直在）。
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: apollo, namespace: jus }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: apollo
+  namespace: jus
+  labels: { app: apollo }
+spec:
+  selector: { app: apollo }
+  ports:
+    - { name: http, port: 8080, targetPort: http }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: apollo
+  namespace: jus
+spec:
+  replicas: 1
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxSurge: 1, maxUnavailable: 0 }
+  selector: { matchLabels: { app: apollo } }
+  template:
+    metadata:
+      labels: { app: apollo }
+      annotations: { prometheus.io/scrape: "true", prometheus.io/port: "9464" }
+    spec:
+      serviceAccountName: apollo
+      securityContext: { runAsUser: 10005, runAsGroup: 10005, runAsNonRoot: true, fsGroup: 10005 }
+      initContainers:
+        - name: migrate
+          image: docker.io/library/apollo:fp-5b8c1f752716
+          imagePullPolicy: IfNotPresent
+          args: ["--migrate-only"]
+          resources:
+            requests: { cpu: 5m, memory: 32Mi }
+            limits: { cpu: 500m, memory: 128Mi }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          volumeMounts: [{ name: config, mountPath: /etc/apollo, readOnly: true }]
+      containers:
+        - name: apollo
+          image: docker.io/library/apollo:fp-5b8c1f752716
+          imagePullPolicy: IfNotPresent
+          ports:
+            - { containerPort: 8080, name: http }
+            - { containerPort: 8081, name: http-internal }
+            - { containerPort: 9464, name: metrics }
+          resources:
+            requests: { cpu: 30m, memory: 64Mi }
+            limits: { cpu: "1", memory: 256Mi }
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 20
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 10
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          volumeMounts:
+            - { name: config, mountPath: /etc/apollo, readOnly: true }
+            - { name: geoip, mountPath: /usr/share/geoip/GeoLite2-City.mmdb, readOnly: true }
+      volumes:
+        - name: config
+          secret: { secretName: apollo-config, defaultMode: 0440 }
+        - name: geoip
+          hostPath: { path: /harmoniacore/jus/GeoLite2-City.mmdb, type: File }

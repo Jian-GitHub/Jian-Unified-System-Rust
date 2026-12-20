@@ -1,0 +1,74 @@
+# JQuantum 接口的独立服务（jquantum-api），本地验签 + 跟随 NATS 吊销 KV。
+#
+# 现在只部署、不接流量：网关的 /v1/job/ 仍到 jus-server。等 jus-server 的影子比较（jquantum_auth_shadow_total）
+# 看几个小时只有 agree、没有 guard_looser，再把路由切过来；回滚就是把路由切回去。
+#
+# 配置在宿主机 /harmoniacore/jquantum-api/（不进仓库）：
+#   jquantum-api.toml  见 README「JQuantum 独立部署」；jwks_url 指 jus-server 的 Service（Apollo 拆出前）
+#   nats.nkey          NATS 用户 jquantum 的种子（hermes keygen-nkey 生成，公钥在 render 的 users.toml）
+# 两个文件属主 10003、权限 600。
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: jquantum, namespace: jus }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: jquantum-api
+  namespace: jus
+  labels: { app: jquantum-api }
+spec:
+  selector: { app: jquantum-api }
+  ports:
+    - { name: http, port: 8080, targetPort: http }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jquantum-api
+  namespace: jus
+spec:
+  replicas: 1
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxSurge: 1, maxUnavailable: 0 }
+  selector: { matchLabels: { app: jquantum-api } }
+  template:
+    metadata:
+      labels: { app: jquantum-api }
+      annotations: { prometheus.io/scrape: "true", prometheus.io/port: "9464" }
+    spec:
+      serviceAccountName: jquantum
+      securityContext: { runAsUser: 10003, runAsGroup: 10003, runAsNonRoot: true }
+      initContainers:
+        - name: migrate
+          image: docker.io/library/jquantum-api:fp-c06573ef995b
+          imagePullPolicy: IfNotPresent
+          args: ["--migrate-only"]
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { cpu: 500m, memory: 128Mi }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          volumeMounts: [{ name: config, mountPath: /etc/jquantum, readOnly: true }]
+      containers:
+        - name: jquantum-api
+          image: docker.io/library/jquantum-api:fp-c06573ef995b
+          imagePullPolicy: IfNotPresent
+          ports:
+            - { containerPort: 8080, name: http }
+            - { containerPort: 9464, name: metrics }
+          resources:
+            requests: { cpu: 20m, memory: 32Mi }
+            limits: { cpu: 500m, memory: 128Mi }
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 20
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 10
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          volumeMounts: [{ name: config, mountPath: /etc/jquantum, readOnly: true }]
+      volumes:
+        - name: config
+          hostPath: { path: /harmoniacore/jquantum-api, type: Directory }

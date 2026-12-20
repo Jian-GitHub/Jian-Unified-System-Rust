@@ -308,6 +308,28 @@ impl Sender {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    /// 两个总线端到端测试共用同一组持久消费者与 stream，还会清空 stream：并发跑会互相吞掉对方的信。逐个跑。
+    static BUS_E2E: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// 清掉上一轮留下的状态：stream 清空，持久消费者删掉重建（未确认、退避中的投递一并消失）。
+    async fn fresh_topology(js: &async_nats::jetstream::Context) {
+        use crate::topology::{DEAD, MAIL, MANAGER_DEAD, MANAGER_REQUESTS, MANAGER_RESULTS, SENDER};
+        for (stream, consumer) in [
+            (MAIL, MANAGER_REQUESTS),
+            (MAIL, MANAGER_RESULTS),
+            (DEAD, MANAGER_DEAD),
+            (MAIL_OUTBOUND, SENDER),
+        ] {
+            if let Ok(s) = js.get_stream(stream).await {
+                let _ = s.delete_consumer(consumer).await;
+            }
+        }
+        crate::topology::reconcile(js).await.unwrap();
+        for s in [MAIL, MAIL_OUTBOUND, DEAD] {
+            js.get_stream(s).await.unwrap().purge().await.unwrap();
+        }
+    }
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     #[test]
@@ -407,6 +429,7 @@ mod tests {
     #[cfg(feature = "manager")]
     #[tokio::test]
     async fn mail_end_to_end_over_the_bus() {
+        let _bus = BUS_E2E.lock().await;
         let (Ok(db_url), Ok(nats_url)) = (
             std::env::var("JUS_TEST_DATABASE_URL"),
             std::env::var("JUS_TEST_NATS_URL"),
@@ -432,10 +455,7 @@ mod tests {
         })
         .await
         .unwrap();
-        crate::topology::reconcile(bus.jetstream()).await.unwrap();
-        for s in [crate::topology::MAIL, MAIL_OUTBOUND, crate::topology::DEAD] {
-            bus.jetstream().get_stream(s).await.unwrap().purge().await.unwrap();
-        }
+        fresh_topology(bus.jetstream()).await;
         let dead_before = bus
             .jetstream()
             .get_stream(crate::topology::DEAD)
@@ -616,6 +636,7 @@ mod tests {
     #[cfg(feature = "manager")]
     #[tokio::test]
     async fn standalone_manager_gets_sealed_mail_from_apollo() {
+        let _bus = BUS_E2E.lock().await;
         use crate::manager::RecipientSource;
         let (Ok(db_url), Ok(nats_url)) = (
             std::env::var("JUS_TEST_DATABASE_URL"),
@@ -638,10 +659,7 @@ mod tests {
         })
         .await
         .unwrap();
-        crate::topology::reconcile(bus.jetstream()).await.unwrap();
-        for s in [crate::topology::MAIL, MAIL_OUTBOUND] {
-            bus.jetstream().get_stream(s).await.unwrap().purge().await.unwrap();
-        }
+        fresh_topology(bus.jetstream()).await;
 
         // Apollo：配置发信端公钥，内部接口挂在单独的端口上。
         let (secret, public) = crate::manager::tests::keypair();

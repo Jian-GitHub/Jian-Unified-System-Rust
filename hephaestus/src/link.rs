@@ -98,6 +98,9 @@ impl ApolloLink {
             // 令牌只发给配置的这一个地址：不跟随重定向，不经环境变量里的代理。
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
+            // 空闲连接 5 秒就关：Service 换了后端（切流量、改 selector）后不再黏在旧 Pod 上。
+            // 网格里由 sidecar 按请求负载均衡，这里只防没有 sidecar 时的 keep-alive 黏连。
+            .pool_idle_timeout(std::time::Duration::from_secs(5))
             .build()?;
         Ok(Self::Http(Remote {
             http,

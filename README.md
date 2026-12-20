@@ -50,10 +50,12 @@ hermes/             通信基座：每个服务都链接它；不依赖任何业
   bus.rs            NATS JetStream 连接与发布（Nats-Msg-Id 去重）、各服务的事件发件箱与转发循环
   mail.rs           通知邮件：事务内写发件箱，后台经 SMTP 投递；收件人由组合根注入；经总线请求发信
 hermes-svc/         Hermes 的服务：管理端与家里的发信端，二进制 hermes；业务服务不链接它
-  topology.rs       总线拓扑即代码：stream、消费者、KV 桶，按服务生成的 NATS 权限（特性 manager）
+  map.rs            通信地图即代码：每个身份的 NATS 权限、允许的同步调用（HTTP 路由）、开放的端口；地图指纹
+  render.rs         `hermes render`：从地图生成 nats-server.conf、istio-authz.yaml、services.md（确定性输出）
+  topology.rs       总线拓扑即代码：stream、消费者、KV 桶（特性 manager 时声明）
   manager.rs        管理端：请求入账、取封好的信（进程内封装或经 Apollo 内部接口）交给总线、记回报、数死信、看心跳（特性 manager）
   sender.rs         家里的发信端：拉信、打开封装、交给本机 Postfix、回报；已发日志去重（特性 sender）
-  main.rs           hermes 二进制：--role=manager [--migrate-only]|sender、nats-config、keygen-seal、keygen-nkey（特性 cli）
+  main.rs           hermes 二进制：--role=manager [--migrate-only]|sender、render、nats-config、keygen-seal、keygen-nkey（特性 cli）
 jus-etl/            一次性迁移 Go 版 MySQL → PostgreSQL（默认演练并回滚，打印报告）
   apollo.rs         账户重放成凭证事件、Passkey 格式转换、联系方式加密
 migrations/         PostgreSQL 迁移：每个服务一个目录、一个 schema（apollo/ hephaestus/ jquantum/ hermes/），
@@ -79,6 +81,26 @@ spec/apollo.md      Apollo 的全部不变量，一个文件写完
 部署在 `deploy/`：`observability.yaml` 是监测栈（Collector 尾部采样、Tempo 7 天、VictoriaMetrics 30 天、
 VictoriaLogs 14 天且不超过 4 GiB、Grafana 与 JUS 仪表盘），`istio.yaml` 是网关追踪与访问日志、
 切换后的路由、以及把只读流量复制给金丝雀版本的影子验证。
+
+### 通信地图（Hermes 控制面）
+
+谁在总线上发收什么、谁能同步调用谁的哪些路由、每个工作负载开哪些端口，只写在 `hermes-svc/src/map.rs` 一处。
+部署用的配置都从它生成，不手写（生成物第一行带地图指纹，对得上就是同一份地图）：
+
+```sh
+hermes keygen-nkey nats-<用户>.seed            # 每个 NATS 用户一次：种子进 Secret，公钥写进 users.toml
+hermes render --out out/ --users users.toml    # [--mtls strict] [--dry-run] [--gateway-sa ns/sa] [--monitoring-sa ns/sa]
+#   out/nats-server.conf  完整的 NATS 配置（只有公钥）→ ConfigMap
+#   out/istio-authz.yaml  PeerAuthentication + 默认拒绝的 AuthorizationPolicy → kubectl apply
+#   out/services.md       给人看的通信地图：身份、调用、主题
+```
+
+`users.toml` 形如 `[users]` 下 `jus-server = "U…"`；用户名是地图里的 NATS 用户（JQuantum 的是 `jquantum`）。
+不给 `--users` 就不生成 NATS 配置：没有用户的 NATS 允许匿名连接。
+
+Istio 的授权只对注入了 sidecar 的工作负载生效，身份来自 mTLS 证书，所以上线顺序是：每个工作负载用与身份同名的
+ServiceAccount → 命名空间开启注入、Pod 重建 → 应用 PERMISSIVE 与 `--dry-run` 的策略，看 Envoy 的 shadow 拒绝
+统计为零 → 去掉 `--dry-run` 重新生成并应用 → 确认入站全是 mTLS 后 `--mtls strict`。
 
 每个对外接口在路由表里有一个活动名（`apollo.login.password`、`hephaestus.import.commit`……），
 失败带具体种类（`denied`、`challenge_failed`、`version_conflict`……）。凭证事件、量子作业、邮件投递

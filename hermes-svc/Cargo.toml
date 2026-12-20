@@ -27,6 +27,8 @@ jus-kernel.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 serde.workspace = true
 serde_json.workspace = true
+# 通信地图的指纹（已是工作区依赖）。
+sha2.workspace = true
 time.workspace = true
 tracing.workspace = true
 metrics.workspace = true

@@ -86,8 +86,10 @@ from = "noreply@example.com"
 # [bus]                    # NATS JetStream；不配置时事件留在各上下文的发件箱里，配置好之后补发
                            # 配置后本进程也承载 Hermes 控制面：声明拓扑、发信请求入账、记回报
 # url = "nats://nats.jus.svc:4222"
-# nkey_file = "/etc/jus/nats.nkey"   # `hermes keygen-nkey` 写出的种子；公钥交给 `hermes nats-config`
-# name = "jus-server"                # 也是 NATS 用户名
+# nkey_file = "/etc/jus/nats.nkey"   # `hermes keygen-nkey` 写出的种子；公钥写进 `hermes render --users` 的 users.toml
+# name = "jus-server"                # 也是 NATS 用户名，必须是通信地图（hermes-svc/src/map.rs）里的用户：
+                                     # apollo、hephaestus、jquantum（JQuantum 的服务身份是 jquantum-api）、
+                                     # hermes-manager、hermes-sender、jus-server。权限按名字生成，名字不对就连不上
 
 # [hermes_manager]         # 与 [bus] 一起配置时，邮件经总线交给家里的发信端，不再直连上面的 SMTP
 # seal_public_key = "…"    # `hermes keygen-seal` 打印的发信端公钥（寄宿在这里时由本进程封装）

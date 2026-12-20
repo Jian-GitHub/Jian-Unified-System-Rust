@@ -6,7 +6,11 @@
 //!                                           JP 上的控制面：迁移 hermes schema，声明拓扑、入账请求、经 Apollo 内部接口
 //!                                           取封好的信交给总线、记回报、数死信、看心跳。--migrate-only：只迁移就退出
 //!                                           （k8s 的 initContainer），不连 NATS
-//!   hermes nats-config <users.toml>         生成 nats-server 的用户与权限片段
+//!   hermes render --out <目录> [--users users.toml] [--mtls permissive|strict] [--dry-run]
+//!                 [--gateway-sa 命名空间/SA] [--monitoring-sa 命名空间/SA] [--trust-domain 域] [--server-name 名字]
+//!                                           从通信地图（map.rs）生成 nats-server.conf（给了 --users 才生成）、
+//!                                           istio-authz.yaml、services.md
+//!   hermes nats-config <users.toml>         只打印 nats-server 的用户与权限片段
 //!   hermes keygen-seal <私钥文件>            生成发信端的封装密钥对：私钥写进文件（0600），打印公钥
 //!   hermes keygen-nkey <种子文件>            生成一个 NATS 用户的 NKey：种子写进文件（0600），打印公钥
 //!
@@ -51,12 +55,10 @@ async fn main() -> anyhow::Result<()> {
             let path = arg(1, "hermes nats-config <users.toml>")?;
             let text = std::fs::read_to_string(&path).with_context(|| format!("read {path}"))?;
             let users = toml::from_str(&text).with_context(|| format!("parse {path}"))?;
-            print!(
-                "{}",
-                hermes_svc::topology::nats_config(&users).map_err(anyhow::Error::msg)?
-            );
+            print!("{}", hermes_svc::map::nats_config(&users).map_err(anyhow::Error::msg)?);
             Ok(())
         }
+        Some("render") => render(&args[1..]),
         Some("keygen-seal") => {
             let path = arg(1, "hermes keygen-seal <secret-key-file>")?;
             let secret = crypto_box::SecretKey::generate(&mut crypto_box::aead::OsRng);
@@ -76,6 +78,51 @@ async fn main() -> anyhow::Result<()> {
         }
         _ => run(&args).await,
     }
+}
+
+/// `hermes render`：参数见文件头。生成物覆盖目录里的同名文件（都是生成的，不该手改）。
+fn render(args: &[String]) -> anyhow::Result<()> {
+    let mut o = hermes_svc::render::Options::default();
+    let (mut out, mut users) = (None, None);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut value = || it.next().with_context(|| format!("{a} needs a value"));
+        match a.as_str() {
+            "--out" => out = Some(value()?.clone()),
+            "--users" => users = Some(value()?.clone()),
+            "--gateway-sa" => o.gateway_sa = value()?.clone(),
+            "--monitoring-sa" => o.monitoring_sa = value()?.clone(),
+            "--trust-domain" => o.trust_domain = value()?.clone(),
+            "--server-name" => o.nats.name = value()?.clone(),
+            "--mtls" => {
+                o.mtls = match value()?.as_str() {
+                    "permissive" => hermes_svc::render::Mtls::Permissive,
+                    "strict" => hermes_svc::render::Mtls::Strict,
+                    m => bail!("--mtls {m:?}: expected permissive or strict"),
+                }
+            }
+            "--dry-run" => o.dry_run = true,
+            _ => bail!("unknown argument {a:?}; see the usage at the top of hermes-svc/src/main.rs"),
+        }
+    }
+    let out = out.context("usage: hermes render --out <dir> [--users users.toml] ...")?;
+    let users: Option<hermes_svc::map::NatsUsers> = match &users {
+        Some(path) => {
+            let text = std::fs::read_to_string(path).with_context(|| format!("read {path}"))?;
+            Some(toml::from_str(&text).with_context(|| format!("parse {path}"))?)
+        }
+        None => None,
+    };
+    if users.is_none() {
+        eprintln!("no --users: nats-server.conf is not rendered");
+    }
+    std::fs::create_dir_all(&out).with_context(|| format!("create {out}"))?;
+    for (name, text) in hermes_svc::render::render(&o, users.as_ref()).map_err(anyhow::Error::msg)? {
+        let path = Path::new(&out).join(name);
+        std::fs::write(&path, text).with_context(|| format!("write {}", path.display()))?;
+        println!("{}", path.display());
+    }
+    Ok(())
 }
 
 /// 写私密文件：新建、权限 0600，已存在就拒绝（不覆盖已在用的密钥）。

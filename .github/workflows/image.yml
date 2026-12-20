@@ -1,38 +1,127 @@
-# 在 arm64 runner 上原生构建镜像（JP 节点是 arm64，不走 QEMU），推到 GHCR：
-#   ghcr.io/jian-github/<image>:<sha12> 和 :main（不打 latest）。部署按 digest 固定，digest 写在 job summary 里。
+# 按服务构建镜像，按内容指纹（tools/fingerprint.sh）决定要不要重建：
+#   - 指纹没变：不构建，只给已有的 digest 加上本次提交的标签 <sha12> 和 :main。digest 不变，部署工具据此判断"没有变化"；
+#   - 指纹变了：在原生 runner 上按架构分别构建（arm64 用 ubuntu-24.04-arm，amd64 用 ubuntu-24.04，不走 QEMU），
+#     冒烟通过后按 digest 推送，再合成多架构清单，打 fp-<指纹>、<sha12>、:main 三个标签（不打 latest）。
+# fp-* 标签只写一次，永不覆盖：同一指纹永远指向同一个 digest，回滚某个服务就是部署它以前的 fp-* / digest。
+# 推到 ghcr.io/jian-github/<image>；部署按 digest 固定，digest 写在 job summary 里。
 # 同时保留 GitHub Release 附件（docker save 的 tarball）作兜底：GHCR 包公开之前 JP 可能拉不到，
-# 公开仓库的 Release 附件不需要凭据就能下载，部署机 `docker load` 即可。
+# 公开仓库的 Release 附件不需要凭据就能下载，部署机 `docker load` / `ctr import` 即可。只有真正构建了的镜像才有附件。
 name: image
 
 on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ["**/*.rs", "**/Cargo.toml", "Cargo.lock", "migrations/**", "deploy/Dockerfile", ".github/workflows/image.yml"]
+    paths:
+      - "**/*.rs"
+      - "**/Cargo.toml"
+      - "Cargo.lock"
+      - "rustfmt.toml"
+      - "migrations/**"
+      - "deploy/Dockerfile"
+      - "deploy/*.Dockerfile"
+      - "tools/fingerprint.sh"
+      - ".github/workflows/image.yml"
 
-permissions:
-  contents: write   # 创建 Release
-  packages: write   # 推 GHCR
+# 所有运行排成一队：fp-* 标签的"查了不存在再写"不会被另一次运行插队，:main 也不会被较早的提交倒退。
+# GitHub 的并发组只保留一个排队中的运行：连续快速推送时，中间的提交可能被取消、拿不到 <sha12> 标签；部署总是用最新的。
+concurrency:
+  group: image
+  cancel-in-progress: false
+
+permissions: {}   # 每个 job 自己声明最小权限
 
 env:
   REGISTRY: ghcr.io/jian-github
+  # 镜像表：每个服务一条。packages 是 tools/fingerprint.sh 的参数（镜像里装的全部包），smoke 是推送前的冒烟命令
+  # （覆盖 entrypoint 执行，必须以 0 退出）。legacy_tarball：额外按旧名字 <image>-<sha12>-<arch>.tar.gz 上传附件，
+  # 运维现有的部署步骤不用改。新增服务时同时在 tools/fingerprint.sh 的 extras 表里登记它的 Dockerfile 与迁移。
+  IMAGES: |
+    [
+      {"image": "jus-server", "packages": "jus-server jus-etl", "dockerfile": "deploy/Dockerfile",
+       "archs": ["arm64"], "smoke": "jus-server keygen", "legacy_tarball": true},
+      {"image": "hermes", "packages": "hermes-svc", "dockerfile": "deploy/hermes.Dockerfile",
+       "archs": ["arm64", "amd64"], "smoke": "hermes keygen-seal /tmp/smoke.key", "legacy_tarball": false}
+    ]
 
 jobs:
-  build:
-    runs-on: ubuntu-24.04-arm
-    strategy:
-      fail-fast: false
-      # 每个服务一条。后面会加一步"受影响的服务"判断，只构建改动涉及的镜像。
-      matrix:
-        include:
-          - image: jus-server
-            dockerfile: deploy/Dockerfile
-            smoke: jus-server keygen   # 推送前的冒烟命令（覆盖 entrypoint 执行）
+  # 算指纹、查 GHCR，决定哪些镜像的哪些架构要构建。
+  plan:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read   # 查询私有包里的 fp-* 标签
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      images: ${{ steps.plan.outputs.images }}
+      build: ${{ steps.plan.outputs.build }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: tag
-        run: echo "TAG=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_ENV"
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: plan
+        id: plan
+        run: |
+          # 只发布 main：手动运行也只能在 main 上（用于重跑或补标签），分支上的内容不进 fp-* 标签。
+          [ "$GITHUB_REF" = refs/heads/main ] || { echo "::error::run this workflow on main only"; exit 1; }
+          tag=$(git rev-parse --short=12 HEAD)
+          images='[]'
+          while read -r row; do
+            image=$(jq -r .image <<<"$row")
+            # shellcheck disable=SC2046
+            fp=$(tools/fingerprint.sh $(jq -r .packages <<<"$row"))
+            ref="$REGISTRY/$image:fp-$fp"
+            # 不存在才构建。只有"确实不存在"才算不存在（包从未推过时 GHCR 回 denied：读都读不到也就写不了，不会覆盖）；
+            # 网络等其他错误直接失败，免得误判后重建、覆盖已有的 fp-* 标签。
+            if raw=$(docker buildx imagetools inspect --raw "$ref" 2>&1); then
+              # 已有的镜像必须覆盖表里要的全部架构；fp-* 不能改写，缺架构时改一下 Dockerfile 换个指纹。
+              missing=$(jq -r --argjson want "$(jq -c .archs <<<"$row")" \
+                '$want - [.manifests[]?.platform.architecture] | join(" ")' <<<"$raw")
+              [ -z "$missing" ] || { echo "::error::$ref exists but lacks: $missing"; exit 1; }
+              build=false
+            elif grep -qiE 'not found|manifest unknown|name unknown|denied' <<<"$raw"; then
+              build=true
+            else
+              echo "$raw" >&2; echo "::error::cannot query $ref"; exit 1
+            fi
+            echo "$image: fp-$fp build=$build"
+            images=$(jq -c --argjson r "$row" --arg fp "$fp" --argjson b "$build" '. + [$r + {fp: $fp, build: $b}]' <<<"$images")
+          done < <(jq -c '.[]' <<<"$IMAGES")
+          # 展开成 (镜像, 架构) 的构建矩阵，每个架构用原生 runner。
+          build=$(jq -c '[.[] | select(.build) | . as $i | .archs[]
+            | {image: $i.image, dockerfile: $i.dockerfile, smoke: $i.smoke, legacy_tarball: $i.legacy_tarball, fp: $i.fp,
+               arch: ., runner: (if . == "arm64" then "ubuntu-24.04-arm" else "ubuntu-24.04" end)}]' <<<"$images")
+          {
+            echo "tag=$tag"
+            echo "images=$images"
+            echo "build=$build"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.build != '[]'
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write   # 创建 Release、上传附件
+      packages: write   # 按 digest 推送（不带标签）
+    strategy:
+      fail-fast: false   # 各服务互不牵连
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.build) }}
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      IMAGE: ${{ matrix.image }}
+      FP: ${{ matrix.fp }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
 
       - uses: docker/setup-buildx-action@v3
 
@@ -48,50 +137,159 @@ jobs:
         with:
           context: .
           file: ${{ matrix.dockerfile }}
+          platforms: linux/${{ matrix.arch }}
           load: true
-          tags: ${{ matrix.image }}:${{ env.TAG }}
+          tags: |
+            ${{ matrix.image }}:fp-${{ matrix.fp }}
+            ${{ matrix.image }}:${{ needs.plan.outputs.tag }}
+          build-args: FINGERPRINT=${{ matrix.fp }}
           labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
-          cache-from: type=gha,scope=${{ matrix.image }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+          cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}-${{ matrix.arch }}
 
       - name: smoke
+        env:
+          SMOKE: ${{ matrix.smoke }}
         run: |
-          set -- ${{ matrix.smoke }}
+          # shellcheck disable=SC2086
+          set -- $SMOKE
           cmd="$1"; shift
-          docker run --rm --entrypoint "$cmd" "${{ matrix.image }}:$TAG" "$@" > /dev/null
+          docker run --rm --entrypoint "$cmd" "$IMAGE:fp-$FP" "$@" > /dev/null
 
-      # 冒烟通过才推送；层全部命中缓存，这一步只是打包上传
+      # 冒烟通过才推送；层全部命中缓存，这一步只是打包上传。只按 digest 推，标签在 publish 里统一打。
       - name: push
         id: push
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ${{ matrix.dockerfile }}
-          push: true
-          provenance: false
-          tags: |
-            ${{ env.REGISTRY }}/${{ matrix.image }}:${{ env.TAG }}
-            ${{ env.REGISTRY }}/${{ matrix.image }}:main
+          platforms: linux/${{ matrix.arch }}
+          build-args: FINGERPRINT=${{ matrix.fp }}
           labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
-          cache-from: type=gha,scope=${{ matrix.image }}
+          provenance: false
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ matrix.image }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
 
-      - name: summary
-        run: |
-          ref="$REGISTRY/${{ matrix.image }}@${{ steps.push.outputs.digest }}"
-          {
-            echo "### ${{ matrix.image }}"
-            echo "- tag: \`$REGISTRY/${{ matrix.image }}:$TAG\`"
-            echo "- digest（部署用这个）: \`$ref\`"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      # 兜底：Release 附件。同一提交的所有镜像共用一个 Release（image-<sha12>），已存在就追加
+      # 兜底：Release 附件。同一提交的所有镜像共用一个 Release（image-<sha12>），已存在就追加。
+      # tarball 里同时带 <image>:fp-<指纹> 和 <image>:<sha12> 两个名字；legacy_tarball 的镜像再按旧文件名传一份。
       - name: release
         env:
           GH_TOKEN: ${{ github.token }}
+          LEGACY: ${{ matrix.legacy_tarball }}
         run: |
-          f="${{ matrix.image }}-$TAG-arm64.tar.gz"
-          docker save "${{ matrix.image }}:$TAG" | gzip -1 > "$f"
+          f="$IMAGE-fp-$FP-$ARCH.tar.gz"
+          docker save "$IMAGE:fp-$FP" "$IMAGE:$TAG" | gzip -1 > "$f"
           sha256sum "$f" > "$f.sha256"
-          gh release create "image-$TAG" --title "images $TAG (arm64)" --target "$GITHUB_SHA" \
-            --notes "docker load -i <image>-$TAG-arm64.tar.gz；GHCR: $REGISTRY/<image>:$TAG" 2>/dev/null || true
-          gh release upload "image-$TAG" "$f" "$f.sha256" --clobber
+          files=("$f" "$f.sha256")
+          if [ "$LEGACY" = true ]; then
+            legacy="$IMAGE-$TAG-$ARCH.tar.gz"
+            ln "$f" "$legacy"
+            sha256sum "$legacy" > "$legacy.sha256"
+            files+=("$legacy" "$legacy.sha256")
+          fi
+          gh release create "image-$TAG" --title "images $TAG" --target "$GITHUB_SHA" \
+            --notes "只含本提交真正构建了的镜像：<image>-fp-<指纹>-<arch>.tar.gz（jus-server 另有 jus-server-$TAG-arm64.tar.gz）；docker load -i / ctr import。没构建的镜像沿用旧 digest，见 workflow summary。" \
+            2>/dev/null || true
+          gh release upload "image-$TAG" "${files[@]}" --clobber
+
+      # 最后一步才交出 digest：前面任何一步失败，publish 就当这个架构没构建成功，不打标签。
+      - name: digest
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          mkdir -p digests
+          echo "$DIGEST" > "digests/$IMAGE-$ARCH"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.image }}-${{ matrix.arch }}
+          path: digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # 打标签：构建了的合成多架构清单并打 fp-*、<sha12>、:main；没构建的给已有 digest 加 <sha12>、:main。
+  # 一个服务构建失败不影响其他服务发布。
+  publish:
+    needs: [plan, build]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read    # 查 Release 附件
+      packages: write   # 打标签
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      PLAN: ${{ needs.plan.outputs.images }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # 没有任何构建时没有附件可下，不算错。
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: digest-*
+          path: digests
+          merge-multiple: true
+
+      - name: publish
+        run: |
+          # 标签对应的 digest；确实不存在时输出空，其他错误直接失败（同 plan）。
+          lookup() {
+            local out
+            if out=$(docker buildx imagetools inspect "$1" --format '{{json .Manifest}}' 2>&1); then
+              jq -r .digest <<<"$out"
+            elif grep -qiE 'not found|manifest unknown|name unknown|denied' <<<"$out"; then
+              echo ""
+            else
+              echo "$out" >&2; return 1
+            fi
+          }
+          # 已有指纹的 tarball 在哪个 Release 里（只用于 summary，查不到不算错）。
+          release_of() {
+            gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+              --jq ".[] | select(any(.assets[]; .name == \"$1\")) | .tag_name" 2>/dev/null | head -n1 || true
+          }
+          failed=0
+          {
+            echo "### 镜像（提交 \`$TAG\`）"
+            echo "| 镜像 | 指纹 | digest（部署用这个） | 构建/复用 | tarball |"
+            echo "|---|---|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          while read -r row; do
+            image=$(jq -r .image <<<"$row"); fp=$(jq -r .fp <<<"$row"); build=$(jq -r .build <<<"$row")
+            repo="$REGISTRY/$image"
+            # 发布前再查一次：fp-* 一旦存在就只复用，绝不覆盖。
+            existing=$(lookup "$repo:fp-$fp")
+            if [ "$build" = true ] && [ -z "$existing" ]; then
+              srcs=()
+              for arch in $(jq -r '.archs[]' <<<"$row"); do
+                if [ -s "digests/$image-$arch" ]; then
+                  srcs+=("$repo@$(cat "digests/$image-$arch")")
+                else
+                  echo "::error::$image/$arch was not built; $image is not published"; failed=1; continue 2
+                fi
+              done
+              docker buildx imagetools create -t "$repo:fp-$fp" -t "$repo:$TAG" -t "$repo:main" "${srcs[@]}"
+              how=built; where="image-$TAG"
+            elif [ -n "$existing" ]; then
+              [ "$build" = false ] || echo "::warning::$repo:fp-$fp appeared during this run; reusing it (fp-* tags are never overwritten)"
+              # 单一来源时 imagetools create 原样复制清单，digest 不变（下面再核对一次）。
+              docker buildx imagetools create -t "$repo:$TAG" -t "$repo:main" "$repo@$existing"
+              how=reused; where=$(release_of "$image-fp-$fp-$(jq -r '.archs[0]' <<<"$row").tar.gz")
+            else
+              echo "::error::$repo:fp-$fp vanished since plan"; failed=1; continue
+            fi
+            digest=$(lookup "$repo:fp-$fp")
+            for t in "$TAG" main; do
+              [ "$(lookup "$repo:$t")" = "$digest" ] || { echo "::error::$repo:$t does not point at $digest"; failed=1; }
+            done
+            echo "| $image | \`fp-$fp\` | \`$repo@$digest\` | $how | ${where:-—} |" >> "$GITHUB_STEP_SUMMARY"
+          done < <(jq -c '.[]' <<<"$PLAN")
+          exit "$failed"

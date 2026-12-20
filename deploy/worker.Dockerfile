@@ -9,7 +9,11 @@
 FROM rust:1.94-bookworm AS build
 WORKDIR /src
 COPY . .
-RUN cargo build --release --locked -p jus-server
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=worker-target,target=/src/target,sharing=locked \
+    cargo build --release --locked -p jus-server \
+    && mkdir -p /out && cp target/release/jus-server /out/
 
 FROM ubuntu:24.04
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -20,8 +24,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && printf 'PasswordAuthentication no\nPermitRootLogin prohibit-password\n' >> /etc/ssh/sshd_config
 COPY --from=jquantum-cpp quest/include /jquantum/quest/include
 COPY --from=jquantum-cpp lib /jquantum/lib
-COPY --from=build /src/target/release/jus-server /usr/local/bin/
+COPY --from=build /out/jus-server /usr/local/bin/
 COPY deploy/worker-entrypoint.sh /usr/local/bin/
 ENV JUS_CONFIG=/etc/jus/jus.toml LD_LIBRARY_PATH=/jquantum/lib
 EXPOSE 22
+# 以 root 运行：入口脚本要起 sshd（mpirun 经 SSH 拉起各节点进程）。
 ENTRYPOINT ["worker-entrypoint.sh"]
+# 内容指纹（不在 CI 构建，手工构建时可传 --build-arg FINGERPRINT=...）；放在最后，不影响前面各层的缓存。
+ARG FINGERPRINT=dev
+LABEL org.opencontainers.image.version="fp-${FINGERPRINT}"

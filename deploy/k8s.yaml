@@ -39,11 +39,11 @@ spec:
       securityContext: { runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001 }
       containers:
         - name: jus-server
-          image: ikarosu/jian-unified-system-rust:a66a6dfe10ac
+          image: ikarosu/jian-unified-system-rust:8e4924bd85c4
           imagePullPolicy: IfNotPresent
           env:
             - { name: JUS_CONFIG, value: /etc/jus/jus.toml }
-          ports: [{ containerPort: 8080, name: http }, { containerPort: 9464, name: metrics }]
+          ports: [{ containerPort: 8080, name: http }, { containerPort: 9464, name: metrics }, { containerPort: 8081, name: http-internal }]
           volumeMounts:
             - { name: config, mountPath: /etc/jus, readOnly: true }
             - { name: timezone, mountPath: /etc/localtime, readOnly: true }
@@ -77,3 +77,12 @@ metadata:
 spec:
   selector: { app: jus-server }
   ports: [{ port: 8080, targetPort: http, name: http }]
+---
+# Apollo 的内部接口（jus.toml 顶层 internal_listen = "0.0.0.0:8081"）：Hephaestus 等拆出的服务经它登录、内省会话、
+# 代读表格。只在集群内，不进任何 Gateway / VirtualService。
+apiVersion: v1
+kind: Service
+metadata: { name: apollo-internal, namespace: jus, labels: { app: jus-server } }
+spec:
+  selector: { app: jus-server }
+  ports: [{ name: http-internal, port: 8081, targetPort: http-internal }]

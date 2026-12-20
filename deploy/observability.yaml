@@ -705,6 +705,12 @@ data:
             expr: sum(increase(jus_activity_total{action="hermes.email.send",outcome="gave_up"}[1h])) > 0
             labels: { severity: critical }
             annotations: { summary: "过去 1 小时有邮件重试耗尽、放弃投递" }
+      - name: services
+        rules:
+          - alert: HephaestusSessionFallback
+            expr: sum(increase(hephaestus_session_fallback_total[10m])) > 0
+            labels: { severity: warning }
+            annotations: { summary: "Hephaestus 连不上 Apollo 内部接口，正在用缓存的会话（读放行、写暂停）" }
       - name: outbox
         rules:
           - alert: OutboxEventFailed

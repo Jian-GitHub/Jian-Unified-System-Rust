@@ -115,12 +115,12 @@ spec:
         - { uri: { exact: /v1/account/security/GetTenPasskeys } }
         - { uri: { exact: /v1/account/security/GetTenSubsystemTokens } }
         - { uri: { exact: /v1/thirdParty/GetInfo } }
-      route: [{ destination: { host: jus-server.jus.svc.cluster.local, port: { number: 80 } } }]
+      route: [{ destination: { host: jus-server.jus.svc.cluster.local, port: { number: 8080 } } }]
       mirrors:
         - destination: { host: jus-server-canary.jus.svc.cluster.local, port: { number: 8080 } }
           percentage: { value: 100 }
     - name: everything-else
-      route: [{ destination: { host: jus-server.jus.svc.cluster.local, port: { number: 80 } } }]
+      route: [{ destination: { host: jus-server.jus.svc.cluster.local, port: { number: 8080 } } }]
 ---
 apiVersion: networking.istio.io/v1
 kind: VirtualService
@@ -136,9 +136,9 @@ spec:
       match:
         - { method: { exact: GET }, uri: { regex: "/api/v1/(work-records|income-[a-z]+|sources|imports)(/.*)?" } }
         - { method: { exact: GET }, uri: { exact: /api/v1/google/status } }
-      route: [{ destination: { host: jus-server.jus.svc.cluster.local, port: { number: 80 } } }]
+      route: [{ destination: { host: jus-server.jus.svc.cluster.local, port: { number: 8080 } } }]
       mirrors:
         - destination: { host: jus-server-canary.jus.svc.cluster.local, port: { number: 8080 } }
           percentage: { value: 100 }
     - name: everything-else
-      route: [{ destination: { host: jus-server.jus.svc.cluster.local, port: { number: 80 } } }]
+      route: [{ destination: { host: jus-server.jus.svc.cluster.local, port: { number: 8080 } } }]

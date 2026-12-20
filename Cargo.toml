@@ -38,6 +38,8 @@ hermes-svc = { path = "hermes-svc" }
 lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "tokio1-rustls", "aws-lc-rs", "webpki-roots", "hostname", "pool"] }
 async-nats = { version = "0.53", default-features = false, features = ["jetstream", "kv", "nkeys", "aws-lc-rs"] }
 futures-util = "0.3"
+# 只用来选定进程级的 TLS 加密实现（依赖里同时有 aws-lc-rs 与 ring，rustls 无法自动选择）。
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
 thiserror = "2"
 zeroize = "1"
 proptest = "1"

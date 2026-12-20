@@ -1309,6 +1309,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "rand_core 0.6.4",
+ "rustls",
  "serde",
  "serde_json",
  "sqlx",

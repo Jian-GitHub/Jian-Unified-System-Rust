@@ -11,6 +11,7 @@ workspace = true
 
 # 基座只被依赖：不依赖任何业务上下文、apollo-guard 或 hermes-svc（CI 检查）。管理端与发信端在 hermes-svc。
 [dependencies]
+rustls.workspace = true
 jus-kernel.workspace = true
 jus-contracts.workspace = true
 tokio.workspace = true

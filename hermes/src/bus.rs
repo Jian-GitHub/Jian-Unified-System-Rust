@@ -39,6 +39,12 @@ pub struct Config {
     pub name: String,
 }
 
+/// 选定进程级的 rustls 加密实现：依赖里同时编进了 aws-lc-rs 与 ring，rustls 不会自己挑，
+/// 第一次建立 TLS 连接（发信端经 wss:// 连总线）时会在后台任务里 panic。重复调用无害。
+pub fn tls_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 /// 一条 JetStream 连接。可廉价克隆，所有克隆共用同一条 TCP 连接。
 #[derive(Clone)]
 pub struct Bus {
@@ -48,6 +54,7 @@ pub struct Bus {
 /// 连接 NATS。连不上时不报错也不阻塞启动：客户端在后台重连，期间的发布失败，由调用方退避重试。
 /// 只有配置本身的错误（地址、名字、密钥文件）才返回 Err。
 pub async fn connect(c: &Config) -> Result<Bus, async_nats::Error> {
+    tls_provider();
     if c.name.is_empty()
         || !c
             .name
@@ -560,5 +567,13 @@ mod tests {
         assert!(now.expired("$KV.revoked_grants.1"));
         now.clear("$KV.revoked_grants.2");
         assert!(now.seen.is_empty(), "同一个桶的任一键发布成功就清掉");
+    }
+
+    /// 经 wss:// 连总线前必须已有进程级加密实现，否则 rustls 在后台任务里 panic（家里发信端踩过）。
+    #[test]
+    fn tls_provider_is_installed_before_tls() {
+        tls_provider();
+        tls_provider();
+        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
     }
 }

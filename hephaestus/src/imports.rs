@@ -391,9 +391,9 @@ async fn preview(
     let version = ctx.version;
     let owner = ctx.owner;
     change_batch(&h, &ctx, &id, "import.preview", false, &m, async |tx, b| {
-        let needs = import::preview_needs(b, &m)?;
+        let needs = import::preview_needs(b, &m, &h.aimerhq)?;
         let known = known(tx, owner, b.source_id, &needs).await?;
-        Ok(import::preview(b, version, m.clone(), &known)?)
+        Ok(import::preview(b, version, m.clone(), &known, &h.aimerhq)?)
     })
     .await
 }

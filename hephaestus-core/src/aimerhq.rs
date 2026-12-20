@@ -1,68 +1,68 @@
-//! AimerHQ 规则档（`aimerhq-v1`）：Jian 在 AimerHQ 做的上门与安装工作的工资规则。
+//! AimerHQ 规则档（`aimerhq-v1`）：所有者在 AimerHQ 做的上门与安装工作的工资规则。
 //!
 //! 公司给出的工资永远不拆分、不重算；只有工资缺失时才按规则估算。
-//! 参与人员与团队规模的例外清单来自 2026 年 8 月的核对，属于数据而不是逻辑，放在这里便于一次看完。
+//! 参与人员与团队规模的例外（哪些客户总是两人去、哪几天的哪单工作是谁去的）是数据而不是逻辑，
+//! 含真实的客户与同事名字，所以不写进公开的代码：由外壳从服务配置 `[hephaestus.aimerhq]` 读出 [`Rules`] 传进来。
 
 use std::collections::HashMap;
+
+use serde::Deserialize;
 
 use crate::record::{Data, parse_decimal};
 use crate::{Error, Result};
 
-const PAIRED_CUSTOMERS: [&str; 6] = [
-    "zhang's homestyle 张家巷",
-    "thebasebar&grill 聚点",
-    "chao's manukau",
-    "mad dogs and englishmen",
-    "tan's kitchen",
-    "ace ktv & live house",
-];
+/// 参与人员与团队规模的例外清单。客户与工作类型按 [`fold`] 比较，所以大小写与多余空白不影响匹配。
+/// 未配置时为空：每单都是所有者一人，参与者未知（`None`）。
+#[derive(Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Rules {
+    /// 所有者自己在参与者名单里的名字；空串表示不写进名单。
+    pub owner: String,
+    /// 去 `paired_customers` 时与所有者同去的人，排在所有者前面。
+    pub partners: Vec<String>,
+    /// 总是由 `partners` 与所有者一起去的客户：团队规模是 `partners` 的人数加一。
+    pub paired_customers: Vec<String>,
+    /// 个别工作的完整参与者名单，优先于 `paired_customers`。
+    pub special_jobs: Vec<SpecialJob>,
+}
 
-/// (日期, 客户, 工作类型) → 参与者。
-const SPECIAL_JOBS: [(&str, &str, &str, &[&str]); 4] = [
-    (
-        "2026-08-17",
-        "tingtea-albany 亭子茶",
-        "kiosk replacement",
-        &["Steven", "Jian"],
-    ),
-    ("2026-08-18", "milestone bar", "pos collection", &["Steven", "Jian"]),
-    (
-        "2026-08-06",
-        "gogocow",
-        "pos installation",
-        &["Zhengyu", "Steven", "Jian"],
-    ),
-    (
-        "2026-08-28",
-        "yes pancakes 也是馅饼",
-        "pos replacement",
-        &["Bin Lin", "Jian"],
-    ),
-];
+/// 某天某个客户的某类工作 → 参与者（完整名单，含所有者）。
+#[derive(Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct SpecialJob {
+    /// `YYYY-MM-DD`。
+    pub date: String,
+    pub customer: String,
+    pub job_type: String,
+    pub people: Vec<String>,
+}
 
 /// 小写并把连续空白折叠成一个空格。
 pub fn fold(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
-fn people(names: &[&str]) -> Option<Vec<String>> {
-    Some(names.iter().map(|n| (*n).to_owned()).collect())
+/// 参与者名单；空名单记为未知。
+fn people<'a>(names: impl IntoIterator<Item = &'a String>) -> Option<Vec<String>> {
+    let v: Vec<String> = names.into_iter().filter(|n| !n.is_empty()).cloned().collect();
+    (!v.is_empty()).then_some(v)
 }
 
 /// 导入时套用规则档：先定参与者与团队规模，再估算工资。
-pub fn apply(mut d: Data) -> Result<Data> {
+pub fn apply(mut d: Data, rules: &Rules) -> Result<Data> {
     let customer = fold(&d.customer);
     let job = fold(&d.job_type);
+    let owner = std::slice::from_ref(&rules.owner);
     d.team_size = 1;
-    d.participants = people(&["Jian"]);
-    if PAIRED_CUSTOMERS.contains(&customer.as_str()) {
-        d.team_size = 2;
-        d.participants = people(&["Steven", "Jian"]);
+    d.participants = people(owner);
+    if rules.paired_customers.iter().any(|c| fold(c) == customer) {
+        d.team_size = rules.partners.len() as i64 + 1;
+        d.participants = people(rules.partners.iter().chain(owner));
     }
-    for (date, c, j, who) in SPECIAL_JOBS {
-        if d.service_date == date && customer == c && job == j {
-            d.team_size = who.len() as i64;
-            d.participants = people(who);
+    for s in &rules.special_jobs {
+        if d.service_date == s.date && customer == fold(&s.customer) && job == fold(&s.job_type) {
+            d.team_size = s.people.len() as i64;
+            d.participants = people(&s.people);
         }
     }
     calculate(d)
@@ -85,7 +85,7 @@ pub fn calculate(mut d: Data) -> Result<Data> {
         let project = if installation {
             16_000 + (d.duration_minutes - 300).max(0) * 50
         } else {
-            // 其余都是上门工作（Jian 于 2026-09-14 确认）。
+            // 其余都是上门工作（所有者于 2026-09-14 确认）。
             if job.is_empty() {
                 return Err(Error::invalid("AimerHQ: job type is required before estimating wages"));
             }
@@ -181,32 +181,76 @@ pub fn non_work_row(values: &HashMap<&str, String>) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::record::tests::data;
+
+    /// 虚构的规则，结构与生产配置相同。
+    pub fn rules() -> Rules {
+        let names = |v: &[&str]| v.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        Rules {
+            owner: "Owner".into(),
+            partners: names(&["Alex"]),
+            paired_customers: names(&["Example Noodle Bar 示例面馆", "sample  cafe"]),
+            special_jobs: vec![SpecialJob {
+                date: "2026-08-06".into(),
+                customer: "demo kiosk shop".into(),
+                job_type: "pos installation".into(),
+                people: names(&["Sam", "Alex", "Owner"]),
+            }],
+        }
+    }
 
     #[test]
     fn estimates_split_across_the_team() {
         let mut d = data("2026-08-06");
-        d.customer = "GoGoCow".into();
+        d.customer = "Demo  Kiosk Shop".into();
         d.job_type = "POS  Installation".into();
         d.gross = None;
         d.duration_minutes = 360;
-        let d = apply(d).unwrap();
+        let d = apply(d, &rules()).unwrap();
         assert_eq!(d.team_size, 3);
+        assert_eq!(d.participants, Some(vec!["Sam".into(), "Alex".into(), "Owner".into()]));
         // (16000 + 60 × 50) / 3 = 6333.33 → 6333
         assert_eq!((d.gross, d.wage_basis.as_str()), (Some(6333), "rule_estimate"));
     }
 
     #[test]
-    fn company_wage_is_never_recalculated() {
-        let mut d = data("2026-08-01");
-        d.customer = "Tan's Kitchen".into();
-        let d = apply(d).unwrap();
+    fn special_jobs_match_date_customer_and_job() {
+        let mut d = data("2026-08-07");
+        d.customer = "demo kiosk shop".into();
+        d.job_type = "POS installation".into();
+        let other_day = apply(d.clone(), &rules()).unwrap();
         assert_eq!(
-            (d.team_size, d.gross, d.wage_basis.as_str()),
-            (2, Some(10_000), "company")
+            (other_day.team_size, other_day.participants),
+            (1, Some(vec!["Owner".into()]))
         );
+        d.service_date = "2026-08-06".into();
+        d.job_type = "POS collection".into();
+        assert_eq!(apply(d, &rules()).unwrap().team_size, 1);
+    }
+
+    #[test]
+    fn company_wage_is_never_recalculated() {
+        for customer in ["EXAMPLE noodle bar 示例面馆", "Sample Cafe"] {
+            let mut d = data("2026-08-01");
+            d.customer = customer.into();
+            let d = apply(d, &rules()).unwrap();
+            assert_eq!(
+                (d.team_size, d.gross, d.wage_basis.as_str()),
+                (2, Some(10_000), "company")
+            );
+            assert_eq!(d.participants, Some(vec!["Alex".into(), "Owner".into()]));
+        }
+    }
+
+    #[test]
+    fn without_rules_every_job_is_solo_with_unknown_participants() {
+        let mut d = data("2026-08-06");
+        d.customer = "Example Noodle Bar 示例面馆".into();
+        d.gross = None;
+        let d = apply(d, &Rules::default()).unwrap();
+        assert_eq!((d.team_size, d.participants, d.gross), (1, None, Some(3000)));
     }
 
     #[test]

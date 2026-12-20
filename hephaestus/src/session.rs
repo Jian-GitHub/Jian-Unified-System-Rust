@@ -376,6 +376,7 @@ mod flow {
                 cookie_name: "heph".into(),
                 cookie_secure: true,
                 origins: vec![],
+                aimerhq: None,
             };
             let h = Hephaestus::new(db, apollo.clone(), config).unwrap();
             let app = apollo.router().merge(h.router());

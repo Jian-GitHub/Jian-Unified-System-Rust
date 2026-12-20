@@ -27,6 +27,26 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0 # 迁移规则要和基准提交比较
+      # 仓库是公开的：客户与同事的真实名字只能放在服务器配置里（见 jus.example.toml 的 [hephaestus.aimerhq]）。
+      # 名单在 secret PRIVATE_TERMS 里，每行一个，不区分大小写；先逐行打码，日志只出现「文件:行号」，不出现名单与命中的文本。
+      # 没有这个 secret（fork、初次配置）时跳过。
+      - name: private terms
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
+        run: |
+          terms=$(mktemp)
+          while IFS= read -r t; do
+            t=$(printf '%s' "$t" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+            if [ -n "$t" ]; then echo "::add-mask::$t"; printf '%s\n' "$t" >> "$terms"; fi
+          done <<< "$PRIVATE_TERMS"
+          if [ ! -s "$terms" ]; then echo "::notice::PRIVATE_TERMS is not set; skipping the private terms check"; exit 0; fi
+          hits=$(mktemp)
+          rc=0; git grep -n -I -i -F -f "$terms" > "$hits" || rc=$?
+          if [ "$rc" -eq 1 ]; then echo "no private terms in tracked files"; exit 0; fi
+          if [ "$rc" -ne 0 ]; then echo "::error::git grep failed ($rc)"; exit 1; fi
+          cut -d: -f1,2 "$hits" | sort -u -t: -k1,1 -k2,2n
+          echo "::error::private terms found in tracked files (locations above); move them into server-side config"; exit 1
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

@@ -316,7 +316,7 @@ fn cell_values<'a>(cells: &[String], m: &'a Mapping) -> HashMap<&'a str, String>
 }
 
 /// 一行单元格 → 数据与稳定键（可能为空）。
-pub fn normalize(cells: &[String], m: &Mapping, date1904: bool) -> Result<(Data, String)> {
+pub fn normalize(cells: &[String], m: &Mapping, date1904: bool, rules: &aimerhq::Rules) -> Result<(Data, String)> {
     let values = cell_values(cells, m);
     let get = |k: &str| values.get(k).cloned().unwrap_or_default();
     let aimer = m.rule_profile == "aimerhq-v1";
@@ -361,7 +361,7 @@ pub fn normalize(cells: &[String], m: &Mapping, date1904: bool) -> Result<(Data,
     d.expense = money(&expense)?;
     let mut key = get("source_key");
     if aimer {
-        d = aimerhq::apply(d)?;
+        d = aimerhq::apply(d, rules)?;
         if key.is_empty() {
             key = format!(
                 "aimer:{}",
@@ -406,14 +406,14 @@ fn decisions(m: &Mapping, rows: usize) -> Result<HashMap<i64, Decision>> {
 }
 
 /// 预览前要从数据库取哪些记录。
-pub fn preview_needs(b: &Batch, m: &Mapping) -> Result<Needs> {
+pub fn preview_needs(b: &Batch, m: &Mapping, rules: &aimerhq::Rules) -> Result<Needs> {
     let grid = sheet(b, m)?;
     let mut needs = Needs {
         ids: m.decisions.iter().map(|d| d.record_id).filter(|id| *id > 0).collect(),
         ..Needs::default()
     };
     for cells in grid.iter().skip(m.header_row as usize) {
-        if let Ok((d, key)) = normalize(cells, m, b.grid.date1904) {
+        if let Ok((d, key)) = normalize(cells, m, b.grid.date1904, rules) {
             needs.source_keys.push(if key.is_empty() {
                 format!("fp:{}", go_hash(&d))
             } else {
@@ -428,7 +428,7 @@ pub fn preview_needs(b: &Batch, m: &Mapping) -> Result<Needs> {
 }
 
 /// 生成预览：逐行解析、匹配现有记录、标出需要人来决定的地方。批次版本前进一格。
-pub fn preview(b: &mut Batch, expected: i64, m: Mapping, known: &Known) -> Result<()> {
+pub fn preview(b: &mut Batch, expected: i64, m: Mapping, known: &Known, rules: &aimerhq::Rules) -> Result<()> {
     validate_mapping(&m)?;
     check_version(b.version, expected)?;
     if b.is_terminal() {
@@ -459,7 +459,7 @@ pub fn preview(b: &mut Batch, expected: i64, m: Mapping, known: &Known) -> Resul
             rows.push(row);
             continue;
         }
-        let parsed = normalize(cells, &m, b.grid.date1904);
+        let parsed = normalize(cells, &m, b.grid.date1904, rules);
         let (data, stable) = match parsed {
             Ok((d, k)) => (d, Some(k)),
             Err(e) => {
@@ -649,6 +649,7 @@ pub fn commit(b: &mut Batch, expected: i64, selection: &str, known: &Known) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::aimerhq::Rules;
 
     fn grid(rows: &[&[&str]]) -> Grid {
         let mut g = Grid::default();
@@ -694,7 +695,7 @@ mod tests {
             &["2026-01-02", "Cafe", "100", "A1"],
             &["2026-01-03", "Bar", "12.5", "A2"],
         ]);
-        preview(&mut b, 1, mapping(), &Known::default()).unwrap();
+        preview(&mut b, 1, mapping(), &Known::default(), &Rules::default()).unwrap();
         assert_eq!((b.row_count, b.error_count, b.version), (2, 0, 2));
         assert_eq!(b.rows[1].data.gross, Some(1250));
         let selection = b.selection_hash.clone();
@@ -710,7 +711,7 @@ mod tests {
         let mut m = mapping();
         m.columns.pop();
         let mut b = batch(&[&["date", "who", "gross"], &["2026-01-02", "Cafe", "100"]]);
-        let (d, _) = normalize(&b.grid.sheets["CSV"][1], &m, false).unwrap();
+        let (d, _) = normalize(&b.grid.sheets["CSV"][1], &m, false, &Rules::default()).unwrap();
         let mut existing = Record::imported(d, 9, String::new());
         existing.id = 5;
         existing.version = 3;
@@ -719,7 +720,7 @@ mod tests {
         let known = Known {
             records: vec![existing],
         };
-        preview(&mut b, 1, m.clone(), &known).unwrap();
+        preview(&mut b, 1, m.clone(), &known, &Rules::default()).unwrap();
         assert_eq!(b.error_count, 1, "指纹匹配只是候选");
         m.decisions = vec![Decision {
             row: 2,
@@ -728,7 +729,7 @@ mod tests {
             expected_version: 3,
             keep_overrides: false,
         }];
-        preview(&mut b, 2, m, &known).unwrap();
+        preview(&mut b, 2, m, &known, &Rules::default()).unwrap();
         assert_eq!((b.error_count, b.rows[0].action.as_str()), (0, "unchanged"));
     }
 
@@ -739,8 +740,22 @@ mod tests {
             &["2026-01-02", "A", "1", "X"],
             &["2026-01-03", "B", "2", "X"],
         ]);
-        preview(&mut b, 1, mapping(), &Known::default()).unwrap();
+        preview(&mut b, 1, mapping(), &Known::default(), &Rules::default()).unwrap();
         assert_eq!(b.error_count, 2);
+    }
+
+    #[test]
+    fn aimerhq_rows_use_the_configured_rules() {
+        let mut m = mapping();
+        m.rule_profile = "aimerhq-v1".into();
+        m.columns.pop();
+        let cells: Vec<String> = ["2026-08-01", "Sample Cafe", "$100"].map(String::from).into();
+        let (d, key) = normalize(&cells, &m, false, &crate::aimerhq::tests::rules()).unwrap();
+        assert_eq!((d.team_size, d.gross), (2, Some(10_000)));
+        assert_eq!(d.participants, Some(vec!["Alex".into(), "Owner".into()]));
+        assert!(key.starts_with("aimer:"));
+        let (d, _) = normalize(&cells, &m, false, &Rules::default()).unwrap();
+        assert_eq!((d.team_size, d.participants), (1, None));
     }
 
     #[test]

@@ -56,6 +56,9 @@ pub struct Config {
     /// 允许带 Origin 头访问的前端源。
     #[serde(default)]
     pub origins: Vec<String>,
+    /// `[hephaestus.aimerhq]`：AimerHQ 导入的参与者例外清单。含真实的客户与同事名字，只放在服务器上的配置里。
+    #[serde(default)]
+    pub aimerhq: Option<hephaestus_core::aimerhq::Rules>,
 }
 
 fn default_client() -> String {
@@ -72,6 +75,8 @@ pub struct Hephaestus {
     pub(crate) db: PgPool,
     pub(crate) apollo: Arc<Apollo>,
     pub(crate) config: Config,
+    /// 取自 `config.aimerhq`；未配置时为空规则。
+    pub(crate) aimerhq: hephaestus_core::aimerhq::Rules,
     attempts: Mutex<HashMap<IpAddr, (u32, Instant)>>,
 }
 
@@ -88,10 +93,17 @@ impl Hephaestus {
             }
         }
         config.public_url = config.public_url.trim_end_matches('/').to_owned();
+        let aimerhq = config.aimerhq.take().unwrap_or_else(|| {
+            tracing::warn!(
+                "[hephaestus.aimerhq] is not configured; AimerHQ imports use default rules (solo jobs, no exceptions)"
+            );
+            Default::default()
+        });
         Ok(Arc::new(Self {
             db,
             apollo,
             config,
+            aimerhq,
             attempts: Mutex::default(),
         }))
     }

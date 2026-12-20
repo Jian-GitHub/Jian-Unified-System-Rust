@@ -37,6 +37,9 @@ struct Config {
     sender: Option<hermes_svc::sender::Config>,
     /// 管理端：`apollo_internal_url`（投递循环经它取封好的信）与 `max_age_hours`。
     hermes_manager: Option<hermes_svc::manager::Config>,
+    /// 管理端：配置了就在 `metrics_listen`（默认 0.0.0.0:9464）上暴露指标，含邮件发件箱积压
+    /// （`hermes_outbox_pending`、`hermes_outbox_oldest_unsent_seconds`）、死信与发信端心跳。
+    telemetry: Option<hermes::telemetry::Config>,
 }
 
 /// 管理端的连接池：只有入账、回报与逐封交付几条短语句，4 条连接足够。
@@ -193,6 +196,16 @@ async fn run(args: &[String]) -> anyhow::Result<()> {
             if migrate_only {
                 tracing::info!("hermes schema migrated");
                 return Ok(());
+            }
+            if let Some(t) = &config.telemetry {
+                let handle = hermes::telemetry::metrics_only()?;
+                let (listen, db) = (t.metrics_listen, db.clone());
+                tokio::spawn(async move {
+                    // 邮件账本归管理端所有：由它出积压指标（jus-server 退役后告警仍有数据）。
+                    if let Err(e) = hermes::telemetry::serve_metrics(listen, handle, db, true).await {
+                        tracing::error!(error = %e, "metrics endpoint stopped");
+                    }
+                });
             }
             let bus = bus().await?;
             let task = hermes_svc::manager::spawn(db.clone(), bus.clone());

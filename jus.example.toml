@@ -4,6 +4,7 @@
 database_url = "postgres://jus:password@localhost:5432/jus"
 listen = "0.0.0.0:8080"
 # internal_listen = "0.0.0.0:8081"   # 只给集群内服务的内部接口（Apollo 的 /internal/v1/…）；k8s 里只建集群内 Service，网关不路由
+# hermes_control_plane = false   # 独立的 hermes 管理端接手控制面后关掉本进程里的那份（默认 true）
 cors_origins = ["https://account.example.com", "https://hephaestus.example.com"]
 
 [apollo]

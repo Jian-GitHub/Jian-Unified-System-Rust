@@ -42,6 +42,10 @@ struct Config {
     hermes_manager: Option<hermes_svc::manager::Config>,
     /// NATS JetStream。不配置就不转发事件：事件留在各上下文的发件箱里，配置好之后补发。
     bus: Option<hermes::bus::Config>,
+    /// 是否在本进程里跑 Hermes 控制面（声明拓扑、请求入账、记回报、数死信）。独立的 hermes 管理端接手后设为 false，
+    /// 免得两个进程同时消费同一组持久消费者、指标出自两处。默认 true（拆分前的行为）。
+    #[serde(default = "yes")]
+    hermes_control_plane: bool,
     /// 追踪、指标的去处；不写就只有日志与本地指标端口。
     #[serde(default)]
     telemetry: telemetry::Config,
@@ -180,7 +184,11 @@ async fn main() -> anyhow::Result<()> {
                 drop(outbox.spawn(db.clone(), bus.clone()));
             }
             // 控制面：声明拓扑、请求入账、记回报、数死信。入账的信由下面任一条投递路径发出。
-            drop(hermes_svc::manager::spawn(db.clone(), bus.clone()));
+            if config.hermes_control_plane {
+                drop(hermes_svc::manager::spawn(db.clone(), bus.clone()));
+            } else {
+                tracing::info!("hermes control plane is hosted by the standalone hermes manager");
+            }
             Some(bus)
         }
         None => {
@@ -321,6 +329,10 @@ fn keygen() {
 fn base64_of(token: String) -> String {
     use apollo::crypto::reencode_standard;
     reencode_standard(&token)
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[cfg(test)]

@@ -73,6 +73,11 @@ impl Drop for Guard {
 }
 
 /// 只有日志（keygen、token、worker 等命令行用途）。
+/// 只装指标记录器，不动日志与追踪（日志已由调用方初始化的进程用，例如 hermes 管理端）。
+pub fn metrics_only() -> anyhow::Result<PrometheusHandle> {
+    Ok(PrometheusBuilder::new().install_recorder()?)
+}
+
 pub fn logs_only() {
     let _ = tracing_subscriber::registry()
         .with(filter())

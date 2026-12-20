@@ -13,7 +13,7 @@ workspace = true
 [features]
 manager = ["dep:crypto_box", "dep:base64", "dep:futures-util", "dep:reqwest", "async-nats/kv"]
 sender = ["dep:crypto_box", "dep:base64", "dep:futures-util", "async-nats/websockets"]
-cli = ["manager", "sender", "dep:anyhow", "dep:toml", "dep:tracing-subscriber", "dep:nkeys"]
+cli = ["manager", "sender", "dep:anyhow", "dep:toml", "dep:tracing-subscriber", "dep:nkeys", "hermes/telemetry"]
 
 [[bin]]
 name = "hermes"

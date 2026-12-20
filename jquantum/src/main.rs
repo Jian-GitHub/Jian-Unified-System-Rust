@@ -311,7 +311,7 @@ mod tests {
             jwks_url = "http://apollo.jus.svc:8080/.well-known/jwks.json"
             [bus]
             url = "nats://nats.jus.svc:4222"
-            name = "jquantum-api"
+            name = "jquantum"
             [worker]
             work_dir = "/ignored"
         "#;

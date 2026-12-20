@@ -140,7 +140,7 @@ require_audience = false                             # 旧格式令牌全部到�
 [bus]
 url = "nats://nats.jus.svc:4222"
 nkey_file = "/etc/jquantum/nats.nkey"
-name = "jquantum-api"
+name = "jquantum"                                    # NATS 用户名（hermes render 的通信图里是 jquantum，与 events.jquantum.> 一致）
 [telemetry]
 otlp_endpoint = "http://otel-collector.observability:4318"
 ```

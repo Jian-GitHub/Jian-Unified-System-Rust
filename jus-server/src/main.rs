@@ -348,18 +348,5 @@ mod tests {
         assert!(shadow.jquantum.auth == super::JQuantumAuth::Shadow);
         let worker: super::WorkerConfig = toml::from_str(text).expect("the worker reads the same file");
         assert_eq!(worker.worker.mpirun_args, ["--allow-run-as-root"]);
-        // 注释掉的 [hephaestus.aimerhq] 示例去掉注释后也要能解析。
-        let block: String = text
-            .lines()
-            .skip_while(|l| !l.starts_with("# [hephaestus.aimerhq]"))
-            .take_while(|l| l.starts_with('#'))
-            .map(|l| format!("{}\n", l.trim_start_matches('#').trim_start()))
-            .collect();
-        let config: super::Config = toml::from_str(&format!("{text}\n{block}")).expect("aimerhq example must parse");
-        let rules = config.hephaestus.unwrap().aimerhq.expect("aimerhq example");
-        assert_eq!(
-            (rules.paired_customers.len(), rules.special_jobs[0].people.len()),
-            (2, 2)
-        );
     }
 }

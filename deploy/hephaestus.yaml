@@ -1,11 +1,11 @@
-# Hephaestus 收入 API 的独立服务（浏览器的 BFF）。登录与会话经 Apollo 的内部接口 apollo-internal:8081
+# Hephaestus 账本 API 的独立服务（浏览器的 BFF）。登录与会话经 Apollo 的内部接口 apollo-internal:8081
 # （今天由 jus-server 提供，只在集群内，不进任何网关），Cookie 与单体完全兼容，切换、回滚都不用重新登录。
 #
 # 流量：线上 harmoniacore/hephaestus-api-vs 指向 hephaestus.jus.svc:8080。回滚 = 把 VS 的目标改回
 # jus-server.jus.svc:8080（单体里的 Hephaestus 一直在，代码相同）。
 #
-# 配置是 Secret hephaestus-config（不进仓库），在 JP 上由 jus.toml 的 [hephaestus] 段（含 state_secret 和
-# [hephaestus.aimerhq]）生成：
+# 配置是 Secret hephaestus-config（不进仓库），在 JP 上由 jus.toml 的 [hephaestus] 段（含 state_secret）生成
+# （v1 的私有名单段已不再读取，留着也无妨）：
 #   kubectl -n jus create secret generic hephaestus-config --from-file=hephaestus.toml=… --dry-run=client -o yaml | kubectl apply -f -
 # 内容见 README「Hephaestus 独立部署」。
 #

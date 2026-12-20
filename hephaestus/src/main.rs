@@ -43,7 +43,7 @@ struct Config {
     #[serde(default = "default_connections")]
     max_connections: u32,
     apollo: ApolloConfig,
-    /// 与单体里相同的 `[hephaestus]` 段（含 `[hephaestus.aimerhq]`）。
+    /// 与单体里相同的 `[hephaestus]` 段。
     hephaestus: hephaestus::Config,
     /// NATS：本服务事件发件箱的转发（NATS 用户 `hephaestus`）。不配置就不转发，事件留在发件箱里。
     bus: Option<hermes::bus::Config>,
@@ -156,12 +156,7 @@ fn cors(c: &hephaestus::Config) -> anyhow::Result<CorsLayer> {
     Ok(CorsLayer::new()
         .allow_origin(origins)
         .allow_methods([Method::GET, Method::POST, Method::PUT, Method::PATCH, Method::DELETE])
-        .allow_headers([
-            header::CONTENT_TYPE,
-            header::IF_MATCH,
-            "x-csrf-token".parse()?,
-            "idempotency-key".parse()?,
-        ])
+        .allow_headers([header::CONTENT_TYPE, header::IF_MATCH, "x-csrf-token".parse()?])
         .expose_headers([header::ETAG, "x-request-id".parse()?])
         .allow_credentials(true))
 }
@@ -230,8 +225,6 @@ mod tests {
         public_url = "https://hephaestus.example.com"
         state_secret = "0123456789abcdef0123456789abcdef"
         origins = ["https://hephaestus.example.com"]
-        [hephaestus.aimerhq]
-        owner = "A"
         [bus]
         url = "nats://nats.jus.svc:4222"
         name = "hephaestus"
@@ -242,7 +235,7 @@ mod tests {
         let c: Config = toml::from_str(EXAMPLE).unwrap();
         assert_eq!((c.max_connections, c.listen.port()), (6, 8080));
         assert_eq!(c.hephaestus.client_id, "hephaestus");
-        assert!(c.hephaestus.aimerhq.is_some() && c.bus.is_some());
+        assert!(c.bus.is_some());
         drop(cors(&c.hephaestus).unwrap());
         assert!(ApolloLink::http("apollo-internal:8081", Policy::default()).is_err());
     }

@@ -489,7 +489,7 @@ mod tests {
 #[cfg(test)]
 mod e2e {
     use super::*;
-    use crate::session::flow::{Reply, World, login, send};
+    use crate::flow::{Reply, World, login, send};
     use axum::http::header;
     use serde_json::{Value, json};
     use std::net::SocketAddr;
@@ -555,9 +555,7 @@ mod e2e {
     }
 
     async fn post(app: &Router, path: &str, cookie: &str, csrf: &str, body: Value) -> Reply {
-        let r = req("POST", path, cookie, csrf)
-            .header("content-type", "application/json")
-            .header("idempotency-key", crate::random_hex());
+        let r = req("POST", path, cookie, csrf).header("content-type", "application/json");
         send(app, r.body(Body::from(body.to_string())).unwrap()).await
     }
 
@@ -580,9 +578,9 @@ mod e2e {
 
         // 新登录：授权码经内部接口换会话。
         let (cookie, csrf) = login(&remote, &w.token).await;
-        let made = post(&remote, "/api/v1/sources", &cookie, &csrf, json!({"label": "Remote"})).await;
+        let made = post(&remote, "/api/v2/clients", &cookie, &csrf, json!({"name": "Remote"})).await;
         assert_eq!(made.status, StatusCode::OK, "{}", made.json);
-        let no_csrf = post(&remote, "/api/v1/sources", &cookie, "", json!({"label": "x"})).await;
+        let no_csrf = post(&remote, "/api/v2/clients", &cookie, "", json!({"name": "x"})).await;
         assert_eq!(no_csrf.status, StatusCode::FORBIDDEN);
         // 反过来，HTTP 链路签发的会话在单体里也可用（回滚不掉线）。
         assert_eq!(get(&w.app, "/api/v1/session", &cookie).await.status, StatusCode::OK);
@@ -641,26 +639,26 @@ mod e2e {
 
         internal.down().await;
         assert!(!ApolloLink::http(&internal.url(), policy).unwrap().ping().await);
-        assert_eq!(get(&remote, "/api/v1/sources", &cookie).await.status, StatusCode::OK);
+        assert_eq!(get(&remote, "/api/v2/book", &cookie).await.status, StatusCode::OK);
         tokio::time::sleep(Duration::from_millis(1200)).await;
         assert_eq!(
-            get(&remote, "/api/v1/sources", &cookie).await.status,
+            get(&remote, "/api/v2/book", &cookie).await.status,
             StatusCode::OK,
             "读用缓存"
         );
-        let write = post(&remote, "/api/v1/sources", &cookie, &csrf, json!({"label": "x"})).await;
+        let write = post(&remote, "/api/v2/clients", &cookie, &csrf, json!({"name": "x"})).await;
         assert_eq!(write.status, StatusCode::SERVICE_UNAVAILABLE, "{}", write.json);
         assert!(write.json["message"].as_str().unwrap().contains("changes are paused"));
         tokio::time::sleep(Duration::from_secs(3).saturating_sub(checked.elapsed()) + Duration::from_millis(200)).await;
         assert_eq!(
-            get(&remote, "/api/v1/sources", &cookie).await.status,
+            get(&remote, "/api/v2/book", &cookie).await.status,
             StatusCode::SERVICE_UNAVAILABLE,
             "超过可读期限"
         );
 
         internal.up().await;
-        assert_eq!(get(&remote, "/api/v1/sources", &cookie).await.status, StatusCode::OK);
-        let write = post(&remote, "/api/v1/sources", &cookie, &csrf, json!({"label": "y"})).await;
+        assert_eq!(get(&remote, "/api/v2/book", &cookie).await.status, StatusCode::OK);
+        let write = post(&remote, "/api/v2/clients", &cookie, &csrf, json!({"name": "y"})).await;
         assert_eq!(write.status, StatusCode::OK, "{}", write.json);
 
         // 在 Apollo 里吊销（不经这个 Hephaestus）：缓存期满后的第一次检查即 401。
@@ -669,12 +667,12 @@ mod e2e {
             .unwrap();
         tokio::time::sleep(Duration::from_millis(1100)).await;
         assert_eq!(
-            get(&remote, "/api/v1/sources", &cookie).await.status,
+            get(&remote, "/api/v2/book", &cookie).await.status,
             StatusCode::UNAUTHORIZED
         );
         internal.down().await;
         assert_eq!(
-            get(&remote, "/api/v1/sources", &cookie).await.status,
+            get(&remote, "/api/v2/book", &cookie).await.status,
             StatusCode::SERVICE_UNAVAILABLE,
             "已逐出：停机时不会被缓存救回"
         );
@@ -752,7 +750,7 @@ mod e2e {
         .await;
         assert_eq!(
             back.headers[header::LOCATION],
-            "https://h.test/imports/new?google=connected"
+            "https://h.test/settings?google=connected"
         );
         let status = get(&remote, "/api/v1/google/status", &cookie).await;
         assert_eq!(
@@ -760,17 +758,16 @@ mod e2e {
             (json!(true), json!(true))
         );
 
-        let source = post(&remote, "/api/v1/sources", &cookie, &csrf, json!({"label": "G"})).await;
         let bad = post(
             &remote,
-            "/api/v1/google/imports",
+            "/api/v2/sheets/peek",
             &cookie,
             &csrf,
-            json!({"source_id": source.json["id"], "spreadsheet": "short", "range": "A1:B2"}),
+            json!({"spreadsheet": "short"}),
         )
         .await;
         assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", bad.json);
-        assert_eq!(bad.json["message"], "Check spreadsheet link and range");
+        assert_eq!(bad.json["message"], "check the spreadsheet link and the tab name");
 
         let off = post(&remote, "/api/v1/google/disconnect", &cookie, &csrf, json!({})).await;
         assert_eq!(off.json["connected"], false);

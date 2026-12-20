@@ -33,15 +33,18 @@ apollo/             Apollo 外壳：每个功能一个文件，用例与路由�
                     Hephaestus 的 SSO（换码、内省、登出）与 Google Sheets 代理
   main.rs           独立服务 apollo：--migrate-only、/healthz、/readyz、对外与内部两个端口；不承载发信与别的服务
   http.rs store.rs crypto.rs   共用：登录态提取、Postgres、密码学
-hephaestus-core/    Hephaestus 纯内核：收入记录、AimerHQ 工资规则、导入预览、报表
-  record.rs         记录、覆盖层、汇总、周期、CSV 导出
-  import.rs         表格映射、预览与提交计划
-  aimerhq.rs        AimerHQ 规则档
-hephaestus/         Hephaestus 外壳：经 Apollo SSO 登录的收入 API；不依赖 apollo（CI 检查）
+hephaestus-core/    Hephaestus 纯内核（工坊账本，规格 spec/hephaestus.md）：金额、日期、时长的解析与格式
+  entry.rs          工作条目：事实 ⊕ 修改、报酬来历、费率卡估价、概览
+  sheet.rs          来源表：映射、猜映射、逐行解析、同步计划
+  invoice.rs        发票：行项目、草稿刷新、冻结、编号
+  pdf.rs            发票 PDF（PDF 内置 Helvetica，无依赖、字节可复现）
+hephaestus/         Hephaestus 外壳：经 Apollo SSO 登录的账本 API；不依赖 apollo（CI 检查）
   session.rs        登录、会话、CSRF；端到端测试
   link.rs           通往 Apollo 内部接口的链路（进程内或 HTTP）、会话缓存（故障隔离）；端到端测试
   main.rs           独立服务 hephaestus：--migrate-only、/healthz、/readyz、经 apollo-internal 登录
-  records.rs imports.rs files.rs   记录与报表、导入与 Google Sheets、CSV/XLSX 解析
+  ledger.rs         开票人、付款方、工作线、条目、概览、CSV 导出
+  sync.rs           Google 连接、来源表、同步的预览与应用
+  invoices.rs       发票的草稿、开出、收款、作废与 PDF
 jquantum-core/      JQuantum 纯内核：电路结构校验、QuEST C++ 生成、集群容量
   codegen.rs        门表与代码生成
 jquantum/           JQuantum 外壳；不依赖 apollo 与 hephaestus（CI 检查）
@@ -184,7 +187,7 @@ listen = "0.0.0.0:8080"
 max_connections = 6
 [apollo]
 internal_url = "http://apollo-internal.jus.svc:8081"   # Apollo（今天是 jus-server）的 internal_listen
-[hephaestus]                                           # 与 jus.toml 的 [hephaestus] 相同，含 [hephaestus.aimerhq]
+[hephaestus]                                           # 与 jus.toml 的 [hephaestus] 相同
 authorize_url = "https://account.example.com/authorize"
 public_url = "https://hephaestus.example.com"
 state_secret = "…"                                     # 与单体相同：登录进行中的 state Cookie 跨切换有效

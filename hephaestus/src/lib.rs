@@ -1,18 +1,29 @@
-//! Hephaestus 的外壳：HTTP 入口、Postgres、表格解析。
+//! Hephaestus 的外壳：HTTP 入口与 Postgres。规格见 `spec/hephaestus.md`，规则都在 `hephaestus-core`。
 //!
 //! 浏览器是另一个源上的 SPA，用 HttpOnly Cookie 保存一个 Apollo SSO 会话；每个请求都经 Apollo 的
 //! 内部接口内省这个会话（`link`：单体里在进程内、每次都问，独立服务经网络、带有界的缓存），
 //! 所以 Apollo 里的登出、改密、吊销授权立即（独立服务：60 秒内）生效。所有者就是 Apollo 账户。
 //!
-//! 本文件：配置、错误、请求与响应的形状、幂等命令。`session`：登录、会话、CSRF 与来源检查；
-//! `link`：通往 Apollo 的链路与会话缓存；`records`：记录与报表；`imports`：来源、导入批次与 Google Sheets；
-//! `files`：CSV 与 XLSX 解析。独立服务的组合根是 `main.rs`（二进制 `hephaestus`）。
+//! 本文件：配置、错误、请求与响应的形状、写事务。`session`：登录、会话、CSRF 与来源检查；
+//! `link`：通往 Apollo 的链路与会话缓存；`book`：开票人、付款方、工作线；`ledger`：条目与概览；
+//! `sync`：Google 连接、来源表与同步；`invoices`：发票与 PDF。独立服务的组合根是 `main.rs`（二进制 `hephaestus`）。
 
-pub mod files;
-pub mod imports;
+/// 拼出来的 SQL：只拼源码里的常量与占位符序号，值一律绑定。
+macro_rules! sql {
+    ($($t:tt)*) => {
+        sqlx::AssertSqlSafe(format!($($t)*))
+    };
+}
+
+pub mod book;
+pub mod invoices;
+pub mod ledger;
 pub mod link;
-pub mod records;
 pub mod session;
+pub mod sync;
+
+#[cfg(test)]
+mod flow;
 
 pub use link::{ApolloLink, Policy};
 pub use session::Ctx;
@@ -37,7 +48,7 @@ use rand_core::{OsRng, RngCore};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use sqlx::{PgConnection, PgPool};
 
 /// `[hephaestus]` 配置段。
@@ -59,9 +70,6 @@ pub struct Config {
     /// 允许带 Origin 头访问的前端源。
     #[serde(default)]
     pub origins: Vec<String>,
-    /// `[hephaestus.aimerhq]`：AimerHQ 导入的参与者例外清单。含真实的客户与同事名字，只放在服务器上的配置里。
-    #[serde(default)]
-    pub aimerhq: Option<hephaestus_core::aimerhq::Rules>,
 }
 
 fn default_client() -> String {
@@ -78,8 +86,6 @@ pub struct Hephaestus {
     pub(crate) db: PgPool,
     pub(crate) apollo: ApolloLink,
     pub(crate) config: Config,
-    /// 取自 `config.aimerhq`；未配置时为空规则。
-    pub(crate) aimerhq: hephaestus_core::aimerhq::Rules,
     attempts: Mutex<HashMap<IpAddr, (u32, Instant)>>,
 }
 
@@ -96,17 +102,10 @@ impl Hephaestus {
             }
         }
         config.public_url = config.public_url.trim_end_matches('/').to_owned();
-        let aimerhq = config.aimerhq.take().unwrap_or_else(|| {
-            tracing::warn!(
-                "[hephaestus.aimerhq] is not configured; AimerHQ imports use default rules (solo jobs, no exceptions)"
-            );
-            Default::default()
-        });
         Ok(Arc::new(Self {
             db,
             apollo,
             config,
-            aimerhq,
             attempts: Mutex::default(),
         }))
     }
@@ -114,8 +113,10 @@ impl Hephaestus {
     pub fn router(self: &Arc<Self>) -> Router {
         Router::new()
             .merge(session::routes())
-            .merge(records::routes())
-            .merge(imports::routes())
+            .merge(book::routes())
+            .merge(ledger::routes())
+            .merge(sync::routes())
+            .merge(invoices::routes())
             .layer(axum::middleware::from_fn_with_state(self.clone(), session::guard))
             .layer(axum::extract::DefaultBodyLimit::max(1 << 20))
             .with_state(self.clone())
@@ -124,13 +125,6 @@ impl Hephaestus {
     /// Apollo 的内部接口是否可达（独立服务的就绪报告用；不影响就绪）。
     pub async fn apollo_reachable(&self) -> bool {
         self.apollo.ping().await
-    }
-
-    /// 当前时间，RFC 3339。
-    pub(crate) fn now() -> String {
-        time::OffsetDateTime::now_utc()
-            .format(&time::format_description::well_known::Rfc3339)
-            .unwrap_or_default()
     }
 
     pub(crate) fn sign(&self, raw: &str) -> String {
@@ -167,60 +161,23 @@ impl Hephaestus {
         entry.0 <= 10
     }
 
-    /// 一条写命令：在按所有者串行化的事务里执行，并按幂等键记住结果。
-    /// 同一个键重放同一个请求得到第一次的结果；换了请求内容是 409。
-    pub(crate) async fn command<T: Serialize + DeserializeOwned>(
-        &self,
-        ctx: &Ctx,
-        operation: &str,
-        key_required: bool,
-        input: &impl Serialize,
-        work: impl AsyncFnOnce(&mut PgConnection) -> HResult<T>,
-    ) -> HResult<T> {
-        let key = ctx.idempotency.as_deref().unwrap_or("");
-        if !key.is_empty() || key_required {
-            let printable = key.bytes().all(|c| (33..=126).contains(&c));
-            if !(16..=128).contains(&key.len()) || !printable {
-                return Err(Error::invalid("Idempotency-Key must contain 16..128 printable characters").into());
-            }
-        }
-        let request = hephaestus_core::go_hash(input);
-        let key_hash = hex(&Sha256::digest(key.as_bytes()));
+    /// 一个写事务：同一所有者的写操作串行执行，读到的就是提交前不会再变的状态。
+    pub(crate) async fn write(&self, owner: AccountId) -> HResult<sqlx::Transaction<'static, sqlx::Postgres>> {
         let mut tx = self.db.begin().await?;
-        lock_owner(&mut tx, ctx.owner).await?;
-        if !key.is_empty() {
-            let memo: Option<(String, Value)> = sqlx::query_as(
-                "SELECT request_hash, response FROM hephaestus.idempotency_key
-                 WHERE owner_id = $1 AND operation = $2 AND key_hash = $3",
-            )
-            .bind(owner_id(ctx.owner))
-            .bind(operation)
-            .bind(&key_hash)
-            .fetch_optional(&mut *tx)
-            .await?;
-            if let Some((old, response)) = memo {
-                if old != request {
-                    return Err(Error::new("IDEMPOTENCY_CONFLICT", "key was used with a different request").into());
-                }
-                return serde_json::from_value(response).map_err(HError::unavailable);
-            }
-        }
-        let out = work(&mut tx).await?;
-        if !key.is_empty() {
-            sqlx::query(
-                "INSERT INTO hephaestus.idempotency_key (owner_id, operation, key_hash, request_hash, response)
-                 VALUES ($1, $2, $3, $4, $5)",
-            )
-            .bind(owner_id(ctx.owner))
-            .bind(operation)
-            .bind(&key_hash)
-            .bind(&request)
-            .bind(serde_json::to_value(&out).map_err(HError::unavailable)?)
-            .execute(&mut *tx)
-            .await?;
-        }
-        tx.commit().await?;
-        Ok(out)
+        lock_owner(&mut tx, owner).await?;
+        Ok(tx)
+    }
+}
+
+/// id 以字符串进出 JSON（int64 在浏览器里会丢精度）。
+pub(crate) fn id_str<S: serde::Serializer>(v: &i64, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&v.to_string())
+}
+
+pub(crate) fn opt_id_str<S: serde::Serializer>(v: &Option<i64>, s: S) -> Result<S::Ok, S::Error> {
+    match v {
+        Some(n) => s.serialize_str(&n.to_string()),
+        None => s.serialize_none(),
     }
 }
 
@@ -237,7 +194,7 @@ pub(crate) async fn lock_owner(tx: &mut PgConnection, owner: AccountId) -> HResu
     Ok(())
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -273,6 +230,8 @@ impl From<sqlx::Error> for HError {
         match &e {
             sqlx::Error::RowNotFound => Self(Error::not_found()),
             sqlx::Error::Database(d) if d.is_unique_violation() => Self(Error::stale()),
+            // 复合外键挡住了别的账户（或不存在）的 id
+            sqlx::Error::Database(d) if d.is_foreign_key_violation() => Self(Error::invalid("unknown reference")),
             _ => Self::unavailable(e),
         }
     }
@@ -297,7 +256,7 @@ impl IntoResponse for HError {
             "NOT_FOUND" => StatusCode::NOT_FOUND,
             "UNAUTHENTICATED" => StatusCode::UNAUTHORIZED,
             "FORBIDDEN" => StatusCode::FORBIDDEN,
-            "VERSION_CONFLICT" | "IDEMPOTENCY_CONFLICT" | "CONFLICT" => StatusCode::CONFLICT,
+            "VERSION_CONFLICT" | "CONFLICT" => StatusCode::CONFLICT,
             "PRECONDITION_REQUIRED" => StatusCode::PRECONDITION_REQUIRED,
             "TOO_LARGE" => StatusCode::PAYLOAD_TOO_LARGE,
             "RATE_LIMITED" => StatusCode::TOO_MANY_REQUESTS,
@@ -318,7 +277,6 @@ fn outcome(code: &str) -> &'static str {
         "UNAUTHENTICATED" => "denied",
         "FORBIDDEN" => "forbidden",
         "VERSION_CONFLICT" => "version_conflict",
-        "IDEMPOTENCY_CONFLICT" => "idempotency_conflict",
         "CONFLICT" => "conflict",
         "PRECONDITION_REQUIRED" => "precondition_required",
         "TOO_LARGE" => "too_large",

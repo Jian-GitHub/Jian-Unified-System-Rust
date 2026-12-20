@@ -27,7 +27,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0 # 迁移规则要和基准提交比较
-      # 仓库是公开的：客户与同事的真实名字只能放在服务器配置里（见 jus.example.toml 的 [hephaestus.aimerhq]）。
+      # 仓库是公开的：客户与同事的真实名字、真实费率与金额只能放在服务器上的数据与配置里，测试与示例一律用假的。
       # 名单在 secret PRIVATE_TERMS 里，每行一个，不区分大小写；先逐行打码，日志只出现「文件:行号」，不出现名单与命中的文本。
       # 没有这个 secret（fork、初次配置）时跳过。
       - name: private terms

@@ -1,0 +1,683 @@
+//! 表格同步：一张工作表 → 事实 → 与已有条目比较 → 计划。
+//!
+//! 表格是事实的来源，Hephaestus 只读它。表格没有行 id，所以每行的身份是
+//! `日期|折叠后的标题|折叠后的类型|第 n 次出现`：对方改明细、时长、金额时仍认得出是同一行。
+//! 预览返回计划和它的哈希；应用时重新读表、重新算计划，哈希不同就要求重新预览——应用的永远是看过的那一版。
+
+use std::collections::{BTreeMap, HashMap};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::entry::{FIELDS, Facts, field};
+use crate::{Day, Error, Result, fold, parse_amount, parse_duration};
+
+/// 表格读取的上限：再大就不是一个人的工作表了。
+pub const MAX_ROWS: usize = 5_000;
+pub const MAX_COLS: usize = 60;
+
+/// 映射的目标字段。`detail`、`expense_note` 多列用 “ · ”/“, ” 连接；`pay`、`expense` 多列相加。
+pub const TARGETS: [&str; 9] = [
+    "date",
+    "title",
+    "job",
+    "detail",
+    "duration",
+    "team",
+    "pay",
+    "expense",
+    "expense_note",
+];
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Mapping {
+    /// 表头所在的行，从 1 开始；0 表示没有表头。数据从它的下一行开始。
+    pub header_row: usize,
+    /// `dmy`、`mdy`、`iso`。
+    pub date_format: String,
+    /// 时长列的单位是小时（否则是分钟）。
+    pub hours: bool,
+    /// 目标字段 → 列号（从 0 开始）。
+    pub columns: BTreeMap<String, Vec<usize>>,
+}
+
+impl Default for Mapping {
+    fn default() -> Self {
+        Self {
+            header_row: 1,
+            date_format: "dmy".into(),
+            hours: true,
+            columns: BTreeMap::new(),
+        }
+    }
+}
+
+impl Mapping {
+    pub fn checked(self) -> Result<Self> {
+        if self.header_row > 50 {
+            return Err(Error::invalid("the header must be within the first 50 rows"));
+        }
+        if !matches!(self.date_format.as_str(), "dmy" | "mdy" | "iso") {
+            return Err(Error::invalid("date format must be dmy, mdy or iso"));
+        }
+        for (k, cols) in &self.columns {
+            if !TARGETS.contains(&k.as_str()) {
+                return Err(Error::invalid(format!("unknown target: {k}")));
+            }
+            let multi = matches!(k.as_str(), "detail" | "pay" | "expense" | "expense_note");
+            if cols.len() > if multi { 6 } else { 1 } || cols.iter().any(|c| *c >= MAX_COLS) {
+                return Err(Error::invalid(format!("invalid columns for {k}")));
+            }
+        }
+        if self.cols("date").is_empty() {
+            return Err(Error::invalid("map a column to the date"));
+        }
+        if self.cols("title").is_empty() && self.cols("job").is_empty() {
+            return Err(Error::invalid("map a column to the title or the job type"));
+        }
+        let columns = self.columns.into_iter().filter(|(_, c)| !c.is_empty()).collect();
+        Ok(Self { columns, ..self })
+    }
+
+    fn cols(&self, target: &str) -> &[usize] {
+        self.columns.get(target).map_or(&[], Vec::as_slice)
+    }
+
+    /// 按表头名字猜一份映射，给所有者确认。只是起点：表头常常名不副实，界面上同时给出样例值。
+    pub fn guess(rows: &[Vec<String>]) -> Self {
+        let mut m = Self::default();
+        // 表头行：前 10 行里认出关键词最多的一行
+        let words = |row: &Vec<String>| row.iter().filter(|c| guess_target(&fold(c)).is_some()).count();
+        let (best, hits) = rows
+            .iter()
+            .take(10)
+            .enumerate()
+            .map(|(i, r)| (i, words(r)))
+            .max_by_key(|(i, n)| (*n, std::cmp::Reverse(*i)))
+            .unwrap_or((0, 0));
+        m.header_row = if hits > 0 { best + 1 } else { 0 };
+        if let Some(header) = rows.get(best).filter(|_| hits > 0) {
+            for (i, c) in header.iter().enumerate() {
+                let Some(t) = guess_target(&fold(c)) else { continue };
+                let cols = m.columns.entry(t.into()).or_default();
+                let multi = matches!(t, "pay" | "expense");
+                // 重复的表头：第二个“Job description”多半是明细
+                if !cols.is_empty() && !multi {
+                    if t == "job" {
+                        m.columns.entry("detail".into()).or_default().push(i);
+                    }
+                    continue;
+                }
+                cols.push(i);
+            }
+        }
+        // 日期格式：看样例里有没有大于 12 的首段
+        let date_col = m.cols("date").first().copied();
+        if let Some(c) = date_col {
+            let samples = rows
+                .iter()
+                .skip(m.header_row)
+                .filter_map(|r| r.get(c))
+                .map(|s| s.trim());
+            for s in samples {
+                if Day::parse(s).is_ok() {
+                    m.date_format = "iso".into();
+                    break;
+                }
+                let first = s.split(['/', '-', '.']).next().and_then(|p| p.parse::<u32>().ok());
+                let second = s.split(['/', '-', '.']).nth(1).and_then(|p| p.parse::<u32>().ok());
+                if first.is_some_and(|n| n > 12) {
+                    m.date_format = "dmy".into();
+                    break;
+                }
+                if second.is_some_and(|n| n > 12) {
+                    m.date_format = "mdy".into();
+                    break;
+                }
+            }
+        }
+        m
+    }
+}
+
+fn guess_target(h: &str) -> Option<&'static str> {
+    let has = |w: &[&str]| w.iter().any(|x| h.contains(x));
+    Some(if h.is_empty() {
+        return None;
+    } else if has(&["date", "日期"]) {
+        "date"
+    } else if has(&["customer", "client", "客户", "area", "区域", "location", "地点"]) {
+        "title"
+    } else if has(&["duration", "hours", "时长", "小时"]) {
+        "duration"
+    } else if has(&["job", "type", "类型", "工作"]) {
+        "job"
+    } else if has(&["wage", "payment", "pay", "工资", "报酬"]) {
+        "pay"
+    } else if has(&["cost", "expense", "parking", "gas", "fuel", "费用", "停车", "油"]) {
+        "expense"
+    } else if has(&["note", "备注"]) {
+        "expense_note"
+    } else if has(&["detail", "description", "明细", "设备"]) {
+        "detail"
+    } else {
+        return None;
+    })
+}
+
+/// 一行解析的结果。`row` 是表格里的行号（从 1 开始）。
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct Parsed {
+    pub row: usize,
+    pub key: String,
+    pub facts: Facts,
+}
+
+/// 一行没能导入：缺日期、日期或金额看不懂……所有者据此手工补录。
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct Problem {
+    pub row: usize,
+    /// 这一行的标题或类型，方便认出是哪一行。
+    pub label: String,
+    pub message: String,
+}
+
+/// 解析整张表。小计、空行、示例（没有日期也没有标题）静默跳过。
+pub fn parse(rows: &[Vec<String>], m: &Mapping) -> (Vec<Parsed>, Vec<Problem>) {
+    let mut out = Vec::new();
+    let mut problems = Vec::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for (i, cells) in rows.iter().enumerate().skip(m.header_row) {
+        let get = |c: &usize| cells.get(*c).map_or("", |s| s.trim());
+        let joined = |t: &str, sep: &str| {
+            m.cols(t)
+                .iter()
+                .map(get)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(sep)
+        };
+        let date = joined("date", " ");
+        let title = joined("title", " ");
+        let job = joined("job", " ");
+        if date.is_empty() {
+            if !title.is_empty() {
+                problems.push(Problem {
+                    row: i + 1,
+                    label: title,
+                    message: "no date; not imported".into(),
+                });
+            }
+            continue;
+        }
+        let label = if title.is_empty() { job.clone() } else { title.clone() };
+        let fail = |message: String| Problem {
+            row: i + 1,
+            label: label.clone(),
+            message,
+        };
+        let day = match Day::parse_with(&date, &m.date_format) {
+            Ok(d) => d,
+            Err(e) => {
+                problems.push(fail(e.message));
+                continue;
+            }
+        };
+        // 日期看得懂就先占住序号：同一天、同一标题与类型的行里，某一行别的格子暂时写错，不会让后面的行换键
+        let stem = format!("{day}|{}|{}", fold(&title), fold(&job));
+        let n = seen.entry(stem.clone()).or_insert(0);
+        *n += 1;
+        let key = format!("{stem}|{n}");
+        let sum = |t: &str| -> Result<Option<i64>> {
+            let mut total: Option<i64> = None;
+            for c in m.cols(t) {
+                if let Some(v) = parse_amount(get(c))? {
+                    total = Some(total.unwrap_or(0) + v);
+                }
+            }
+            Ok(total)
+        };
+        let facts = (|| -> Result<Facts> {
+            let team = match joined("team", "") {
+                t if t.is_empty() => 1,
+                t => t
+                    .parse()
+                    .map_err(|_| Error::invalid(format!("team size is not a number: {t}")))?,
+            };
+            Facts {
+                title: title.clone(),
+                job: job.clone(),
+                detail: joined("detail", " · "),
+                minutes: parse_duration(&joined("duration", " "), m.hours)?.unwrap_or(0),
+                team,
+                pay: sum("pay")?,
+                expense: sum("expense")?,
+                expense_note: joined("expense_note", ", "),
+                ..Facts::new(day)
+            }
+            .checked()
+        })();
+        match facts {
+            Ok(facts) => out.push(Parsed { row: i + 1, key, facts }),
+            Err(e) => problems.push(fail(e.message)),
+        }
+    }
+    (out, problems)
+}
+
+/// 行键去掉序号的部分。迁移 SQL 用同样的规则给 v1 的记录算键（见 migrations/hephaestus）。
+pub fn row_stem(f: &Facts) -> String {
+    format!("{}|{}|{}", f.date, fold(&f.title), fold(&f.job))
+}
+
+// ───────────────────────────── 比较 ─────────────────────────────
+
+/// 一条已有的条目（这张来源表的，或同一工作线里还没有来源表的迁移条目）。
+#[derive(Clone, Debug)]
+pub struct Existing {
+    pub id: i64,
+    pub key: String,
+    pub base: Facts,
+    pub deleted: bool,
+    pub missing: bool,
+    /// 是否已属于这张来源表（否则是待认领的迁移条目）。
+    pub linked: bool,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct Diff {
+    pub field: String,
+    pub before: String,
+    pub after: String,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct Update {
+    #[serde(with = "id_str")]
+    pub id: i64,
+    pub row: usize,
+    pub key: String,
+    pub title: String,
+    pub date: Day,
+    pub diffs: Vec<Diff>,
+    #[serde(skip)]
+    pub facts: Facts,
+    /// 表格里重新出现（之前标了“已不存在”）。
+    pub returned: bool,
+    /// 迁移条目第一次被这张来源表认领。
+    #[serde(skip)]
+    pub adopt: bool,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct Gone {
+    #[serde(with = "id_str")]
+    pub id: i64,
+    pub title: String,
+    pub date: Day,
+}
+
+#[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Plan {
+    pub added: Vec<Parsed>,
+    pub updated: Vec<Update>,
+    pub gone: Vec<Gone>,
+    pub unchanged: usize,
+    pub problems: Vec<Problem>,
+    /// 计划的哈希；应用时必须带回同一个。
+    pub hash: String,
+}
+
+impl Plan {
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.updated.is_empty() && self.gone.is_empty()
+    }
+}
+
+pub fn plan(parsed: Vec<Parsed>, problems: Vec<Problem>, existing: &[Existing]) -> Plan {
+    let by_key: HashMap<&str, &Existing> = existing
+        .iter()
+        // 同一个键既有已链接的、又有待认领的：只认已链接的
+        .fold(HashMap::new(), |mut m, e| {
+            let slot = m.entry(e.key.as_str()).or_insert(e);
+            if e.linked && !slot.linked {
+                *slot = e;
+            }
+            m
+        });
+    let mut p = Plan {
+        problems,
+        ..Plan::default()
+    };
+    let mut matched = std::collections::HashSet::new();
+    for row in parsed {
+        let Some(e) = by_key.get(row.key.as_str()) else {
+            p.added.push(row);
+            continue;
+        };
+        matched.insert(e.id);
+        if e.deleted {
+            // 回收站里的条目是所有者有意删掉的：不复活，也不更新
+            p.unchanged += 1;
+            continue;
+        }
+        let diffs: Vec<Diff> = FIELDS
+            .iter()
+            .filter_map(|f| {
+                let (before, after) = (field(&e.base, f), field(&row.facts, f));
+                (before != after).then(|| Diff {
+                    field: (*f).into(),
+                    before,
+                    after,
+                })
+            })
+            .collect();
+        if diffs.is_empty() && !e.missing && e.linked {
+            p.unchanged += 1;
+            continue;
+        }
+        p.updated.push(Update {
+            id: e.id,
+            row: row.row,
+            key: row.key,
+            title: row.facts.title.clone(),
+            date: row.facts.date,
+            diffs,
+            facts: row.facts,
+            returned: e.missing,
+            adopt: !e.linked,
+        });
+    }
+    for e in existing {
+        if e.linked && !e.deleted && !e.missing && !matched.contains(&e.id) {
+            p.gone.push(Gone {
+                id: e.id,
+                title: e.base.title.clone(),
+                date: e.base.date,
+            });
+        }
+    }
+    p.hash = hash(&p);
+    p
+}
+
+fn hash(p: &Plan) -> String {
+    #[derive(Serialize)]
+    struct Shape<'a> {
+        added: Vec<(&'a str, &'a Facts)>,
+        updated: Vec<(i64, &'a Facts, bool, bool)>,
+        gone: Vec<i64>,
+    }
+    let shape = Shape {
+        added: p.added.iter().map(|a| (a.key.as_str(), &a.facts)).collect(),
+        updated: p
+            .updated
+            .iter()
+            .map(|u| (u.id, &u.facts, u.returned, u.adopt))
+            .collect(),
+        gone: p.gone.iter().map(|g| g.id).collect(),
+    };
+    let json = serde_json::to_vec(&shape).expect("plain data");
+    Sha256::digest(&json).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+mod id_str {
+    use serde::Serializer;
+    pub fn serialize<S: Serializer>(v: &i64, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&v.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows(raw: &[&[&str]]) -> Vec<Vec<String>> {
+        raw.iter()
+            .map(|r| r.iter().map(|c| (*c).to_owned()).collect())
+            .collect()
+    }
+
+    /// 与真实安装表同形的样例（名字与金额是编的）。
+    fn install_sheet() -> Vec<Vec<String>> {
+        rows(&[
+            &[
+                "Date",
+                "Customer",
+                "Job description",
+                "Job description",
+                "Job duration",
+                "Note",
+                "Cost",
+                "Net Wage",
+                "Payment Status",
+            ],
+            &["", "", "Kiosk Install", "1xKiosk", "", "Example", "parking fee"],
+            &[
+                "31/07/2026",
+                "Noodle Bar 面馆",
+                "Pos Installation",
+                "1xPos, 1xPrinter",
+                "2",
+                "",
+                "",
+                "",
+                "$80.00",
+            ],
+            &[
+                "05/08/2026",
+                "Cafe One",
+                "Printer Repair",
+                "1xPrinter",
+                "1",
+                "Gas",
+                "25.5",
+                "25.5",
+                "$30.00",
+            ],
+            &[
+                "05/08/2026",
+                "Cafe  One",
+                "printer repair",
+                "1xPrinter",
+                "1",
+                "Gas",
+                "3",
+                "3",
+                "",
+            ],
+            &["", "", "", "", "", "", "", "$28.50", "$110.00"],
+            &[],
+            &["", "Head Office", "Testing and Sorting", "", "12", "", "", "", "360"],
+            &[
+                "2/11/2026",
+                "Cafe Two",
+                "Pos Replacement",
+                "1xPos",
+                "1",
+                "Gas",
+                "$1,019.60",
+                "",
+                "30",
+            ],
+            &["32/11/2026", "Bad Date", "Pos Replacement", "1xPos", "1"],
+            &["3/11/2026", "Bad Money", "Pos Replacement", "1xPos", "1", "", "12,34"],
+        ])
+    }
+
+    fn install_mapping() -> Mapping {
+        let mut m = Mapping::guess(&install_sheet());
+        // 表头名不副实：“Net Wage” 其实是费用的副本，工资在 “Payment Status”
+        m.columns.insert("pay".into(), vec![8]);
+        m.columns.insert("expense".into(), vec![6]);
+        m.checked().unwrap()
+    }
+
+    #[test]
+    fn guesses_a_starting_mapping() {
+        let m = Mapping::guess(&install_sheet());
+        assert_eq!(m.header_row, 1);
+        assert_eq!(m.date_format, "dmy");
+        assert_eq!(m.columns["date"], vec![0]);
+        assert_eq!(m.columns["title"], vec![1]);
+        assert_eq!(m.columns["job"], vec![2]);
+        assert_eq!(m.columns["detail"], vec![3]);
+        assert_eq!(m.columns["duration"], vec![4]);
+        assert_eq!(m.columns["expense_note"], vec![5]);
+    }
+
+    #[test]
+    fn parses_a_real_shaped_install_sheet() {
+        let (parsed, problems) = parse(&install_sheet(), &install_mapping());
+        assert_eq!(parsed.len(), 4);
+        let first = &parsed[0];
+        assert_eq!(first.key, "2026-07-31|noodle bar 面馆|pos installation|1");
+        assert_eq!(
+            (first.facts.minutes, first.facts.pay, first.facts.expense),
+            (120, Some(8_000), None)
+        );
+        // 同一天同一客户同一类型：第二次出现
+        assert_eq!(parsed[2].key, "2026-08-05|cafe one|printer repair|2");
+        assert_eq!(
+            (parsed[2].facts.pay, parsed[2].facts.expense_note.as_str()),
+            (None, "Gas")
+        );
+        assert_eq!(parsed[3].facts.expense, Some(101_960));
+        // 示例行、小计行、空行静默跳过；有标题没日期的、日期金额看不懂的都报告
+        let labels: Vec<_> = problems.iter().map(|p| (p.row, p.label.as_str())).collect();
+        assert_eq!(labels, [(8, "Head Office"), (10, "Bad Date"), (11, "Bad Money")]);
+    }
+
+    #[test]
+    fn a_broken_cell_does_not_shift_later_keys() {
+        let m = Mapping {
+            header_row: 0,
+            date_format: "iso".into(),
+            hours: true,
+            columns: [("date", 0), ("title", 1), ("job", 2), ("pay", 3)]
+                .into_iter()
+                .map(|(t, c)| (t.to_owned(), vec![c]))
+                .collect(),
+        };
+        let sheet = rows(&[
+            &["2026-03-02", "A", "Repair", "oops"],
+            &["2026-03-02", "A", "Repair", "10"],
+        ]);
+        let (parsed, problems) = parse(&sheet, &m);
+        assert_eq!(problems.len(), 1);
+        assert_eq!(parsed[0].key, "2026-03-02|a|repair|2", "第一行仍占着 |1");
+    }
+
+    #[test]
+    fn multi_column_targets_join_and_sum() {
+        // 扫街表的形状：第一行是说明，停车费与油费相加，时间段与店数连成明细
+        let sheet = rows(&[
+            &[
+                "Flyer numbers 1-100",
+                "",
+                "",
+                "",
+                "km",
+                "",
+                "",
+                "hours",
+                "Parking",
+                "Payment",
+                "Gas",
+            ],
+            &[
+                "19/08/2026",
+                "3:00 PM-5:00 PM",
+                "Main Rd",
+                "13 Stores",
+                "14 km",
+                "",
+                "",
+                "2",
+                "8",
+                "47.9",
+                "11.9",
+            ],
+            &["", "", "", "", "", "", "", "", "", "0"],
+            &[
+                "12/03/2026",
+                "3:00 PM-6:00 PM",
+                "Village",
+                "25 Stores",
+                "33 km",
+                "",
+                "",
+                "3",
+                "",
+                "",
+                "28.05",
+            ],
+        ]);
+        let mut m = Mapping::default();
+        for (k, v) in [
+            ("date", vec![0]),
+            ("title", vec![2]),
+            ("detail", vec![1, 3, 4]),
+            ("duration", vec![7]),
+            ("pay", vec![9]),
+            ("expense", vec![8, 10]),
+        ] {
+            m.columns.insert(k.into(), v);
+        }
+        let (parsed, problems) = parse(&sheet, &m.checked().unwrap());
+        assert!(problems.is_empty());
+        assert_eq!(parsed.len(), 2);
+        let f = &parsed[0].facts;
+        assert_eq!(f.detail, "3:00 PM-5:00 PM · 13 Stores · 14 km");
+        assert_eq!((f.minutes, f.pay, f.expense), (120, Some(4_790), Some(1_990)));
+        assert_eq!((parsed[1].facts.pay, parsed[1].facts.expense), (None, Some(2_805)));
+    }
+
+    #[test]
+    fn plan_finds_adds_updates_and_gone_rows() {
+        let (parsed, problems) = parse(&install_sheet(), &install_mapping());
+        let existing_of = |p: &Parsed, id: i64| Existing {
+            id,
+            key: p.key.clone(),
+            base: p.facts.clone(),
+            deleted: false,
+            missing: false,
+            linked: true,
+        };
+        let mut existing: Vec<Existing> = parsed.iter().zip(1..).map(|(p, id)| existing_of(p, id)).collect();
+        let same = plan(parsed.clone(), problems.clone(), &existing);
+        assert!(same.is_empty());
+        assert_eq!((same.unchanged, same.problems.len()), (4, 3));
+
+        // 对方补上了工资；一行被删；另有一条已不在表里的条目；一条在回收站；一条待认领的迁移条目
+        existing[2].base.pay = Some(1);
+        existing.push(Existing {
+            id: 99,
+            key: "2026-01-01|old|x|1".into(),
+            ..existing_of(&parsed[0], 99)
+        });
+        existing[1].deleted = true;
+        existing[3].linked = false;
+        let mut rows = parsed.clone();
+        rows.remove(0);
+        let p = plan(rows, vec![], &existing);
+        assert_eq!(p.added.len(), 0);
+        let ids: Vec<_> = p.updated.iter().map(|u| (u.id, u.adopt)).collect();
+        assert_eq!(ids, [(3, false), (4, true)]);
+        assert_eq!(
+            p.updated[0].diffs,
+            vec![Diff {
+                field: "pay".into(),
+                before: "1".into(),
+                after: String::new()
+            }]
+        );
+        let gone: Vec<_> = p.gone.iter().map(|g| g.id).collect();
+        assert_eq!(gone, [1, 99]);
+        assert_eq!(p.unchanged, 1, "回收站里的条目不复活");
+        // 哈希随内容变化
+        assert_ne!(p.hash, same.hash);
+        assert_eq!(p.hash, plan(parsed[1..].to_vec(), vec![], &existing).hash);
+    }
+}

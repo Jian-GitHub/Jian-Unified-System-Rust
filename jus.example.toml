@@ -69,16 +69,6 @@ origins = ["https://hephaestus.example.com"]
 # internal_url = "http://apollo-internal.jus.svc:8081"   # 本文件 internal_listen 开的端口
 # 以及 database_url、listen、max_connections = 6、可选的 [bus]（name = "hephaestus"）与 [telemetry]。见 README「Hephaestus 独立部署」。
 
-# [hephaestus.aimerhq]      # AimerHQ 导入的参与者例外；含真实名字，只写在服务器的 jus.toml 里。不配置：每单一人、参与者未知
-# owner = "Alex"                                  # 所有者在参与者名单里的名字
-# partners = ["Sam"]                              # 去下面这些客户时同去的人
-# paired_customers = ["Example Noodle Bar", "Sample Cafe"]   # 大小写与多余空白不影响匹配
-#
-# [[hephaestus.aimerhq.special_jobs]]             # 个别工作的完整参与者名单，优先于 paired_customers
-# date = "2026-08-06"
-# customer = "Demo Kiosk Shop"
-# job_type = "POS installation"
-# people = ["Sam", "Alex"]
 
 [hermes]                   # 通知邮件；不配置时信留在发件箱里
 host = "smtp.example.com"

@@ -3,14 +3,14 @@
 Jian Unified System 的 Rust 实现：一个模块化单体，每个限界上下文由一个纯内核 crate 与一个外壳 crate 组成，
 编译进同一个 `jus-server` 二进制。上下文之间直接调用 Rust 函数，不走网络；HTTP 是唯一对外的门。
 
-上下文：**Apollo**（身份与认证）、**Hephaestus**（收入记录）、**JQuantum**（量子电路模拟）、**Hermes**（通知邮件），
+上下文：**Apollo**（身份与认证）、**Hephaestus**（收入记录）、**JQuantum**（量子电路模拟）、**Hermes**（通信基座与通知邮件），
 从 Go 版重写而来。没有 gRPC：唯一的远端调用者是浏览器和 JQuantum 的 Python 客户端，它们都走 HTTP。
 
 ## 布局
 
 ```
 Cargo.toml          workspace：统一 lints 与依赖版本
-jus-kernel/         跨上下文的最小共享：AccountId、Timestamp（一个文件）
+jus-kernel/         跨上下文的最小共享：AccountId、Timestamp（一个文件；纯，与 *-core 同受 CI 纯度检查）
 jus-server/         组合根：读配置、装配所有上下文、启动
   telemetry.rs      可观测性：JSON 日志、OTLP 追踪、Prometheus 指标、活动审计
 apollo-core/        Apollo 纯内核：无 async、无 I/O、无 unsafe
@@ -25,7 +25,7 @@ apollo/             Apollo 外壳：每个功能一个文件，用例与路由�
   oauth.rs          GitHub / Google 登录与绑定、一次性 handoff 码
   grant.rs          子系统令牌、JWKS、在线校验
   sso.rs            浏览器 SSO（授权码 + PKCE）、Google Sheets 代理
-  http.rs store.rs crypto.rs   共用：错误与信封、Postgres、密码学
+  http.rs store.rs crypto.rs   共用：登录态提取、Postgres、密码学
 hephaestus-core/    Hephaestus 纯内核：收入记录、AimerHQ 工资规则、导入预览、报表
   record.rs         记录、覆盖层、汇总、周期、CSV 导出
   import.rs         表格映射、预览与提交计划
@@ -38,7 +38,11 @@ jquantum-core/      JQuantum 纯内核：电路结构校验、QuEST C++ 生成�
 jquantum/           JQuantum 外壳
   lib.rs            提交、取结果、集群信息（Python 客户端的接口）
   worker.rs         计算节点：心跳、取作业、mpicxx 编译、mpirun 执行
-hermes/             通知邮件：事务内写发件箱，后台经 SMTP 投递（一个文件）
+hermes/             通信基座：每个服务都链接它；不依赖任何业务上下文（CI 检查）
+  db.rs             连接池（超时、application_name）与回滚安全的启动迁移
+  http.rs           HTTP 外壳：错误与信封、请求体、活动审计、客户端 IP、恒定时间比较
+  bus.rs            NATS JetStream 连接与发布（Nats-Msg-Id 去重）、各服务的事件发件箱与转发循环
+  mail.rs           通知邮件：事务内写发件箱，后台经 SMTP 投递；收件人由组合根注入
 jus-etl/            一次性迁移 Go 版 MySQL → PostgreSQL（默认演练并回滚，打印报告）
   apollo.rs         账户重放成凭证事件、Passkey 格式转换、联系方式加密
 migrations/         PostgreSQL 迁移（每个上下文一个 schema）

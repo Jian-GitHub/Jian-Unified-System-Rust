@@ -6,7 +6,7 @@
 //! - **指标**：Prometheus 格式，在单独的内部端口（默认 9464）暴露，不经过网关，不对外。
 //!
 //! 业务活动有两个来源，汇到同一条时间序列 `jus_activity_total{action,outcome}`：
-//! - 对外接口：路由上挂的活动名（`apollo::http::activity`）与失败种类随响应扩展带回这里，
+//! - 对外接口：路由上挂的活动名（`hermes::http::activity`）与失败种类随响应扩展带回这里，
 //!   写进那一行访问日志与追踪属性。一次请求一行日志，回答谁、做了什么、结果、耗时、链路。
 //! - 后台与领域事实（凭证事件、量子作业、邮件投递）：`target: "activity"` 的 tracing 事件，
 //!   由下面的 ActivityCounter 计数。业务代码只写一行。
@@ -14,11 +14,11 @@
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use apollo::http::{Activity, Outcome};
 use axum::extract::{MatchedPath, Request};
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use axum::middleware::Next;
 use axum::response::Response;
+use hermes::http::{Activity, Outcome};
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
 use opentelemetry::propagation::Extractor;
 use opentelemetry::trace::TracerProvider as _;
@@ -148,7 +148,7 @@ pub async fn serve_metrics(listen: SocketAddr, handle: PrometheusHandle, db: sql
             metrics::gauge!("jus_db_pool_idle").set(db.num_idle() as f64);
             metrics::gauge!("jus_uptime_seconds").set(started.elapsed().as_secs_f64());
             // 发件箱积压：最老一封未发出的信等了多久。SMTP 故障、认证失效或 Hermes 未配置时它会一直涨。
-            match hermes::backlog(&db).await {
+            match hermes::mail::backlog(&db).await {
                 Ok((pending, oldest)) => {
                     metrics::gauge!("hermes_outbox_pending").set(pending as f64);
                     metrics::gauge!("hermes_outbox_oldest_unsent_seconds").set(oldest);

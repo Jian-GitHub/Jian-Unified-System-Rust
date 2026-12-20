@@ -20,9 +20,10 @@ use sqlx::postgres::PgRow;
 
 use crate::Apollo;
 use crate::account::date_json;
-use crate::http::{AppError, AppResult, Body, Data, Session, activity, done};
+use crate::http::{Session, invalid};
 use crate::passkey::PageReq;
 use crate::store::{self, from_time, to_time};
+use hermes::http::{AppError, AppResult, Body, Data, activity, done};
 
 pub fn routes() -> Router<Arc<Apollo>> {
     Router::new()
@@ -63,7 +64,7 @@ async fn generate(
     } else {
         req.name
     };
-    let label = Label::parse(&name)?;
+    let label = Label::parse(&name).map_err(invalid)?;
     // 每一项必须是单个已知位；组合由并集得到（INV-05）。
     let scope = req
         .scope

@@ -18,7 +18,7 @@ use sqlx::{PgConnection, PgPool, Row};
 use time::OffsetDateTime;
 
 use crate::crypto::Vault;
-use crate::http::{AppError, AppResult};
+use hermes::http::{AppError, AppResult};
 
 pub fn to_time(t: Timestamp) -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp_nanos(i128::from(t.unix_millis()) * 1_000_000)

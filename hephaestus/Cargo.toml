@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 hephaestus-core.workspace = true
 apollo.workspace = true
+hermes.workspace = true
 jus-kernel.workspace = true
 tokio.workspace = true
 axum.workspace = true

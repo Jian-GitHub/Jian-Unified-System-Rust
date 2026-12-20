@@ -214,7 +214,7 @@ async fn claim_and_run(db: &PgPool, config: &Config, me: &Me) -> anyhow::Result<
         owner: owner(&row),
     };
     if let Some(account) = job.owner {
-        hermes::enqueue(
+        hermes::mail::enqueue(
             &mut tx,
             account,
             "JQuantum Job is Processing",
@@ -359,7 +359,7 @@ async fn finish(db: &PgPool, job: &Job, outcome: Outcome) -> sqlx::Result<()> {
             .into_iter()
             .filter(|p| !p.is_empty())
             .collect();
-        hermes::enqueue(&mut tx, account, subject, &paragraphs).await?;
+        hermes::mail::enqueue(&mut tx, account, subject, &paragraphs).await?;
     }
     tx.commit().await
 }

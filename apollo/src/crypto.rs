@@ -52,11 +52,6 @@ pub fn pkce_challenge(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
 }
 
-/// 恒定时间比较，用于客户端密钥、CSRF 与 PKCE。
-pub fn same(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
 fn decode_key(raw: &str, what: &'static str) -> Result<Vec<u8>, KeyError> {
     STANDARD.decode(raw.trim()).map_err(|_| KeyError(what))
 }

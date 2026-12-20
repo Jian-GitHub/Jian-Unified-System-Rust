@@ -21,10 +21,12 @@ use time::format_description::well_known::Rfc3339;
 use url::Url;
 
 use crate::Apollo;
-use crate::crypto::{pkce_challenge, random_token, same, sha256_hex};
-use crate::http::{AppError, AppResult, Body, Data, Session, activity, done};
+use crate::crypto::{pkce_challenge, random_token, sha256_hex};
+use crate::http::{Session, invalid};
 use crate::oauth::authorize_url;
 use crate::store::{self, Codec, to_time};
+use hermes::http::same;
+use hermes::http::{AppError, AppResult, Body, Data, activity, done};
 
 pub fn routes() -> Router<Arc<Apollo>> {
     Router::new()
@@ -190,7 +192,13 @@ pub async fn exchange(
         return Err(AppError::Credentials);
     }
     let scope = Scope::from_bits(c.scope).ok_or(AppError::unavailable("bad client scope"))?;
-    let (grant, _) = crate::grant::issue(apollo, a.account, Label::parse("Hephaestus browser")?, scope).await?;
+    let (grant, _) = crate::grant::issue(
+        apollo,
+        a.account,
+        Label::parse("Hephaestus browser").map_err(invalid)?,
+        scope,
+    )
+    .await?;
     let token = random_token();
     let expires = (to_time(apollo.now()) + time::Duration::hours(SESSION_HOURS)).min(to_time(grant.expires_at()));
     sqlx::query(

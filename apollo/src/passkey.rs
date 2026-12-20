@@ -24,9 +24,10 @@ use webauthn_rs::prelude::*;
 
 use crate::account::{date_json, login_data};
 use crate::crypto::random_token;
-use crate::http::{AppError, AppResult, Body, ClientIp, Data, Session, activity};
+use crate::http::{Session, invalid};
 use crate::store::{self, Codec};
 use crate::{Apollo, WebAuthnConfig};
+use hermes::http::{AppError, AppResult, Body, ClientIp, Data, activity};
 
 pub fn routes() -> Router<Arc<Apollo>> {
     Router::new()
@@ -165,7 +166,7 @@ pub fn verified(passkey: &Passkey) -> AppResult<VerifiedPasskey> {
         .and_then(|v| v["cred"]["counter"].as_u64())
         .unwrap_or(0);
     Ok(VerifiedPasskey {
-        id: CredentialId::new(passkey.cred_id().to_vec())?,
+        id: CredentialId::new(passkey.cred_id().to_vec()).map_err(invalid)?,
         material: PasskeyMaterial(serialize(passkey)),
         sign_count: SignCount::new(counter as u32),
     })
@@ -194,7 +195,7 @@ async fn registration_start(
         .into_iter()
         .find(|s| !s.trim().is_empty())
         .map_or("Passkey", |s| s);
-    let label = Label::parse(name)?;
+    let label = Label::parse(name).map_err(invalid)?;
     let account = store::next_account_id(&apollo.db).await?;
     let (options, state) = apollo
         .webauthn
@@ -242,7 +243,7 @@ async fn registration_finish(
     let language = if req.language.is_empty() {
         payload.language
     } else {
-        apollo_core::values::Language::parse(&req.language)?
+        apollo_core::values::Language::parse(&req.language).map_err(invalid)?
     };
 
     let profile = apollo_core::account::Account::open(account, payload.region, language);
@@ -306,7 +307,7 @@ async fn login_finish(State(apollo): State<Arc<Apollo>>, Body(req): Body<LoginFi
     if handle_owner(handle) != Some(account.get()) {
         return Err(AppError::Credentials);
     }
-    let key = CredentialId::new(raw_id)?;
+    let key = CredentialId::new(raw_id).map_err(invalid)?;
     let mut conn = apollo.db.acquire().await?;
     let credentials = store::load_credentials(&mut conn, account).await?.state;
     drop(conn);
@@ -342,7 +343,7 @@ async fn bind_start(
     s: Session,
     Body(req): Body<BindStartReq>,
 ) -> AppResult<Data<Value>> {
-    let label = Label::parse(&req.name)?;
+    let label = Label::parse(&req.name).map_err(invalid)?;
     let mut conn = apollo.db.acquire().await?;
     let credentials = store::load_credentials(&mut conn, s.account).await?.state;
     let exclude: Vec<CredentialID> = credentials
@@ -397,7 +398,7 @@ async fn bind_finish(
     let name = if req.name.trim().is_empty() {
         payload.name
     } else {
-        Label::parse(&req.name)?
+        Label::parse(&req.name).map_err(invalid)?
     };
     let verified = verified(&passkey)?;
     let id = URL_SAFE_NO_PAD.encode(verified.id.as_bytes());
@@ -456,7 +457,7 @@ struct RemoveReq {
 }
 
 async fn remove(State(apollo): State<Arc<Apollo>>, s: Session, Body(req): Body<RemoveReq>) -> AppResult<Data<Value>> {
-    let key = CredentialId::new(URL_SAFE_NO_PAD.decode(&req.id).map_err(|_| AppError::Invalid)?)?;
+    let key = CredentialId::new(URL_SAFE_NO_PAD.decode(&req.id).map_err(|_| AppError::Invalid)?).map_err(invalid)?;
     let sign_out = req.sign_out_everywhere;
     apollo
         .execute(s.account, |_| {

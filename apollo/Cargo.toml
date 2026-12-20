@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 apollo-core.workspace = true
 jus-kernel.workspace = true
+hermes.workspace = true
 tokio.workspace = true
 axum.workspace = true
 sqlx.workspace = true

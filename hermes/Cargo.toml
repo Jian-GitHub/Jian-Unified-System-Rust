@@ -1,6 +1,6 @@
 [package]
 name = "hermes"
-description = "Hermes：通知邮件的发件箱与 SMTP 投递"
+description = "Hermes：通信基座（数据库、HTTP 外壳、消息总线与事件发件箱）与通知邮件"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,11 +10,14 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-apollo.workspace = true
 jus-kernel.workspace = true
 tokio.workspace = true
+axum.workspace = true
 sqlx.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+time.workspace = true
 tracing.workspace = true
+metrics.workspace = true
 lettre.workspace = true
+async-nats.workspace = true

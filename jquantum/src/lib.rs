@@ -15,7 +15,6 @@ use std::io::Read;
 use std::sync::Arc;
 
 use apollo::Apollo;
-use apollo::http::{AppError, activity};
 use apollo_core::values::Scope;
 use axum::extract::{DefaultBodyLimit, Multipart, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -23,6 +22,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use base64::Engine;
+use hermes::http::{AppError, activity};
 use jquantum_core::{Capacity, Circuit, JobState, Node};
 use jus_kernel::AccountId;
 use serde::Deserialize;
@@ -75,7 +75,7 @@ impl JQuantum {
                 AppError::Forbidden => JError(StatusCode::FORBIDDEN, "token lacks JQuantum permission".into()),
                 _ => JError(StatusCode::UNAUTHORIZED, "invalid token".into()),
             })?;
-        apollo::http::record_user(account);
+        hermes::http::record_user(account);
         Ok(account)
     }
 }

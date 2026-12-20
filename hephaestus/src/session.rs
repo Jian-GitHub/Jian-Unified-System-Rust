@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use apollo::http::{AppError, ClientIp, activity};
 use axum::Router;
 use axum::extract::{FromRequestParts, Request, State};
 use axum::http::request::Parts;
@@ -14,9 +13,11 @@ use axum::routing::{delete, get};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hephaestus_core::Error;
+use hermes::http::{AppError, ClientIp, activity};
 use jus_kernel::AccountId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::{HError, HResult, Hephaestus, Out, Params, random_hex};
 
@@ -88,13 +89,13 @@ impl FromRequestParts<Arc<Hephaestus>> for Ctx {
             return Err(Error::new("UNAUTHENTICATED", "Apollo login required").into());
         }
         let view = apollo::sso::introspect(&h.apollo, &h.config.client_id, &token).await?;
-        if unsafe_method && !apollo::crypto::same(csrf.as_bytes(), view.csrf_token.as_bytes()) {
+        if unsafe_method && !hermes::http::same(csrf.as_bytes(), view.csrf_token.as_bytes()) {
             return Err(Error::new("FORBIDDEN", "invalid CSRF token").into());
         }
         let owner = view
             .account
             .ok_or_else(|| Error::new("UNAUTHENTICATED", "Apollo login required"))?;
-        apollo::http::record_user(owner);
+        hermes::http::record_user(owner);
         Ok(Self {
             owner,
             display_name: view.display_name,
@@ -182,7 +183,8 @@ async fn auth_start(State(h): State<Arc<Hephaestus>>, ip: ClientIp, Params(q): P
         .append_pair("client_id", &h.config.client_id)
         .append_pair("redirect_uri", &format!("{}/api/v1/auth/callback", h.config.public_url))
         .append_pair("state", &p.state)
-        .append_pair("code_challenge", &apollo::crypto::pkce_challenge(&p.verifier))
+        // PKCE S256（RFC 7636）：BASE64URL(SHA256(verifier))。
+        .append_pair("code_challenge", &URL_SAFE_NO_PAD.encode(Sha256::digest(&p.verifier)))
         .append_pair("code_challenge_method", "S256");
     let mut res = Redirect::to(url.as_str()).into_response();
     *res.status_mut() = StatusCode::FOUND;
@@ -231,7 +233,7 @@ async fn auth_callback(
         .and_then(|raw| URL_SAFE_NO_PAD.decode(raw).ok())
         .and_then(|b| serde_json::from_slice::<Pending>(&b).ok())
         .filter(|p| p.expires > unix_now() && !q.state.is_empty())
-        .filter(|p| apollo::crypto::same(p.state.as_bytes(), q.state.as_bytes()));
+        .filter(|p| hermes::http::same(p.state.as_bytes(), q.state.as_bytes()));
     let Some(p) = pending else {
         return fail("invalid_callback");
     };

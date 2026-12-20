@@ -18,8 +18,9 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::Apollo;
-use crate::http::{AppError, AppResult, Body, ClientIp, Data, Session, activity, done};
+use crate::http::{Session, invalid};
 use crate::store::{self, date_of, region_str};
+use hermes::http::{AppError, AppResult, Body, ClientIp, Data, activity, done};
 
 pub fn routes() -> Router<Arc<Apollo>> {
     Router::new()
@@ -99,7 +100,7 @@ impl Apollo {
         } else {
             raw
         };
-        Ok(Language::parse(raw)?)
+        Language::parse(raw).map_err(invalid)
     }
 }
 
@@ -121,8 +122,8 @@ async fn register(State(apollo): State<Arc<Apollo>>, ip: ClientIp, Body(req): Bo
         return Err(AppError::Invalid);
     }
     crate::oauth::verify_turnstile(&apollo, &req.cloudflare_token, ip.0, "register").await?;
-    let email = Email::parse(&req.email)?;
-    let password = Password::parse(req.password)?;
+    let email = Email::parse(&req.email).map_err(invalid)?;
+    let password = Password::parse(req.password).map_err(invalid)?;
     let language = apollo.language_or_default(&req.language)?;
     let region = apollo.region(&ip);
     let hash = apollo.passwords.hash(&password);
@@ -331,13 +332,13 @@ async fn update_name(
     Body(req): Body<UpdateNameReq>,
 ) -> AppResult<Data<Value>> {
     let name = PersonName {
-        given: NamePart::parse(&req.given_name)?,
+        given: NamePart::parse(&req.given_name).map_err(invalid)?,
         middle: if req.middle_name.is_empty() {
             None
         } else {
-            Some(NamePart::parse(&req.middle_name)?)
+            Some(NamePart::parse(&req.middle_name).map_err(invalid)?)
         },
-        family: NamePart::parse(&req.family_name)?,
+        family: NamePart::parse(&req.family_name).map_err(invalid)?,
     };
     sqlx::query("UPDATE apollo.account SET given_name = $2, middle_name = $3, family_name = $4 WHERE id = $1")
         .bind(s.account.get() as i64)
@@ -362,7 +363,7 @@ async fn update_birthday(
     Body(req): Body<BirthdayReq>,
 ) -> AppResult<Data<Value>> {
     let part = |v: i64| u16::try_from(v).map_err(|_| AppError::Invalid);
-    let date = CalendarDate::new(part(req.year)?, part(req.month)? as u8, part(req.day)? as u8)?;
+    let date = CalendarDate::new(part(req.year)?, part(req.month)? as u8, part(req.day)? as u8).map_err(invalid)?;
     let date = date_of(Birthday::Known(date)).ok_or(AppError::Invalid)?;
     if date > OffsetDateTime::now_utc().date() {
         return Err(AppError::Invalid);
@@ -385,7 +386,7 @@ async fn update_language(
     s: Session,
     Body(req): Body<LanguageReq>,
 ) -> AppResult<Data<Value>> {
-    let language = Language::parse(&req.language)?;
+    let language = Language::parse(&req.language).map_err(invalid)?;
     sqlx::query("UPDATE apollo.account SET language = $2 WHERE id = $1")
         .bind(s.account.get() as i64)
         .bind(language.as_str())
@@ -411,8 +412,8 @@ async fn add_contact(
     Body(req): Body<AddContactReq>,
 ) -> AppResult<Data<Value>> {
     let value = match req.kind {
-        1 if req.phone_region.is_empty() => ContactValue::Email(Email::parse(&req.value)?),
-        2 => ContactValue::Phone(Phone::parse(&req.value, &req.phone_region)?),
+        1 if req.phone_region.is_empty() => ContactValue::Email(Email::parse(&req.value).map_err(invalid)?),
+        2 => ContactValue::Phone(Phone::parse(&req.value, &req.phone_region).map_err(invalid)?),
         _ => return Err(AppError::Invalid),
     };
     let mut tx = apollo.db.begin().await?;
@@ -489,7 +490,7 @@ async fn change_notification_email(
     s: Session,
     Body(req): Body<EmailReq>,
 ) -> AppResult<Data<Value>> {
-    let email = Email::parse(&req.email)?;
+    let email = Email::parse(&req.email).map_err(invalid)?;
     set_notification(&apollo, s.account, Some(apollo.vault.seal_email(&email))).await
 }
 
@@ -560,7 +561,9 @@ async fn change_password(
     if req.new_password != req.confirm_new_password || req.new_password == req.current_password {
         return Err(AppError::Invalid);
     }
-    let new = apollo.passwords.hash(&Password::parse(req.new_password)?);
+    let new = apollo
+        .passwords
+        .hash(&Password::parse(req.new_password).map_err(invalid)?);
     let sign_out = req.sign_out_everywhere;
     apollo
         .execute(s.account, |state| {

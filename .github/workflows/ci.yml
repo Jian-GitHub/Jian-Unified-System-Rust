@@ -77,11 +77,19 @@ jobs:
           echo "jquantum-core depends on: $deps"
           [ "$deps" = "serde serde_json " ] || { echo "::error::jquantum-core dependencies changed"; exit 1; }
 
-      # spec/apollo.md「内核纯度规则」第 2 条：无 async、无 I/O、不读时钟。所有 *-core 同样适用。
+      # Hermes 是各服务共用的通信基座，只能被依赖，不能反过来依赖任何业务上下文（否则拆分后每个服务都会连带编进别人）。
+      - name: hermes depends on no business context
+        run: |
+          deps=$(cargo tree -p hermes -e normal --prefix none --locked | awk '{print $1}' | sort -u)
+          if bad=$(echo "$deps" | grep -xE 'apollo(-core)?|hephaestus(-core)?|jquantum(-core)?'); then
+            echo "::error::hermes must not depend on business contexts, found: $bad"; exit 1
+          fi
+
+      # spec/apollo.md「内核纯度规则」第 2 条：无 async、无 I/O、不读时钟。所有 *-core 与 jus-kernel 同样适用。
       - name: kernel purity
         run: |
           # 注释行（// 与 //!）不算。
-          if grep -rnE '\basync\b|\bunsafe\b|std::(fs|net|process|thread)|SystemTime|Instant' apollo-core/src hephaestus-core/src jquantum-core/src \
+          if grep -rnE '\basync\b|\bunsafe\b|std::(fs|net|process|thread)|SystemTime|Instant' jus-kernel/src apollo-core/src hephaestus-core/src jquantum-core/src \
             | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//'; then
             echo "::error::kernel crates must stay pure (see spec/apollo.md)"; exit 1
           fi

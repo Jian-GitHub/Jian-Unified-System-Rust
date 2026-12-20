@@ -19,7 +19,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use apollo::Apollo;
-use apollo::http::AppError;
 use axum::extract::{FromRequestParts, Query, Request};
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode, header};
@@ -28,6 +27,7 @@ use axum::{Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hephaestus_core::Error;
+use hermes::http::AppError;
 use hmac::{Hmac, Mac};
 use jus_kernel::AccountId;
 use rand_core::{OsRng, RngCore};
@@ -122,7 +122,7 @@ impl Hephaestus {
     pub(crate) fn verify(&self, signed: &str) -> Option<String> {
         let (raw, sig) = signed.split_once('.')?;
         let expected = self.sign(raw);
-        apollo::crypto::same(sig.as_bytes(), expected.as_bytes()).then(|| raw.to_owned())
+        hermes::http::same(sig.as_bytes(), expected.as_bytes()).then(|| raw.to_owned())
     }
 
     pub(crate) fn cookie(&self, name: &str, value: &str, path: &str, max_age: i64) -> HeaderValue {
@@ -285,7 +285,7 @@ impl IntoResponse for HError {
         };
         let body = json!({ "code": self.0.code, "message": self.0.message, "field_errors": [] });
         let mut res = (status, Json(body)).into_response();
-        res.extensions_mut().insert(apollo::http::Outcome(outcome(self.0.code)));
+        res.extensions_mut().insert(hermes::http::Outcome(outcome(self.0.code)));
         res
     }
 }

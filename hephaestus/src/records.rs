@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use apollo::http::activity;
 use axum::Router;
 use axum::extract::{Path, State};
 use axum::http::header;
@@ -14,6 +13,7 @@ use hephaestus_core::record::{
     Change, Data, Filter, Period, Record, Summary, check_reason, export_csv, periods, total,
 };
 use hephaestus_core::{Error, check_version, parse_id};
+use hermes::http::activity;
 use jus_kernel::AccountId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

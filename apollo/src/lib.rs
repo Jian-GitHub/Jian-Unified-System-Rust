@@ -2,7 +2,7 @@
 //!
 //! 每个功能一个文件，用例与路由写在一起，从上到下一次读完：
 //! `account`（注册、登录、资料）、`passkey`、`oauth`、`grant`（子系统令牌）、`sso`（浏览器 SSO 与 Sheets）。
-//! 共用的部分：`http`（错误与信封）、`store`（事件流、资料、握手）、`crypto`。
+//! 共用的部分：`http`（登录态；错误与信封在 `hermes::http`）、`store`（事件流、资料、握手）、`crypto`。
 //!
 //! 同一进程里的其他上下文（Hephaestus、JQuantum）直接调用 [`Apollo`] 的公开方法，不走网络。
 
@@ -28,7 +28,8 @@ use sqlx::PgPool;
 pub use apollo_core as core;
 
 use crate::crypto::{Passwords, Tokens, Vault};
-use crate::http::{AppError, AppResult, Data, Session};
+use crate::http::{Session, credential};
+use hermes::http::{AppError, AppResult, Data};
 use serde_json::{Value, json};
 
 /// Apollo 的全部配置，来自 jus.toml 的 `[apollo]` 段。密钥一律 Base64。
@@ -146,7 +147,7 @@ impl Apollo {
             .ok_or(AppError::Credentials)?;
         match store::auth_version(&self.db, account).await? {
             Some(current) if current == version.get() => {
-                http::record_user(account);
+                hermes::http::record_user(account);
                 Ok(Session {
                     account,
                     auth_version: version,
@@ -166,7 +167,7 @@ impl Apollo {
         let version = store::auth_version(&self.db, account)
             .await?
             .ok_or(AppError::Credentials)?;
-        http::record_user(account);
+        hermes::http::record_user(account);
         Ok(self
             .tokens
             .issue_account(account, AuthVersion::new(version), self.now()))
@@ -178,7 +179,7 @@ impl Apollo {
         if signed_out {
             Ok(Data(json!({ "ok": true, "token": self.issue(account).await? })))
         } else {
-            Ok(http::done())
+            Ok(hermes::http::done())
         }
     }
 
@@ -193,7 +194,7 @@ impl Apollo {
         for attempt in 0..2 {
             let mut tx = self.db.begin().await?;
             let loaded = store::load_credentials(&mut tx, account).await?;
-            let event = decide(&loaded.state, make(&loaded.state)?)?;
+            let event = decide(&loaded.state, make(&loaded.state)?).map_err(credential)?;
             let after = evolve(loaded.state, &event);
             match store::append(&mut tx, account, loaded.seq, &after, &event, self.now()).await {
                 Ok(_) => {
@@ -215,7 +216,7 @@ impl Apollo {
         account: AccountId,
         cmd: CredentialCommand,
     ) -> AppResult<()> {
-        let event = decide(&CredentialSet::default(), cmd)?;
+        let event = decide(&CredentialSet::default(), cmd).map_err(credential)?;
         let after = evolve(CredentialSet::default(), &event);
         store::append(tx, account, 0, &after, &event, self.now()).await?;
         Ok(())

@@ -19,6 +19,7 @@ jquantum-core = { path = "jquantum-core" }
 jquantum = { path = "jquantum" }
 hermes = { path = "hermes" }
 lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "tokio1-rustls", "aws-lc-rs", "webpki-roots", "hostname", "pool"] }
+async-nats = { version = "0.53", default-features = false, features = ["jetstream", "nkeys", "aws-lc-rs"] }
 thiserror = "2"
 zeroize = "1"
 proptest = "1"

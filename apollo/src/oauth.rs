@@ -29,9 +29,11 @@ use url::Url;
 
 use crate::Apollo;
 use crate::account::login_data;
-use crate::crypto::{pkce_challenge, random_token, same};
-use crate::http::{AppError, AppResult, Body, ClientIp, Data, Session, activity};
+use crate::crypto::{pkce_challenge, random_token};
+use crate::http::{Session, invalid};
 use crate::store::{self, Codec};
+use hermes::http::same;
+use hermes::http::{AppError, AppResult, Body, ClientIp, Data, activity};
 
 pub fn routes() -> Router<Arc<Apollo>> {
     Router::new()
@@ -320,7 +322,7 @@ fn cookie(state: &str, value: &str, max_age: i64) -> String {
 }
 
 async fn start(apollo: &Apollo, provider: &str, intent: OAuthIntent) -> AppResult<Response> {
-    let provider = Provider::parse(provider)?;
+    let provider = Provider::parse(provider).map_err(invalid)?;
     let c = apollo.provider(provider)?;
     let (auth_url, _, _, scope) = endpoints(provider);
     let id = new_id();
@@ -429,7 +431,7 @@ async fn callback(
 }
 
 async fn finish(apollo: &Apollo, provider: &str, q: &CallbackQuery, headers: &HeaderMap) -> AppResult<String> {
-    let provider = Provider::parse(provider)?;
+    let provider = Provider::parse(provider).map_err(invalid)?;
     let cookie_name = format!("apollo_oauth_{}", q.state);
     let presented = headers
         .get_all("cookie")
@@ -568,7 +570,7 @@ async fn remove(State(apollo): State<Arc<Apollo>>, s: Session, Body(req): Body<R
         .fetch_optional(&apollo.db)
         .await?
         .ok_or(AppError::NotFound)?;
-    let provider = Provider::parse(&provider)?;
+    let provider = Provider::parse(&provider).map_err(invalid)?;
     let sign_out = req.sign_out_everywhere;
     apollo
         .execute(s.account, |_| {

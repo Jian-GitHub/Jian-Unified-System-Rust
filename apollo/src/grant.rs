@@ -297,6 +297,16 @@ pub async fn republish_revocations(apollo: &Apollo) -> AppResult<usize> {
     Ok(n)
 }
 
+/// 接上总线（独立的 `apollo` 启动时）：先把现存的吊销全量补发进发件箱，再起 apollo 发件箱的转发循环。
+/// 补发失败只告警，转发照常，下次启动再补。与单体（jus-server）的转发并存无害：租约 + 消息 id 去重，KV 只留最新值。
+pub async fn start_relay(apollo: &Apollo, bus: hermes::bus::Bus) -> tokio::task::JoinHandle<()> {
+    match republish_revocations(apollo).await {
+        Ok(n) => tracing::info!(entries = n, "revocations republished"),
+        Err(e) => tracing::warn!(error = ?e, "republishing revocations failed"),
+    }
+    EVENTS.spawn(apollo.db.clone(), bus)
+}
+
 async fn jwks(State(apollo): State<Arc<Apollo>>) -> Json<Value> {
     Json(apollo.tokens.jwks())
 }
@@ -458,6 +468,30 @@ mod tests {
 
         // 补发：两个版本前进前就已失效的授权与当前认证版本。
         assert!(republish_revocations(&apollo).await.unwrap() >= 4);
+        // 独立的 apollo 启动时（start_relay）：KV 里丢了的条目由补发 + 转发循环重新写回。
+        if let Some((bus, js)) = &nats {
+            let bumped = Update::AuthVersion {
+                account: account.get(),
+                version: 1,
+            };
+            let subject = bumped.subject();
+            let (bucket, key) = jus_contracts::kv_target(&subject).unwrap();
+            let kv = js.get_key_value(bucket).await.unwrap();
+            kv.purge(key).await.unwrap();
+            assert!(kv.get(key).await.unwrap().is_none());
+            let relay = start_relay(&apollo, bus.clone()).await;
+            let mut back = None;
+            for _ in 0..100 {
+                back = kv.get(key).await.unwrap();
+                if back.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            relay.abort();
+            let back = back.expect("start_relay republished the auth version");
+            assert_eq!(Update::from_entry(bucket, key, &back).unwrap(), bumped);
+        }
         sqlx::query("DELETE FROM apollo.event_outbox WHERE published_at IS NULL")
             .execute(&db)
             .await

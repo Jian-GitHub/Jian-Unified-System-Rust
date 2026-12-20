@@ -1,6 +1,6 @@
 [package]
 name = "apollo"
-description = "Apollo 的外壳：用例、HTTP、Postgres 与密码学适配"
+description = "Apollo 的外壳：用例、HTTP、Postgres 与密码学适配（库，以及独立服务 apollo）"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,13 +9,21 @@ publish.workspace = true
 [lints]
 workspace = true
 
+# 独立服务：公开接口 + 集群内部接口（internal_listen），不承载 Hermes 管理端、发信、JQuantum 与 Hephaestus
+# （CI 检查 apollo 不依赖 hermes-svc、jquantum、hephaestus）。
+[[bin]]
+name = "apollo"
+path = "src/main.rs"
+
 [dependencies]
 apollo-core.workspace = true
 apollo-guard.workspace = true
 jus-kernel.workspace = true
 jus-contracts.workspace = true
-hermes.workspace = true
-tokio.workspace = true
+hermes = { workspace = true, features = ["telemetry"] }
+tokio = { workspace = true, features = ["sync"] }
+toml.workspace = true
+tower-http.workspace = true
 axum.workspace = true
 sqlx.workspace = true
 serde.workspace = true

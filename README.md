@@ -23,7 +23,7 @@ apollo-core/        Apollo 纯内核：无 async、无 I/O、无 unsafe
 apollo-guard/       本地验签：每个业务服务链接它；只依赖 apollo-core、jus-kernel、jus-contracts，不依赖 apollo 与 hermes（CI 检查）
   lib.rs            令牌格式、KeySet（唯一的验签路径，Apollo 自己也用）、Verifier（JWKS 拉取与缓存）
   revocations.rs    吊销快照：跟随 NATS KV、单调合并、存进服务自己的 schema
-apollo/             Apollo 外壳：每个功能一个文件，用例与路由写在一起
+apollo/             Apollo 外壳：每个功能一个文件，用例与路由写在一起；不依赖 hermes-svc、hephaestus、jquantum（CI 检查）
   account.rs        注册、登录、资料、联系方式、改密、删号
   passkey.rs        Passkey 注册、登录、绑定
   oauth.rs          GitHub / Google 登录与绑定、一次性 handoff 码
@@ -31,6 +31,7 @@ apollo/             Apollo 外壳：每个功能一个文件，用例与路由�
   sso.rs            浏览器 SSO（授权码 + PKCE）、Google Sheets 代理
   internal.rs       集群内部接口（单独端口 internal_listen）：为 Hermes 管理端封装收件人与正文，只交出密文；
                     Hephaestus 的 SSO（换码、内省、登出）与 Google Sheets 代理
+  main.rs           独立服务 apollo：--migrate-only、/healthz、/readyz、对外与内部两个端口；不承载发信与别的服务
   http.rs store.rs crypto.rs   共用：登录态提取、Postgres、密码学
 hephaestus-core/    Hephaestus 纯内核：收入记录、AimerHQ 工资规则、导入预览、报表
   record.rs         记录、覆盖层、汇总、周期、CSV 导出
@@ -65,7 +66,7 @@ jus-etl/            一次性迁移 Go 版 MySQL → PostgreSQL（默认演练�
   apollo.rs         账户重放成凭证事件、Passkey 格式转换、联系方式加密
 migrations/         PostgreSQL 迁移：每个服务一个目录、一个 schema（apollo/ hephaestus/ jquantum/ hermes/），
                     legacy/ 是拆分前的七条（冻结，只供基线与回滚）
-deploy/             镜像（jus-server、jquantum-api、hephaestus、JQuantum 计算节点、Hermes 发信端）与 k8s 清单
+deploy/             镜像（jus-server、apollo、jquantum-api、hephaestus、JQuantum 计算节点、Hermes）与 k8s 清单
 jus.example.toml    配置样例
 spec/apollo.md      Apollo 的全部不变量，一个文件写完
 ```
@@ -198,6 +199,79 @@ otlp_endpoint = "http://otel-collector.observability:4318"
 （hephaestus → apollo:8081 的两条已是 active）→ 部署 hephaestus（ServiceAccount `hephaestus`）→ 网关把 Hephaestus 的
 `/api/v1/` 路由从 jus-server 切过去。回滚就是把路由切回 jus-server：会话都在 Apollo 里，谁签发的都通用。
 
+## Apollo 独立部署
+
+Apollo 可以作为独立服务 `apollo` 部署（镜像 `deploy/apollo.Dockerfile`），单独发布、单独回滚。它只有身份与认证：
+对外接口（`listen`，网关路由到这里）与集群内部接口（`internal_listen`，Service `apollo-internal:8081`，网关到不了；
+独立部署时必填），配置了 `[bus]` 时启动先补发吊销、再转发 apollo 的事件发件箱。不承载 Hermes 管理端、不投递邮件、
+不挂 JQuantum 与 Hephaestus；照抄 jus.toml 时 `[hermes]`、`[hermes_manager]`、`[hephaestus]`、`[jquantum]`、`[worker]`
+被忽略，启动日志逐个告警。
+
+Apollo 自己不发信（没有验证码、找回密码之类的邮件）。与邮件有关的只有两处，都是“收件地址归 Apollo”：
+内部接口的封好的信（`internal::seal_mail`，独立的 Hermes 管理端经它取密文，需要 `[apollo] mail_seal_public_key`），
+以及单体组合根注入给进程内投递的 `account::notification_target`（只在 jus-server 里）。所以拆出 Apollo 不需要改
+任何发信路径，通信地图里 apollo 也不发 `mail.requested.v1`。
+
+不在启动时迁移：initContainer 先跑 `apollo --migrate-only`（apollo 是依赖链的头，不需要别的 schema）；`/readyz` 要求数据库
+可达、本二进制的 apollo 迁移都已应用。配置（`APOLLO_CONFIG`）：
+
+```toml
+database_url = "postgres://apollo:…@postgres.jus.svc:5432/jus"
+listen = "0.0.0.0:8080"
+internal_listen = "0.0.0.0:8081"                       # 必填：Hermes 管理端与 Hephaestus 只经它找 Apollo
+max_connections = 8
+cors_origins = ["https://account.example.com"]         # 与 jus.toml 相同
+[apollo]                                               # 与 jus.toml 的 [apollo] 相同（含 [apollo.keys]，同一套密钥）
+frontend_url = "https://account.example.com"
+publish_revocations = true
+mail_seal_public_key = "…"                             # 家里发信端的公钥：内部接口为管理端封信
+# … keys、webauthn、github、google、sheets、sso_clients 原样照抄
+[bus]                                                  # 可选：吊销补发与 apollo 发件箱的转发
+url = "nats://nats.jus.svc:4222"
+nkey_file = "/etc/apollo/nats.nkey"
+name = "apollo"                                        # 通信地图里的 NATS 用户 apollo（users.toml 加它的公钥）
+[telemetry]
+otlp_endpoint = "http://otel-collector.observability:4318"
+```
+
+切换顺序（每一步都能单独回滚；单体的代码不用改，只改配置、Service 与路由）：
+
+1. **发信交给独立的 Hermes 管理端。** 部署 `hermes --role=manager`（`[hermes_manager] apollo_internal_url =
+   "http://apollo-internal.jus.svc:8081"`），确认 jus.toml 的 `[apollo] mail_seal_public_key` 与发信端的公钥相同，
+   看到管理端交付、`mail.result.v1` 回报正常后，从 jus.toml 删掉 `[hermes_manager]` **和** `[hermes]` 两段：
+   只删 `[hermes_manager]` 时 jus-server 会退回直连 SMTP，变成第三条投递路径。之后 jus-server 的启动日志
+   “Hermes is not configured: notification emails stay in the outbox” 是预期的：信由管理端从同一张账本投递。
+   两个投递循环同时跑是安全的：都按 `hermes.outbox` 的租约逐封领取，每封只交付一次；代价是双倍的轮询与封装负载，
+   且两边必须用同一把发信端公钥（进程内用 `[hermes_manager] seal_public_key`，管理端经 Apollo 用
+   `mail_seal_public_key`），否则一半的信发信端打不开。jus-server 只要配置了 `[bus]` 就还跑一份控制面
+   （入账、回报、死信、心跳），与管理端共享持久消费者，每条消息只由一方处理，无害；仪表盘上
+   `hermes_mail_dead_total` 按 sum、`hermes_sender_last_seen_seconds` 按 min 看。
+   回滚：把两段加回 jus.toml、滚动重启 jus-server，再把管理端缩到 0。
+2. **Apollo 独立运行，流量切过去。** 用户 `apollo` 的 NKey 加进 users.toml、`hermes render` 重新生成 NATS 配置
+   （热加载）；部署 apollo（ServiceAccount `apollo`，`[apollo.keys]` 与 jus.toml 完全相同，同一个数据库）。
+   两边同时在线是安全的：令牌、会话与 Cookie 由同一套密钥签发、状态全在数据库里，谁签发的另一边都认；
+   发件箱转发并存无害（租约 + 消息 id 去重），吊销补发重复无害（KV 只留最新值）。apollo 就绪后：
+   网关的 Apollo 路由（harmoniacore 的 `apollo-api-vs`）目的地从 `jus-server.jus.svc:8080` 改成 `apollo.jus.svc:8080`；
+   Service `apollo-internal` 的选择器从 `app: jus-server` 改成 `app: apollo`（Hephaestus、管理端随之改连 apollo；
+   apollo 的容器端口要与 jus-server 同名：8080 叫 `http`、8081 叫 `http-internal`，Service 按名字找 targetPort）；
+   jquantum-api 的 `jwks_url` 所指的 Service 同样指向 apollo。
+   回滚：路由与两个选择器改回 jus-server，jus-server 一直在跑、状态都在数据库里，不需要任何人重新登录。
+3. **单体缩到 0。** 确认没有流量再到 jus-server：`sum(rate(jus_http_requests_total{app="jus-server"}[30m]))`
+   为 0（只剩探针，探针不计入），内部接口也没有请求。然后 `kubectl scale deploy/jus-server --replicas=0`，
+   Deployment、jus.toml 与镜像都留着作回滚。计算节点（`jus-server worker`）是另一个工作负载，不受影响。
+   回滚：`--replicas=1`，再按第 2 步的回滚把路由改回。运维命令 `jus-server token` 仍可用 jus-server 镜像一次性执行。
+
+Apollo 停机时其他服务的表现：
+
+| 服务 | Apollo 停了 |
+|---|---|
+| hephaestus | 已确认过的会话：读请求用缓存到 15 分钟，写请求 60 秒后 503；新登录失败 |
+| jquantum-api | 已缓存的公钥照常验签；吊销快照跟随 NATS KV，不依赖 Apollo，提交与取结果照常；只是拿不到新令牌 |
+| hermes（管理端） | 取封好的信失败（2 秒超时），信留在账本里按退避重试，72 小时内 Apollo 回来就补发；入账照常 |
+| hermes（发信端） | 无信可发，心跳照常 |
+| jus-server（第 3 步之前） | 它自己承载一份 Apollo，不受影响；第 2 步之后流量不到它 |
+| 浏览器 | 账户站的登录、注册、改密不可用；已签发的令牌在本地验签的服务里照常 |
+
 ## 代码组织原则
 
 理解或修改一个功能，最多打开两个文件：内核里一个，外壳里一个。
@@ -250,6 +324,7 @@ JUS_CONFIG=jus.toml cargo run -p jus-server
 JUS_CONFIG=jus.toml cargo run -p jus-server -- worker   # JQuantum 计算节点（需要 MPI 与 QuEST）
 JQUANTUM_CONFIG=jquantum-api.toml cargo run -p jquantum --bin jquantum-api   # JQuantum 接口作为独立服务
 HEPHAESTUS_CONFIG=hephaestus.toml cargo run -p hephaestus --bin hephaestus     # Hephaestus 作为独立服务
+APOLLO_CONFIG=apollo.toml cargo run -p apollo --bin apollo                       # Apollo 作为独立服务
 
 # 切换：先演练，读报告，再加 --commit。[apollo.keys] 的邮箱密钥必须沿用 Go 版的 ML-KEM 密钥。
 JUS_CONFIG=jus.toml cargo run -p jus-etl -- --apollo mysql://… --hephaestus mysql://… \

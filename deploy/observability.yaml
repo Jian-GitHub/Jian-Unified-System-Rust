@@ -694,6 +694,17 @@ data:
             for: 5m
             labels: { severity: critical }
             annotations: { summary: "jus-server 5xx 比例超过 5%" }
+      - name: mail
+        rules:
+          - alert: MailStuck
+            expr: max(hermes_outbox_oldest_unsent_seconds) > 1800
+            for: 5m
+            labels: { severity: critical }
+            annotations: { summary: "有邮件超过 30 分钟未发出（最老 {{ $value | humanizeDuration }}）" }
+          - alert: MailGaveUp
+            expr: sum(increase(jus_activity_total{action="hermes.email.send",outcome="gave_up"}[1h])) > 0
+            labels: { severity: critical }
+            annotations: { summary: "过去 1 小时有邮件重试耗尽、放弃投递" }
       - name: watchdog
         rules:
           # 永远触发：家里的看门狗以后据此判断告警链路本身是否活着。

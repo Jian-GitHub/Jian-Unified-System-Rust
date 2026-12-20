@@ -3,6 +3,8 @@
 # 配置与密钥放在宿主机 /harmoniacore/jus（jus.toml，权限 600，属主 10001），不进仓库。
 # 镜像按提交号打标签，发布用 `kubectl -n jus set image deploy/jus-server jus-server=<镜像>:<tag>`，
 # 回滚用 `kubectl -n jus rollout undo deploy/jus-server`。不要用 :latest。
+# 41d7da92aa5b 起启动迁移忽略未知的新版本，回滚安全；不要回滚到它之前的镜像（会因 VersionMissing 起不来）。
+# 镜像来源：CI 的 Release tarball（image-<tag>），在 JP 上 `ctr -n k8s.io images import` 导入，tarball 留在 /root/images 备份。
 # JQuantum 计算节点不在 JP 上运行，清单见 optional/jquantum-worker.yaml。
 apiVersion: v1
 kind: Namespace
@@ -37,7 +39,7 @@ spec:
       securityContext: { runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001 }
       containers:
         - name: jus-server
-          image: ikarosu/jian-unified-system-rust:c0605bfa155f
+          image: ikarosu/jian-unified-system-rust:41d7da92aa5b
           imagePullPolicy: IfNotPresent
           env:
             - { name: JUS_CONFIG, value: /etc/jus/jus.toml }

@@ -95,6 +95,9 @@ from = "noreply@example.com"
 # seal_public_key = "…"    # `hermes keygen-seal` 打印的发信端公钥（寄宿在这里时由本进程封装）
 # max_age_hours = 72
 
+# [jquantum]                # JQuantum 的令牌校验；不写就是 Apollo 在线校验（in_process）
+# auth = "shadow"          # 仍按在线校验放行，同时本地验签并比较（jquantum_auth_shadow_total）；需要 [bus]
+
 [telemetry]                # 可观测性；整节可省略：仍有 JSON 日志与本地指标端口
 otlp_endpoint = "http://otel-collector.observability:4318"   # 追踪发往 OpenTelemetry Collector；不写就不发
 # sample_ratio = 0.2       # 没有上游决定时的采样率；网关在前、Collector 做尾部采样时设为 1.0

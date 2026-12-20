@@ -184,6 +184,22 @@ fn client_ip(headers: &HeaderMap) -> Option<IpAddr> {
         .and_then(|v| v.parse().ok())
 }
 
+/// 优雅退出的信号：k8s 先发 SIGTERM 再等宽限期，收到后不再接新连接，把手上的请求做完。各服务的 `axum::serve` 共用。
+pub async fn shutdown() {
+    let term = async {
+        #[cfg(unix)]
+        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            s.recv().await;
+            return;
+        }
+        std::future::pending::<()>().await
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term => {}
+    }
+}
+
 /// 恒定时间比较，用于客户端密钥、CSRF、PKCE 与签名。
 pub fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0

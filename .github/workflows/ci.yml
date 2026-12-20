@@ -127,6 +127,15 @@ jobs:
             echo "::error::apollo-guard must not depend on services, found: $bad"; exit 1
           fi
 
+      # JQuantum 单独部署（jquantum-api）：本地验签只用 apollo-guard，不能连带编进 Apollo 服务端或别的业务服务。
+      # 单体里的在线校验由 jus-server 注入；apollo 只是 jquantum 的 dev 依赖（端到端测试）。
+      - name: jquantum depends on no other service
+        run: |
+          deps=$(cargo tree -p jquantum -e normal --prefix none --locked | awk '{print $1}' | sort -u)
+          if bad=$(echo "$deps" | grep -xE 'apollo|hephaestus(-core)?|hermes-svc'); then
+            echo "::error::jquantum must not depend on other services, found: $bad"; exit 1
+          fi
+
       # spec/apollo.md「内核纯度规则」第 2 条：无 async、无 I/O、不读时钟。所有 *-core、jus-kernel 与 jus-contracts 同样适用。
       - name: kernel purity
         run: |

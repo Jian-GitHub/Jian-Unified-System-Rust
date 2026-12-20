@@ -1,4 +1,5 @@
-//! 可观测性：一处装配，三种信号。
+//! 可观测性：一处装配，三种信号。每个服务的二进制（jus-server、jquantum-api……）用同一套，只有服务名不同。
+//! 在特性 `telemetry` 之后：家里的发信端只要日志，不必编进 OpenTelemetry 与 Prometheus。
 //!
 //! - **日志**：JSON 写到 stdout，由集群的采集器收走。每个请求一行访问日志（健康检查与指标抓取除外）。
 //! - **追踪**：配置了 `[telemetry] otlp_endpoint` 时，经 OTLP/HTTP 发往 OpenTelemetry Collector。
@@ -14,11 +15,11 @@
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+use crate::http::{Activity, Outcome};
 use axum::extract::{MatchedPath, Request};
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use axum::middleware::Next;
 use axum::response::Response;
-use hermes::http::{Activity, Outcome};
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
 use opentelemetry::propagation::Extractor;
 use opentelemetry::trace::TracerProvider as _;
@@ -83,8 +84,8 @@ fn filter() -> EnvFilter {
     EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,sqlx=warn".into())
 }
 
-/// 装好日志、追踪与指标。返回的 Guard 要活到进程结束。
-pub fn init(config: &Config) -> anyhow::Result<(Guard, PrometheusHandle)> {
+/// 装好日志、追踪与指标。`service` 是追踪里的服务名（`service.name`）。返回的 Guard 要活到进程结束。
+pub fn init(config: &Config, service: &'static str) -> anyhow::Result<(Guard, PrometheusHandle)> {
     let metrics = PrometheusBuilder::new()
         .set_buckets_for_metric(
             Matcher::Suffix("duration_seconds".into()),
@@ -101,7 +102,7 @@ pub fn init(config: &Config) -> anyhow::Result<(Guard, PrometheusHandle)> {
                 .with_timeout(Duration::from_secs(5))
                 .build()?;
             let resource = opentelemetry_sdk::Resource::builder()
-                .with_service_name("jus-server")
+                .with_service_name(service)
                 .with_attribute(opentelemetry::KeyValue::new(
                     "service.version",
                     env!("CARGO_PKG_VERSION"),
@@ -123,7 +124,7 @@ pub fn init(config: &Config) -> anyhow::Result<(Guard, PrometheusHandle)> {
 
     let otel = provider
         .as_ref()
-        .map(|p| tracing_opentelemetry::layer().with_tracer(p.tracer("jus-server")));
+        .map(|p| tracing_opentelemetry::layer().with_tracer(p.tracer(service)));
     tracing_subscriber::registry()
         .with(filter())
         .with(
@@ -138,8 +139,13 @@ pub fn init(config: &Config) -> anyhow::Result<(Guard, PrometheusHandle)> {
     Ok((Guard(provider), metrics))
 }
 
-/// 内部指标端口。
-pub async fn serve_metrics(listen: SocketAddr, handle: PrometheusHandle, db: sqlx::PgPool) -> anyhow::Result<()> {
+/// 内部指标端口。`mail_backlog`：同时采通知邮件发件箱（`hermes.mail_outbox`）的积压，只有拥有它的进程才开。
+pub async fn serve_metrics(
+    listen: SocketAddr,
+    handle: PrometheusHandle,
+    db: sqlx::PgPool,
+    mail_backlog: bool,
+) -> anyhow::Result<()> {
     // 连接池与进程的状态每 15 秒采一次。
     tokio::spawn(async move {
         let started = Instant::now();
@@ -148,12 +154,14 @@ pub async fn serve_metrics(listen: SocketAddr, handle: PrometheusHandle, db: sql
             metrics::gauge!("jus_db_pool_idle").set(db.num_idle() as f64);
             metrics::gauge!("jus_uptime_seconds").set(started.elapsed().as_secs_f64());
             // 发件箱积压：最老一封未发出的信等了多久。SMTP 故障、认证失效或 Hermes 未配置时它会一直涨。
-            match hermes::mail::backlog(&db).await {
-                Ok((pending, oldest)) => {
-                    metrics::gauge!("hermes_outbox_pending").set(pending as f64);
-                    metrics::gauge!("hermes_outbox_oldest_unsent_seconds").set(oldest);
+            if mail_backlog {
+                match crate::mail::backlog(&db).await {
+                    Ok((pending, oldest)) => {
+                        metrics::gauge!("hermes_outbox_pending").set(pending as f64);
+                        metrics::gauge!("hermes_outbox_oldest_unsent_seconds").set(oldest);
+                    }
+                    Err(e) => tracing::warn!(error = %e, "email outbox backlog unavailable"),
                 }
-                Err(e) => tracing::warn!(error = %e, "email outbox backlog unavailable"),
             }
             tokio::time::sleep(Duration::from_secs(15)).await;
         }

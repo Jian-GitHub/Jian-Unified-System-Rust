@@ -1,6 +1,6 @@
 [package]
 name = "jquantum"
-description = "JQuantum：量子电路作业的 HTTP 接口与 MPI 计算节点"
+description = "JQuantum：量子电路作业的 HTTP 接口（库，以及独立服务 jquantum-api）与 MPI 计算节点"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,11 +9,16 @@ publish.workspace = true
 [lints]
 workspace = true
 
+# 独立服务：HTTP 接口单独部署，本地验签（apollo-guard），不链接 Apollo 服务端（CI 检查 jquantum 不依赖 apollo 与 hephaestus）。
+[[bin]]
+name = "jquantum-api"
+path = "src/main.rs"
+
 [dependencies]
 jquantum-core.workspace = true
-apollo.workspace = true
 apollo-core.workspace = true
-hermes.workspace = true
+apollo-guard.workspace = true
+hermes = { workspace = true, features = ["telemetry"] }
 jus-kernel.workspace = true
 tokio = { workspace = true, features = ["process", "fs", "sync"] }
 axum.workspace = true
@@ -25,8 +30,14 @@ base64.workspace = true
 rand_core.workspace = true
 zip.workspace = true
 anyhow.workspace = true
+metrics.workspace = true
+toml.workspace = true
 
 [dev-dependencies]
+# 端到端测试用真实的 Apollo 签发令牌、提供 JWKS；正常依赖里没有它。
+apollo.workspace = true
 jus-contracts.workspace = true
+async-nats.workspace = true
+reqwest.workspace = true
 tower.workspace = true
 http-body-util.workspace = true

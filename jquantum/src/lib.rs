@@ -5,26 +5,33 @@
 //!   POST /v1/job/submit          multipart 字段 `ariadne`：内含 structure.json 与 params.json 的 zip
 //!   POST /v1/job/retrieveResult  {"jobId"} → {"code":200,"message","result": base64}
 //!   POST /v1/job/clusterInfo     → {"code":200,"message","totalCpu","totalMem","maxQubits","nodes"}
-//! 认证用 Apollo 签发的子系统令牌（JQuantum 权限），`Authorization` 头可带或不带 `Bearer `。
+//! 认证用 Apollo 签发的子系统令牌（JQuantum 权限），`Authorization` 头可带或不带 `Bearer `；
+//! 在线校验还是本地验签由组合根选定（`auth`）。
+//!
+//! 路由的敏感度（吊销快照过旧时敏感的拒绝，见 `auth`）：
+//!   submit          Sensitive  上传、排队、占用集群
+//!   retrieveResult  Read       只读调用者自己的作业
+//!   clusterInfo     Read       只读集群容量
+//!
+//! 两种运行方式：单体 `jus-server` 把路由并进自己的路由表；独立服务 `jquantum-api`（`src/main.rs`）只跑这些路由，
+//! 计算节点（`worker`）另外部署。
 //!
 //! 与 Go 版的区别：取结果时校验作业属于令牌的主人；结构在提交时就校验，坏电路不会进队列。
 
+pub mod auth;
 pub mod worker;
 
 use std::io::Read;
 use std::sync::Arc;
 
-use apollo::Apollo;
-use apollo_core::values::Scope;
 use axum::extract::{DefaultBodyLimit, Multipart, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use base64::Engine;
-use hermes::http::{AppError, activity};
+use hermes::http::activity;
 use jquantum_core::{Capacity, Circuit, JobState, Node};
-use jus_kernel::AccountId;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
@@ -35,14 +42,16 @@ const MAX_UPLOAD: usize = 32 * 1024 * 1024;
 /// 心跳超过这个时间的节点不再算进集群。
 pub(crate) const NODE_FRESH_SECS: f64 = 30.0;
 
+pub use auth::{Access, Auth};
+
 pub struct JQuantum {
     db: PgPool,
-    apollo: Arc<Apollo>,
+    auth: Auth,
 }
 
 impl JQuantum {
-    pub fn new(db: PgPool, apollo: Arc<Apollo>) -> Arc<Self> {
-        Arc::new(Self { db, apollo })
+    pub fn new(db: PgPool, auth: Auth) -> Arc<Self> {
+        Arc::new(Self { db, auth })
     }
 
     pub fn router(self: &Arc<Self>) -> Router {
@@ -58,25 +67,6 @@ impl JQuantum {
             )
             .layer(DefaultBodyLimit::max(MAX_UPLOAD + 64 * 1024))
             .with_state(self.clone())
-    }
-
-    async fn caller(&self, headers: &HeaderMap) -> Result<AccountId, JError> {
-        let raw = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .ok_or(JError(StatusCode::UNAUTHORIZED, "missing token".into()))?;
-        let token = raw.strip_prefix("Bearer ").unwrap_or(raw).trim();
-        let account = self
-            .apollo
-            .check_grant(token, Scope::JQUANTUM)
-            .await
-            .map_err(|e| match e {
-                AppError::Unavailable(reason) => JError::unavailable(reason),
-                AppError::Forbidden => JError(StatusCode::FORBIDDEN, "token lacks JQuantum permission".into()),
-                _ => JError(StatusCode::UNAUTHORIZED, "invalid token".into()),
-            })?;
-        hermes::http::record_user(account);
-        Ok(account)
     }
 }
 
@@ -120,7 +110,7 @@ async fn submit(
     headers: HeaderMap,
     mut form: Multipart,
 ) -> Result<Json<Value>, JError> {
-    let owner = jq.caller(&headers).await?;
+    let owner = jq.auth.caller(&headers, Access::Sensitive).await?;
     let mut archive = None;
     while let Some(field) = form.next_field().await.map_err(|e| JError::invalid(e.body_text()))? {
         if field.name() == Some("ariadne") {
@@ -204,7 +194,7 @@ async fn retrieve_result(
     headers: HeaderMap,
     Json(req): Json<ResultRequest>,
 ) -> Result<Json<Value>, JError> {
-    let owner = jq.caller(&headers).await?;
+    let owner = jq.auth.caller(&headers, Access::Read).await?;
     let row = sqlx::query("SELECT state, result, error FROM jquantum.job WHERE id = $1 AND owner_id = $2")
         .bind(&req.job_id)
         .bind(owner.get() as i64)
@@ -232,7 +222,7 @@ async fn retrieve_result(
 }
 
 async fn cluster_info(State(jq): State<Arc<JQuantum>>, headers: HeaderMap) -> Result<Json<Value>, JError> {
-    jq.caller(&headers).await?;
+    jq.auth.caller(&headers, Access::Read).await?;
     let c = cluster(&jq.db).await?;
     Ok(ok(serde_json::to_value(c).unwrap_or_default()))
 }
@@ -264,9 +254,13 @@ async fn cluster(db: &PgPool) -> sqlx::Result<Capacity> {
 pub(crate) mod flow {
     //! 端到端：真实的 Apollo 令牌、真实的 PostgreSQL。没有 `JUS_TEST_DATABASE_URL` 时跳过。
     use super::*;
+    use apollo::Apollo;
+    use apollo_core::values::Scope;
     use axum::body::Body;
     use axum::http::Request;
+    use axum::http::header;
     use http_body_util::BodyExt;
+    use jus_kernel::AccountId;
     use std::io::Write;
     use tower::ServiceExt;
 
@@ -334,7 +328,11 @@ pub(crate) mod flow {
         let Some((db, apollo, account, token)) = setup().await else {
             return;
         };
-        let app = JQuantum::new(db.clone(), apollo).router();
+        let online: auth::OnlineCheck = Arc::new(move |token, scope| {
+            let apollo = apollo.clone();
+            Box::pin(async move { apollo.check_grant(&token, scope).await })
+        });
+        let app = JQuantum::new(db.clone(), Auth::InProcess(online)).router();
 
         let (status, body) = call(&app, upload("not-a-token", &archive(BELL, "{}"))).await;
         assert_eq!((status, body["code"].as_u64()), (StatusCode::UNAUTHORIZED, Some(401)));

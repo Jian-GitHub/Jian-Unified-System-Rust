@@ -260,6 +260,11 @@ impl Apollo {
         grant::check(self, token, required).await
     }
 
+    /// 当前的公钥集（与 `/.well-known/jwks.json` 相同）。同进程的上下文本地验签时直接取，不必经 HTTP。
+    pub fn jwks(&self) -> Value {
+        self.tokens.jwks()
+    }
+
     /// 启动时把现存的吊销全量补发一遍（见 [`grant::republish_revocations`]）。
     pub async fn republish_revocations(&self) -> AppResult<usize> {
         grant::republish_revocations(self).await

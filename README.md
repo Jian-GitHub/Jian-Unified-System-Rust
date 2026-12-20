@@ -14,7 +14,6 @@ jus-kernel/         跨上下文的最小共享：AccountId、Timestamp（一个
 jus-contracts/      服务之间的线上契约：总线信封、events.<服务>.… 主题、吊销 KV、发信的请求/交付/回报/死信
                     （一个文件；只有数据类型与常量，依赖只许 serde、serde_json、time，CI 检查）
 jus-server/         组合根：读配置、装配所有上下文、启动
-  telemetry.rs      可观测性：JSON 日志、OTLP 追踪、Prometheus 指标、活动审计
 apollo-core/        Apollo 纯内核：无 async、无 I/O、无 unsafe
   values.rs         全部值对象（INV-02、05、07、08）
   credential.rs     CredentialSet：事件溯源的登录方式聚合（INV-01、02、04、06）
@@ -41,14 +40,17 @@ hephaestus/         Hephaestus 外壳：经 Apollo SSO 登录的收入 API
   records.rs imports.rs files.rs   记录与报表、导入与 Google Sheets、CSV/XLSX 解析
 jquantum-core/      JQuantum 纯内核：电路结构校验、QuEST C++ 生成、集群容量
   codegen.rs        门表与代码生成
-jquantum/           JQuantum 外壳
-  lib.rs            提交、取结果、集群信息（Python 客户端的接口）
+jquantum/           JQuantum 外壳；不依赖 apollo 与 hephaestus（CI 检查）
+  lib.rs            提交、取结果、集群信息（Python 客户端的接口），每条路由的敏感度
+  auth.rs           令牌校验三选一：在线（单体注入）、本地验签 + 吊销快照、影子比较
+  main.rs           独立服务 jquantum-api：--migrate-only、/healthz、/readyz、本地验签
   worker.rs         计算节点：心跳、取作业、mpicxx 编译、mpirun 执行
 hermes/             通信基座：每个服务都链接它；不依赖任何业务上下文、apollo-guard 与 hermes-svc（CI 检查）
   db.rs             连接池（超时、application_name）与回滚安全的启动迁移：按 schema 迁移、从拆分前的记录基线
   http.rs           HTTP 外壳：错误与信封、请求体、活动审计、客户端 IP、恒定时间比较
   bus.rs            NATS JetStream 连接与发布（Nats-Msg-Id 去重）、各服务的事件发件箱与转发循环
   mail.rs           通知邮件：事务内写发件箱，后台经 SMTP 投递；收件人由组合根注入；经总线请求发信
+  telemetry.rs      可观测性（特性 telemetry）：JSON 日志、OTLP 追踪、Prometheus 指标、活动审计；各服务的二进制共用
 hermes-svc/         Hermes 的服务：管理端与家里的发信端，二进制 hermes；业务服务不链接它
   map.rs            通信地图即代码：每个身份的 NATS 权限、允许的同步调用（HTTP 路由）、开放的端口；地图指纹
   render.rs         `hermes render`：从地图生成 nats-server.conf、istio-authz.yaml、services.md（确定性输出）
@@ -60,7 +62,7 @@ jus-etl/            一次性迁移 Go 版 MySQL → PostgreSQL（默认演练�
   apollo.rs         账户重放成凭证事件、Passkey 格式转换、联系方式加密
 migrations/         PostgreSQL 迁移：每个服务一个目录、一个 schema（apollo/ hephaestus/ jquantum/ hermes/），
                     legacy/ 是拆分前的七条（冻结，只供基线与回滚）
-deploy/             镜像（jus-server、JQuantum 计算节点、Hermes 发信端）与 k8s 清单
+deploy/             镜像（jus-server、jquantum-api、JQuantum 计算节点、Hermes 发信端）与 k8s 清单
 jus.example.toml    配置样例
 spec/apollo.md      Apollo 的全部不变量，一个文件写完
 ```
@@ -77,6 +79,8 @@ spec/apollo.md      Apollo 的全部不变量，一个文件写完
   `hermes_sender_last_seen_seconds`（家里发信端的心跳，经总线发信时）；
   事件发件箱：`outbox_oldest_unpublished_seconds{schema}`（不含已失败的）、`outbox_failed{schema}`（永远发不出去、
   已跳过、等人处理的条数）、`outbox_failed_total{schema,reason}`。失败的事件修好原因后用 `Outbox::requeue_failed` 重新排队。
+  JQuantum 的令牌校验：`jquantum_auth_shadow_total{outcome}`（影子模式的比较，见下）、
+  `apollo_revocations_staleness_seconds`（本地吊销快照多久没同步）。
 
 部署在 `deploy/`：`observability.yaml` 是监测栈（Collector 尾部采样、Tempo 7 天、VictoriaMetrics 30 天、
 VictoriaLogs 14 天且不超过 4 GiB、Grafana 与 JUS 仪表盘），`istio.yaml` 是网关追踪与访问日志、
@@ -105,6 +109,41 @@ ServiceAccount → 命名空间开启注入、Pod 重建 → 应用 PERMISSIVE �
 每个对外接口在路由表里有一个活动名（`apollo.login.password`、`hephaestus.import.commit`……），
 失败带具体种类（`denied`、`challenge_failed`、`version_conflict`……）。凭证事件、量子作业、邮件投递
 等后台事实写成 `target: "activity"` 的事件。标签全部来自静态表，时间序列的数量有界。
+
+## JQuantum 独立部署
+
+JQuantum 的接口可以作为独立服务 `jquantum-api` 部署（镜像 `deploy/jquantum-api.Dockerfile`），单独发布、单独回滚；
+计算节点不变。它本地验签：公钥从 Apollo 的 JWKS 拉取并缓存，吊销跟随 NATS KV（`auth_versions`、`revoked_grants`），
+快照存进 jquantum schema。Apollo 停了，已缓存的公钥照常验签；吊销快照超过 30 秒没同步时，提交作业回 503，
+取结果与集群信息照常（敏感度见 `jquantum/src/lib.rs` 开头的路由表）。
+
+| 进程 | 令牌校验 | 需要 |
+|---|---|---|
+| jus-server | `[jquantum] auth = "in_process"`（默认）：Apollo 在线校验 | 无 |
+| jus-server | `[jquantum] auth = "shadow"`：按在线校验放行，同时本地验签并比较 | `[bus]`，`[apollo] publish_revocations = true` |
+| jquantum-api | 本地验签（唯一方式） | `[auth] jwks_url`、`[bus]`；缺一拒绝启动 |
+
+顺序：先在单体打开 shadow，看 `jquantum_auth_shadow_total` 只有 `agree`（`guard_looser` 说明吊销没送到，必须为 0；
+`guard_error` 是快照过旧或拿不到公钥），再部署 jquantum-api 并把网关的 `/v1/job/` 路由切过去。
+jquantum-api 不在启动时迁移：initContainer 先跑 `jquantum-api --migrate-only`（Apollo、Hephaestus 的 schema 须已迁移）；
+`/readyz` 要求数据库可达、本二进制的 jquantum 迁移都已应用、JWKS 装载过一次。配置（`JQUANTUM_CONFIG`）：
+
+```toml
+database_url = "postgres://jquantum:…@postgres.jus.svc:5432/jus"
+listen = "0.0.0.0:8080"
+max_connections = 4
+[auth]
+issuer = "https://account.jianunifiedsystem.com"     # 与 [apollo] issuer 一致
+audience = "jquantum"
+jwks_url = "http://apollo.jus.svc:8080/.well-known/jwks.json"
+require_audience = false                             # 旧格式令牌全部到期后打开
+[bus]
+url = "nats://nats.jus.svc:4222"
+nkey_file = "/etc/jquantum/nats.nkey"
+name = "jquantum-api"
+[telemetry]
+otlp_endpoint = "http://otel-collector.observability:4318"
+```
 
 ## 代码组织原则
 
@@ -156,6 +195,7 @@ cargo run -p jus-server -- keygen   # 生成密钥
 JUS_CONFIG=jus.toml cargo run -p jus-server -- migrate   # 只迁移（全部 schema，按依赖顺序）就退出
 JUS_CONFIG=jus.toml cargo run -p jus-server
 JUS_CONFIG=jus.toml cargo run -p jus-server -- worker   # JQuantum 计算节点（需要 MPI 与 QuEST）
+JQUANTUM_CONFIG=jquantum-api.toml cargo run -p jquantum --bin jquantum-api   # JQuantum 接口作为独立服务
 
 # 切换：先演练，读报告，再加 --commit。[apollo.keys] 的邮箱密钥必须沿用 Go 版的 ML-KEM 密钥。
 JUS_CONFIG=jus.toml cargo run -p jus-etl -- --apollo mysql://… --hephaestus mysql://… \

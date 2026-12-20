@@ -92,6 +92,20 @@ pub async fn migrate_all(db: &PgPool) -> Result<(), MigrateError> {
     Ok(())
 }
 
+/// 本二进制认识、库里却还没有成功应用的迁移版本（升序）。拆开的服务不在启动时迁移（迁移由 initContainer
+/// 以 `--migrate-only` 先做），就用它判断就绪：不为空说明 initContainer 没跑或失败了，不能接流量。
+pub async fn pending(db: &PgPool, schema: &str) -> Result<Vec<i64>, MigrateError> {
+    let migrator = migrator(schema).ok_or_else(|| MigrateError::Source(format!("unknown schema {schema:?}").into()))?;
+    let mut conn = db.acquire().await?;
+    let done = applied(&mut conn, &format!("{schema}._sqlx_migrations")).await?;
+    Ok(migrator
+        .iter()
+        .filter(|m| !m.migration_type.is_down_migration())
+        .map(|m| m.version)
+        .filter(|v| !done.iter().any(|(d, _)| d == v))
+        .collect())
+}
+
 /// 启动时迁移一个 schema。全程持有 sqlx 的迁移锁（按库名的会话级 advisory lock，拆分前的镜像用的也是它），
 /// 同时启动的几个 Pod、新旧镜像因此依次执行：
 ///

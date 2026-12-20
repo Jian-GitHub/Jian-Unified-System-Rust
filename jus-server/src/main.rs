@@ -10,16 +10,16 @@
 //! 所有上下文在同一个进程里，彼此直接调用 Rust 函数；HTTP 是唯一对外的门。
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
 use axum::extract::DefaultBodyLimit;
 use axum::http::{HeaderValue, Method, header};
 use hermes::outbox::Outbox;
+use hermes::telemetry;
 use serde::Deserialize;
 use tower_http::cors::CorsLayer;
-
-mod telemetry;
 
 #[derive(Deserialize)]
 struct Config {
@@ -45,6 +45,25 @@ struct Config {
     /// 追踪、指标的去处；不写就只有日志与本地指标端口。
     #[serde(default)]
     telemetry: telemetry::Config,
+    /// JQuantum 的令牌校验方式；不写就是拆分前的在线校验。
+    #[serde(default)]
+    jquantum: JQuantumConfig,
+}
+
+#[derive(Default, Deserialize)]
+struct JQuantumConfig {
+    #[serde(default)]
+    auth: JQuantumAuth,
+}
+
+/// `in_process`：调用 Apollo 的在线校验（默认，拆分前的行为）。`shadow`：仍按在线校验放行，同时本地验签、
+/// 跟随吊销 KV 并比较（`jquantum_auth_shadow_total`），拆出 jquantum-api 之前用它在生产上验证吊销链路。需要 `[bus]`。
+#[derive(Default, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum JQuantumAuth {
+    #[default]
+    InProcess,
+    Shadow,
 }
 
 /// 计算节点只需要数据库与 MPI 环境，不需要 Apollo 的密钥。
@@ -86,13 +105,26 @@ async fn main() -> anyhow::Result<()> {
         telemetry::logs_only();
         (None, None)
     } else {
-        let (g, m) = telemetry::init(&config.telemetry)?;
+        let (g, m) = telemetry::init(&config.telemetry, "jus-server")?;
         (Some(g), Some(m))
     };
     url_check(&config.apollo.frontend_url)?;
     if config.apollo.turnstile.is_none() {
         tracing::warn!("Turnstile is not configured: password login skips the human check");
     }
+    let shadow = config.jquantum.auth == JQuantumAuth::Shadow;
+    if shadow && config.bus.is_none() {
+        anyhow::bail!("[jquantum] auth = \"shadow\" needs [bus]: the local check follows revocations over NATS KV");
+    }
+    if shadow && !config.apollo.publish_revocations {
+        tracing::warn!("[jquantum] auth = \"shadow\" without [apollo] publish_revocations: expect guard_looser");
+    }
+    let guard_config = apollo_guard::Config {
+        issuer: config.apollo.issuer.clone(),
+        audience: "jquantum".into(),
+        jwks_url: None,
+        require_audience: false,
+    };
 
     let db = hermes::db::Config {
         max_connections: 20,
@@ -128,7 +160,6 @@ async fn main() -> anyhow::Result<()> {
     if let Some(c) = config.hephaestus {
         app = app.merge(hephaestus::Hephaestus::new(db.clone(), apollo.clone(), c)?.router());
     }
-    app = app.merge(jquantum::JQuantum::new(db.clone(), apollo.clone()).router());
     let bus = match &config.bus {
         Some(c) => {
             let bus = hermes::bus::connect(c)
@@ -155,6 +186,25 @@ async fn main() -> anyhow::Result<()> {
             None
         }
     };
+    // JQuantum 的令牌校验：在线校验由这里注入（jquantum 不依赖 apollo）；影子模式另起本地验签，公钥直接取 Apollo 自己的。
+    let online: jquantum::auth::OnlineCheck = {
+        let apollo = apollo.clone();
+        Arc::new(move |token, scope| {
+            let apollo = apollo.clone();
+            Box::pin(async move { apollo.check_grant(&token, scope).await })
+        })
+    };
+    let auth = match &bus {
+        Some(bus) if shadow => {
+            let verifier = apollo_guard::Verifier::new(guard_config);
+            verifier.set_jwks(&apollo.jwks());
+            let guard = jquantum::auth::Guard::start(verifier, &db, bus).await;
+            tracing::info!("jquantum auth: shadow (in-process decides, local verification compared)");
+            jquantum::Auth::Shadow { primary: online, guard }
+        }
+        _ => jquantum::Auth::InProcess(online),
+    };
+    app = app.merge(jquantum::JQuantum::new(db.clone(), auth).router());
     // 收件地址归 Apollo：Hermes 只拿到解密后的地址与称呼。
     let recipient = {
         let apollo = apollo.clone();
@@ -198,7 +248,7 @@ async fn main() -> anyhow::Result<()> {
     if let Some(handle) = metrics {
         let (listen, db) = (config.telemetry.metrics_listen, db.clone());
         tokio::spawn(async move {
-            if let Err(e) = telemetry::serve_metrics(listen, handle, db).await {
+            if let Err(e) = telemetry::serve_metrics(listen, handle, db, true).await {
                 tracing::error!(error = %e, "metrics endpoint stopped");
             }
         });
@@ -215,7 +265,7 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!(listen = %addr, "internal API started");
         tokio::spawn(async move {
             let serve = axum::serve(listener, internal.into_make_service_with_connect_info::<SocketAddr>());
-            if let Err(e) = serve.with_graceful_shutdown(shutdown()).await {
+            if let Err(e) = serve.with_graceful_shutdown(hermes::http::shutdown()).await {
                 tracing::error!(error = %e, "internal API stopped");
             }
         });
@@ -223,26 +273,10 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!(listen = %config.listen, "jus-server started");
     axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
-        .with_graceful_shutdown(shutdown())
+        .with_graceful_shutdown(hermes::http::shutdown())
         .await?;
     tracing::info!("jus-server stopped");
     Ok(())
-}
-
-/// k8s 先发 SIGTERM 再等宽限期：收到后不再接新连接，把手上的请求做完。
-async fn shutdown() {
-    let term = async {
-        #[cfg(unix)]
-        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            s.recv().await;
-            return;
-        }
-        std::future::pending::<()>().await
-    };
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = term => {}
-    }
 }
 
 fn url_check(raw: &str) -> anyhow::Result<()> {
@@ -295,6 +329,9 @@ mod tests {
         let config: super::Config = toml::from_str(text).expect("jus.example.toml must stay valid");
         assert_eq!(config.apollo.sso_clients[0].scope, 4);
         assert!(config.hephaestus.is_some() && config.hermes.is_some());
+        assert!(config.jquantum.auth == super::JQuantumAuth::InProcess, "默认在线校验");
+        let shadow: super::Config = toml::from_str(&format!("{text}\n[jquantum]\nauth = \"shadow\"\n")).unwrap();
+        assert!(shadow.jquantum.auth == super::JQuantumAuth::Shadow);
         let worker: super::WorkerConfig = toml::from_str(text).expect("the worker reads the same file");
         assert_eq!(worker.worker.mpirun_args, ["--allow-run-as-root"]);
         // 注释掉的 [hephaestus.aimerhq] 示例去掉注释后也要能解析。

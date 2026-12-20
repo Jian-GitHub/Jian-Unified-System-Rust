@@ -23,3 +23,24 @@ tracing.workspace = true
 metrics.workspace = true
 lettre.workspace = true
 async-nats.workspace = true
+# 特性 telemetry：服务进程的日志、追踪与指标（jus-server、jquantum-api）。
+anyhow = { workspace = true, optional = true }
+rand_core = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, optional = true }
+opentelemetry = { workspace = true, optional = true }
+opentelemetry_sdk = { workspace = true, optional = true }
+opentelemetry-otlp = { workspace = true, optional = true }
+tracing-opentelemetry = { workspace = true, optional = true }
+metrics-exporter-prometheus = { workspace = true, optional = true }
+
+[features]
+telemetry = [
+    "dep:anyhow",
+    "dep:rand_core",
+    "dep:tracing-subscriber",
+    "dep:opentelemetry",
+    "dep:opentelemetry_sdk",
+    "dep:opentelemetry-otlp",
+    "dep:tracing-opentelemetry",
+    "dep:metrics-exporter-prometheus",
+]

@@ -4,7 +4,8 @@
 //! - [`Envelope`]：事件发件箱发出的每条消息的信封；`$KV.<桶>.<键>` 主题的拼与拆；
 //! - [`events`]：业务事件的主题 `events.<服务>.…`；
 //! - [`revocation`]：Apollo 写、各服务读的吊销 KV（`auth_versions`、`revoked_grants`）；
-//! - [`mail`]：业务 → Hermes 管理端 → 家里的发信端之间的发信请求、交付、回报与死信。
+//! - [`mail`]：业务 → Hermes 管理端 → 家里的发信端之间的发信请求、交付、回报与死信；
+//! - [`internal`]：服务之间的同步内部接口（`/internal/v1/…`，只在集群内的单独端口上）。
 //!
 //! 只改格式时：只增字段、只增版本（`.v2` 主题或信封的 `version`），消费者先于生产者升级。
 
@@ -182,6 +183,37 @@ pub mod mail {
     }
 }
 
+/// 服务之间的同步内部接口。路径都在 `/internal/v1/` 之下，只挂在服务的内部监听端口（例如 Apollo 的
+/// `internal_listen`），从不并进对外路由，所以公网网关到不了。调用方自带超时，失败按各自的重试策略处理。
+pub mod internal {
+    use serde::{Deserialize, Serialize};
+
+    /// Apollo：为一封通知邮件查出收件人并封装（axum 路由模板）。
+    pub const SEALED_MAIL_ROUTE: &str = "/internal/v1/accounts/{id}/sealed-mail";
+
+    /// [`SEALED_MAIL_ROUTE`] 的具体路径。
+    pub fn sealed_mail_path(account: i64) -> String {
+        format!("/internal/v1/accounts/{account}/sealed-mail")
+    }
+
+    /// `POST` [`SEALED_MAIL_ROUTE`] 的请求：信的正文段落（纯文本，Apollo 渲染时转义）。
+    #[derive(Debug, Serialize, Deserialize)]
+    pub struct SealRequest {
+        pub paragraphs: Vec<String>,
+    }
+
+    /// `200` 的回应：[`super::mail::Sealed`]（收件地址与渲染好的正文）对发信端公钥的 sealed box，Base64，
+    /// 直接放进 [`super::mail::Outbound::sealed`]。调用方（Hermes 管理端）因此从不见明文地址与称呼。
+    #[derive(Debug, Serialize, Deserialize)]
+    pub struct SealedMail {
+        pub sealed: String,
+    }
+
+    /// 账户不存在或没有通知邮箱：`404`，信封 `{"code":404,"message":NO_RECIPIENT}`。
+    /// 调用方只在看到这个 message 时放弃这封信；别的 404（例如地址配错、打到了别的服务）按暂时故障重试。
+    pub const NO_RECIPIENT: &str = "no_recipient";
+}
+
 #[cfg(test)]
 mod tests {
     use super::revocation::{AUTH_VERSIONS, Update};
@@ -194,6 +226,10 @@ mod tests {
         assert_eq!(kv_target("$KV.auth_versions.42"), Some(("auth_versions", "42")));
         assert_eq!(kv_target("events.apollo.x"), None);
         assert_eq!(events::of("apollo"), "events.apollo.>");
+        assert_eq!(
+            internal::SEALED_MAIL_ROUTE.replace("{id}", "42"),
+            internal::sealed_mail_path(42)
+        );
     }
 
     #[test]

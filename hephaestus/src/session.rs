@@ -359,7 +359,7 @@ mod flow {
         async fn new() -> Option<Self> {
             let url = std::env::var("JUS_TEST_DATABASE_URL").ok()?;
             let db = PgPool::connect(&url).await.unwrap();
-            sqlx::migrate!("../migrations").run(&db).await.unwrap();
+            hermes::db::migrate_all(&db).await.unwrap();
             let mut ac = apollo::Config::ephemeral("https://id.test");
             ac.sso_clients.push(apollo::sso::ClientConfig {
                 id: "hephaestus".into(),

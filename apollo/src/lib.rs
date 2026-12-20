@@ -1,7 +1,8 @@
 //! Apollo 的外壳：用例编排、HTTP 入口、Postgres 与密码学适配。
 //!
 //! 每个功能一个文件，用例与路由写在一起，从上到下一次读完：
-//! `account`（注册、登录、资料）、`passkey`、`oauth`、`grant`（子系统令牌）、`sso`（浏览器 SSO 与 Sheets）。
+//! `account`（注册、登录、资料）、`passkey`、`oauth`、`grant`（子系统令牌）、`sso`（浏览器 SSO 与 Sheets）、
+//! `internal`（只给集群内其他服务的内部接口，单独的监听端口）。
 //! 共用的部分：`http`（登录态；错误与信封在 `hermes::http`）、`store`（事件流、资料、握手）、`crypto`。
 //! 验签基座在 `apollo-guard`（只有公钥，其他服务链接它）；Apollo 签发与自己验签也用它的 `KeySet` 与令牌格式。
 //!
@@ -11,6 +12,7 @@ pub mod account;
 pub mod crypto;
 pub mod grant;
 pub mod http;
+pub mod internal;
 pub mod oauth;
 pub mod passkey;
 pub mod sso;
@@ -63,6 +65,10 @@ pub struct Config {
     /// 发件箱只有配置了 `[bus]` 才会转发，所以 NATS 部署之前保持关闭，免得发件箱无限增长。
     #[serde(default)]
     pub publish_revocations: bool,
+    /// 家里发信端的 X25519 公钥（Base64，`hermes keygen-seal` 打印）。配置后内部接口才能为 Hermes 管理端封装收件人；
+    /// 不配置时该接口回 503，信留在 Hermes 的账本里等。
+    #[serde(default)]
+    pub mail_seal_public_key: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -108,6 +114,7 @@ pub struct Apollo {
     pub(crate) webauthn: webauthn_rs::Webauthn,
     pub(crate) geo: Option<maxminddb::Reader<Vec<u8>>>,
     pub(crate) web: reqwest::Client,
+    pub(crate) mail_seal: Option<crypto_box::PublicKey>,
 }
 
 impl Apollo {
@@ -128,6 +135,7 @@ impl Apollo {
             .map(maxminddb::Reader::open_readfile)
             .transpose()?;
         let web = reqwest::Client::builder().timeout(Duration::from_secs(8)).build()?;
+        let mail_seal = internal::seal_key(config.mail_seal_public_key.as_deref())?;
         Ok(Arc::new(Self {
             db,
             config,
@@ -137,6 +145,7 @@ impl Apollo {
             webauthn,
             geo,
             web,
+            mail_seal,
         }))
     }
 
@@ -149,6 +158,11 @@ impl Apollo {
             .merge(grant::routes())
             .merge(sso::routes())
             .with_state(self.clone())
+    }
+
+    /// 只给集群内其他服务的内部接口（`/internal/v1/…`）。由组合根挂在单独的监听端口上，从不并进 [`Self::router`]。
+    pub fn internal_router(self: &Arc<Self>) -> Router {
+        internal::routes().with_state(self.clone())
     }
 
     pub(crate) fn now(&self) -> Timestamp {
@@ -311,6 +325,7 @@ impl Config {
             sso_clients: Vec::new(),
             issuer: default_issuer(),
             publish_revocations: false,
+            mail_seal_public_key: None,
         }
     }
 }
@@ -329,7 +344,7 @@ pub(crate) mod flow {
     pub async fn database() -> Option<PgPool> {
         let url = std::env::var("JUS_TEST_DATABASE_URL").ok()?;
         let db = PgPool::connect(&url).await.expect("connect test database");
-        sqlx::migrate!("../migrations").run(&db).await.expect("migrate");
+        hermes::db::migrate_all(&db).await.expect("migrate");
         Some(db)
     }
 

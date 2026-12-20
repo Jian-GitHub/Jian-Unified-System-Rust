@@ -469,7 +469,7 @@ mod tests {
             return;
         };
         let db = PgPool::connect(&url).await.unwrap();
-        sqlx::migrate!("../migrations").run(&db).await.unwrap();
+        crate::db::migrate_all(&db).await.unwrap();
         // 别的测试留下的信先了结，免得被这里的回调领走。
         sqlx::query("UPDATE hermes.outbox SET failure = 'test reset' WHERE sent_at IS NULL AND failure IS NULL")
             .execute(&db)

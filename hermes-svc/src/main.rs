@@ -2,15 +2,19 @@
 //!
 //! 用法：
 //!   hermes --role=sender  [--config 路径]   家里的发信端：NATS → 本机 Postfix（不连数据库）
-//!   hermes --role=manager [--config 路径]   JP 上的控制面：声明拓扑、入账请求、记回报、数死信、看心跳
+//!   hermes --role=manager [--config 路径] [--migrate-only]
+//!                                           JP 上的控制面：迁移 hermes schema，声明拓扑、入账请求、经 Apollo 内部接口
+//!                                           取封好的信交给总线、记回报、数死信、看心跳。--migrate-only：只迁移就退出
+//!                                           （k8s 的 initContainer），不连 NATS
 //!   hermes nats-config <users.toml>         生成 nats-server 的用户与权限片段
 //!   hermes keygen-seal <私钥文件>            生成发信端的封装密钥对：私钥写进文件（0600），打印公钥
 //!   hermes keygen-nkey <种子文件>            生成一个 NATS 用户的 NKey：种子写进文件（0600），打印公钥
 //!
 //! 配置路径：`--config`，否则 HERMES_CONFIG，否则 ./hermes.toml。
 //!
-//! 独立的管理端这一阶段不跑投递循环：查收件人还需要进程内的 Apollo（以后改为经 HTTP 查询）。
-//! 投递循环寄宿在 jus-server 里；同时运行两者无害，信只由 jus-server 交付。迁移也由 jus-server 执行。
+//! 独立的管理端拥有 hermes schema：启动时自己迁移它（Apollo 的 schema 要先迁移好，外键指向 apollo.account）。
+//! 配置了 `[hermes_manager] apollo_internal_url` 才跑投递循环；本进程从不见明文收件地址。
+//! 与寄宿在 jus-server 里的管理端同时运行无害：两边按同一套租约领取，每封信只交付一次。
 
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -25,9 +29,14 @@ use serde::Deserialize;
 struct Config {
     /// 管理端需要；发信端不连数据库。
     database_url: Option<String>,
-    bus: hermes::bus::Config,
+    bus: Option<hermes::bus::Config>,
     sender: Option<hermes_svc::sender::Config>,
+    /// 管理端：`apollo_internal_url`（投递循环经它取封好的信）与 `max_age_hours`。
+    hermes_manager: Option<hermes_svc::manager::Config>,
 }
+
+/// 管理端的连接池：只有入账、回报与逐封交付几条短语句，4 条连接足够。
+const MANAGER_POOL: u32 = 4;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -83,6 +92,7 @@ fn write_secret(path: &Path, text: &str) -> anyhow::Result<()> {
 
 async fn run(args: &[String]) -> anyhow::Result<()> {
     let mut role = None;
+    let mut migrate_only = false;
     let mut path = std::env::var("HERMES_CONFIG").unwrap_or_else(|_| "hermes.toml".into());
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -92,19 +102,28 @@ async fn run(args: &[String]) -> anyhow::Result<()> {
             path = p.to_owned();
         } else if a == "--config" {
             path = it.next().context("--config needs a path")?.clone();
+        } else if a == "--migrate-only" {
+            migrate_only = true;
         } else {
             bail!("unknown argument {a:?}; see the usage at the top of hermes-svc/src/main.rs");
         }
     }
     let text = std::fs::read_to_string(&path).with_context(|| format!("read {path}"))?;
     let config: Config = toml::from_str(&text).with_context(|| format!("parse {path}"))?;
-    let bus = hermes::bus::connect(&config.bus)
-        .await
-        .map_err(|e| anyhow::anyhow!("connect to NATS: {e}"))?;
+    let bus = || async {
+        let c = config.bus.as_ref().context("[bus] is required")?;
+        hermes::bus::connect(c)
+            .await
+            .map_err(|e| anyhow::anyhow!("connect to NATS: {e}"))
+    };
     match role.as_deref() {
-        Some("sender") => {
-            let c = config.sender.context("[sender] is required for --role=sender")?;
-            let sender = hermes_svc::sender::Sender::new(bus, &c).map_err(|e| anyhow::anyhow!("sender: {e}"))?;
+        Some("sender") if !migrate_only => {
+            let c = config
+                .sender
+                .as_ref()
+                .context("[sender] is required for --role=sender")?;
+            let sender =
+                hermes_svc::sender::Sender::new(bus().await?, c).map_err(|e| anyhow::anyhow!("sender: {e}"))?;
             tracing::info!(relay = %c.smtp.host, port = c.smtp.port, "hermes sender started");
             tokio::select! {
                 _ = sender.run() => {}
@@ -114,19 +133,45 @@ async fn run(args: &[String]) -> anyhow::Result<()> {
         Some("manager") => {
             let url = config
                 .database_url
+                .clone()
                 .context("database_url is required for --role=manager")?;
-            let db = hermes::db::connect(&hermes::db::Config::new(url, "hermes-manager"))
+            let db = hermes::db::Config {
+                max_connections: MANAGER_POOL,
+                ..hermes::db::Config::new(url, "hermes-manager")
+            };
+            let db = hermes::db::connect(&db).await.context("connect to PostgreSQL")?;
+            hermes::db::migrate_schema(&db, "hermes")
                 .await
-                .context("connect to PostgreSQL")?;
-            tracing::warn!("standalone manager: recipient lookup is not available here, so it does not hand mail over");
-            let task = hermes_svc::manager::spawn(db, bus);
+                .context("run hermes migrations")?;
+            if migrate_only {
+                tracing::info!("hermes schema migrated");
+                return Ok(());
+            }
+            let bus = bus().await?;
+            let task = hermes_svc::manager::spawn(db.clone(), bus.clone());
+            let apollo = config
+                .hermes_manager
+                .as_ref()
+                .and_then(|m| Some((m.apollo_internal_url.as_deref()?, m.max_age())));
+            let dispatcher = match apollo {
+                Some((apollo, max_age)) => {
+                    let source = hermes_svc::manager::RecipientSource::apollo(apollo).map_err(anyhow::Error::msg)?;
+                    tracing::info!(apollo, "email goes over the bus; recipients come sealed from Apollo");
+                    hermes_svc::manager::spawn_dispatcher(db, bus, source, max_age)
+                }
+                None => {
+                    tracing::warn!("[hermes_manager] apollo_internal_url is not set: mail stays in the ledger");
+                    tokio::spawn(std::future::pending())
+                }
+            };
             tracing::info!("hermes manager started");
             tokio::select! {
                 _ = task => bail!("manager stopped"),
+                _ = dispatcher => bail!("dispatcher stopped"),
                 _ = shutdown() => {}
             }
         }
-        _ => bail!("usage: hermes --role=manager|sender [--config path]"),
+        _ => bail!("usage: hermes --role=manager [--migrate-only] | --role=sender [--config path]"),
     }
     tracing::info!("hermes stopped");
     Ok(())
@@ -171,5 +216,20 @@ mod tests {
         let smtp = &sender.sender.unwrap().smtp;
         assert!(!smtp.tls && smtp.username.is_none());
         assert!(sender.database_url.is_none());
+
+        let manager: super::Config = toml::from_str(
+            r#"
+            database_url = "postgres://hermes@db/jus"
+            [bus]
+            url = "nats://nats.jus.svc:4222"
+            name = "hermes-manager"
+            [hermes_manager]
+            apollo_internal_url = "http://apollo-internal.jus.svc:8081"
+            "#,
+        )
+        .unwrap();
+        let m = manager.hermes_manager.unwrap();
+        assert!(m.seal_public_key.is_none() && m.max_age_hours == 72);
+        assert!(hermes_svc::manager::RecipientSource::apollo(&m.apollo_internal_url.unwrap()).is_ok());
     }
 }

@@ -11,7 +11,7 @@ workspace = true
 
 # 管理端与发信端的代码只在开了对应特性时编译：发信端的镜像不带管理端，反之亦然。
 [features]
-manager = ["dep:crypto_box", "dep:base64", "dep:futures-util", "async-nats/kv"]
+manager = ["dep:crypto_box", "dep:base64", "dep:futures-util", "dep:reqwest", "async-nats/kv"]
 sender = ["dep:crypto_box", "dep:base64", "dep:futures-util", "async-nats/websockets"]
 cli = ["manager", "sender", "dep:anyhow", "dep:toml", "dep:tracing-subscriber", "dep:nkeys"]
 
@@ -40,6 +40,11 @@ toml = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true, optional = true }
 nkeys = { workspace = true, optional = true }
 futures-util = { version = "0.3", default-features = false, optional = true }
+# 独立的管理端经 Apollo 的内部接口取封好的信。
+reqwest = { workspace = true, optional = true }
 
 [dev-dependencies]
 toml.workspace = true
+# 端到端测试：真实的 Apollo 内部接口。只在测试里，正常构建的 hermes 二进制不链接 Apollo。
+apollo.workspace = true
+axum.workspace = true

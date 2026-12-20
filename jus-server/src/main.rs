@@ -5,6 +5,7 @@
 //!   jus-server worker           JQuantum 计算节点（MPI Pod 里运行，只读 database_url 与 [worker]）
 //!   jus-server keygen           生成一套新的密钥，粘贴进配置
 //!   jus-server token <账户 id>  运维：为某个账户签发登录令牌（黑盒对比、排障；能读配置的人本来就握有全部密钥）
+//!   jus-server migrate          只按依赖顺序迁移全部 schema 就退出（k8s 的 initContainer 或发布前手动执行）
 //!
 //! 所有上下文在同一个进程里，彼此直接调用 Rust 函数；HTTP 是唯一对外的门。
 
@@ -25,6 +26,10 @@ struct Config {
     database_url: String,
     #[serde(default = "default_listen")]
     listen: SocketAddr,
+    /// 只给集群内其他服务的内部接口（Apollo 的 `/internal/v1/…`），单独的端口，例如 0.0.0.0:8081。
+    /// 不配置就不开；对外的网关只路由 `listen`，永远到不了这里。
+    #[serde(default)]
+    internal_listen: Option<SocketAddr>,
     /// 允许跨源调用的前端地址（例如账户站与 Hephaestus）。
     #[serde(default)]
     cors_origins: Vec<String>,
@@ -94,9 +99,12 @@ async fn main() -> anyhow::Result<()> {
         ..hermes::db::Config::new(&config.database_url, "jus-server")
     };
     let db = hermes::db::connect(&db).await.context("connect to PostgreSQL")?;
-    hermes::db::migrate(&db, sqlx::migrate!("../migrations"))
-        .await
-        .context("run migrations")?;
+    // 过渡期的单体拥有全部 schema：按依赖顺序（Apollo 在前）逐个迁移。
+    hermes::db::migrate_all(&db).await.context("run migrations")?;
+    if command.as_deref() == Some("migrate") {
+        tracing::info!("migrations done");
+        return Ok(());
+    }
 
     let apollo = apollo::Apollo::new(db.clone(), config.apollo)?;
     if command.as_deref() == Some("token") {
@@ -166,11 +174,11 @@ async fn main() -> anyhow::Result<()> {
     match (bus, config.hermes_manager, config.hermes) {
         (Some(bus), Some(m), _) => {
             let key = m.key().map_err(anyhow::Error::msg)?;
+            let source = hermes_svc::manager::RecipientSource::local(recipient, key);
             drop(hermes_svc::manager::spawn_dispatcher(
                 db.clone(),
                 bus,
-                recipient,
-                key,
+                source,
                 m.max_age(),
             ));
             tracing::info!("email goes over the bus to the Hermes sender");
@@ -196,6 +204,22 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    if let Some(addr) = config.internal_listen {
+        // 内部接口单独一个端口与路由表；同样记访问日志与指标（路由模板里只有账户 id，没有地址）。
+        let internal = apollo
+            .internal_router()
+            .route_layer(axum::middleware::from_fn(telemetry::observe));
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("bind internal_listen {addr}"))?;
+        tracing::info!(listen = %addr, "internal API started");
+        tokio::spawn(async move {
+            let serve = axum::serve(listener, internal.into_make_service_with_connect_info::<SocketAddr>());
+            if let Err(e) = serve.with_graceful_shutdown(shutdown()).await {
+                tracing::error!(error = %e, "internal API stopped");
+            }
+        });
+    }
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!(listen = %config.listen, "jus-server started");
     axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())

@@ -1,15 +1,17 @@
-//! Hermes 管理端：邮件的控制面。在 JP 上运行（这一阶段寄宿在 jus-server 里，收件人查询还要进程内的 Apollo）。
+//! Hermes 管理端：邮件的控制面，在 JP 上运行。可以寄宿在 jus-server 里，也可以独立运行（`hermes --role=manager`）。
 //!
 //! - 声明总线拓扑（`topology::reconcile`）；
 //! - 消费 `mail.requested.v1`，按请求 id 幂等记进账本 `hermes.outbox`；
-//! - 投递循环领取到期的信（与直连路径同一套租约），查出收件人、渲染正文，把地址与正文封给发信端的公钥，
-//!   发 `mail.outbound.v1`，记为已交付（`handed_at`，next_attempt_at 记为截止时间）；
+//! - 投递循环领取到期的信（与直连路径同一套租约），从 [`RecipientSource`] 取得封好的信（收件地址与渲染好的正文，
+//!   封给发信端的公钥），发 `mail.outbound.v1`，记为已交付（`handed_at`，next_attempt_at 记为截止时间）；
 //! - 消费 `mail.result.v1`：发出则记 sent_at 并清空正文，放弃则记原因；截止时间到了仍无回报的，记为失败；
 //! - 数死信（`hermes_mail_dead_total`），看发信端心跳（`hermes_sender_last_seen_seconds`）。
 //!
 //! 管理端从不转发别的服务的事件：各服务从自己的发件箱直接发布。
-//! 隐私：收件地址只以封装形式离开本进程，账本里从不存地址；日志里只有账本 id。
+//! 隐私：收件地址只以封装形式离开本进程，账本里从不存地址；日志里只有账本 id。独立运行时连封装都在 Apollo 里做，
+//! 本进程从头到尾不见明文地址与称呼。
 
+use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -24,6 +26,7 @@ use time::OffsetDateTime;
 use hermes::bus::Bus;
 use hermes::mail::{self, Lookup, Outcome};
 use jus_contracts::Envelope;
+use jus_contracts::internal::{NO_RECIPIENT, SealRequest, SealedMail, sealed_mail_path};
 use jus_contracts::mail::{DEAD_MAIL, DeadLetter, HEARTBEAT, MailRequest, MailResult, OUTBOUND, Outbound, Sealed};
 
 use crate::topology::{self, DEAD, MAIL, MANAGER_DEAD, MANAGER_REQUESTS, MANAGER_RESULTS};
@@ -31,8 +34,13 @@ use crate::topology::{self, DEAD, MAIL, MANAGER_DEAD, MANAGER_REQUESTS, MANAGER_
 /// `[hermes_manager]` 配置段。
 #[derive(Clone, Deserialize)]
 pub struct Config {
-    /// 发信端的 X25519 公钥（Base64，`hermes keygen-seal` 打印）。
-    pub seal_public_key: String,
+    /// 发信端的 X25519 公钥（Base64，`hermes keygen-seal` 打印）。寄宿在 jus-server 里（进程内查收件人）时由本进程封装，
+    /// 必须配置；经 Apollo 内部接口时不需要（Apollo 用 `[apollo] mail_seal_public_key`，同一把公钥）。
+    #[serde(default)]
+    pub seal_public_key: Option<String>,
+    /// Apollo 内部接口的地址，例如 `http://apollo-internal.jus.svc:8081`。独立的管理端经它取得封好的信。
+    #[serde(default)]
+    pub apollo_internal_url: Option<String>,
     /// 从请求算起，最多等多少小时；过了就放弃（与直连路径相同）。
     #[serde(default = "default_max_age_hours")]
     pub max_age_hours: u64,
@@ -44,8 +52,12 @@ fn default_max_age_hours() -> u64 {
 
 impl Config {
     pub fn key(&self) -> Result<PublicKey, String> {
+        let raw = self
+            .seal_public_key
+            .as_deref()
+            .ok_or("[hermes_manager] seal_public_key is required to seal in this process")?;
         let bytes = STANDARD
-            .decode(self.seal_public_key.trim())
+            .decode(raw.trim())
             .map_err(|e| format!("seal_public_key: {e}"))?;
         PublicKey::from_slice(&bytes).map_err(|_| "seal_public_key must be 32 bytes".to_owned())
     }
@@ -62,6 +74,90 @@ pub fn seal(key: &PublicKey, sealed: &Sealed) -> String {
         .seal(&mut crypto_box::aead::OsRng, &plain)
         .expect("sealing to a valid key cannot fail");
     STANDARD.encode(boxed)
+}
+
+/// 取得一封信封好的内容：`Ok(Some(Base64 密文))`；`Ok(None)` 表示账户没有通知邮箱（放弃这封信）；
+/// `Err` 是暂时故障（这封信留在账本里，按退避重试）。错误里没有地址。
+pub type Sealing = Result<Option<String>, String>;
+
+type LookupFn = Box<dyn Fn(AccountId) -> Pin<Box<dyn Future<Output = Lookup> + Send>> + Send + Sync>;
+
+/// 经 Apollo 内部接口取封好的信的上限。超时就当暂时故障，信留在账本里重试。
+const APOLLO_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// 收件人从哪里来。地址归 Apollo，Hermes 只负责交付。
+pub enum RecipientSource {
+    /// 进程内（寄宿在 jus-server 里）：组合根注入的查询给出明文收件人，本进程渲染正文并封装。
+    Local { lookup: LookupFn, key: PublicKey },
+    /// Apollo 的内部接口（独立的管理端）：Apollo 查出收件人、渲染并封装，本进程只拿到密文。
+    /// 投递循环逐封处理，每个副本同时最多一个请求在途；每个请求 2 秒为限。
+    Apollo { http: reqwest::Client, base: String },
+}
+
+impl RecipientSource {
+    pub fn local<L, F>(lookup: L, key: PublicKey) -> Self
+    where
+        L: Fn(AccountId) -> F + Send + Sync + 'static,
+        F: Future<Output = Lookup> + Send + 'static,
+    {
+        Self::Local {
+            lookup: Box::new(move |a| Box::pin(lookup(a))),
+            key,
+        }
+    }
+
+    pub fn apollo(base_url: &str) -> Result<Self, String> {
+        let base = base_url.trim_end_matches('/').to_owned();
+        if !(base.starts_with("http://") || base.starts_with("https://")) {
+            return Err(format!("apollo_internal_url must be an http(s) URL, got {base:?}"));
+        }
+        let http = reqwest::Client::builder()
+            .timeout(APOLLO_TIMEOUT)
+            .connect_timeout(APOLLO_TIMEOUT)
+            // 正文只发给配置的这一个地址，不跟随重定向。
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| format!("http client: {e}"))?;
+        Ok(Self::Apollo { http, base })
+    }
+
+    /// 为一封信取得封好的内容（见 [`Sealing`]）。
+    pub async fn seal(&self, account: AccountId, paragraphs: &[String]) -> Sealing {
+        match self {
+            Self::Local { lookup, key } => Ok(lookup(account).await?.map(|to| {
+                let sealed = Sealed {
+                    to: to.email,
+                    html: mail::render(&to.name, paragraphs),
+                };
+                seal(key, &sealed)
+            })),
+            Self::Apollo { http, base } => {
+                let url = format!("{base}{}", sealed_mail_path(account.get() as i64));
+                let request = SealRequest {
+                    paragraphs: paragraphs.to_vec(),
+                };
+                let res = http
+                    .post(url)
+                    .json(&request)
+                    .send()
+                    .await
+                    .map_err(|e| format!("apollo: {}", e.without_url()))?;
+                let status = res.status();
+                if status == reqwest::StatusCode::OK {
+                    let body: SealedMail = res.json().await.map_err(|e| format!("apollo: {}", e.without_url()))?;
+                    return Ok(Some(body.sealed));
+                }
+                // 只有 Apollo 明说“没有收件人”才放弃；别的 404（地址配错、打到了别的服务）按暂时故障重试。
+                if status == reqwest::StatusCode::NOT_FOUND
+                    && let Ok(v) = res.json::<serde_json::Value>().await
+                    && v["message"] == NO_RECIPIENT
+                {
+                    return Ok(None);
+                }
+                Err(format!("apollo: {status}"))
+            }
+        }
+    }
 }
 
 /// 一条消息的处理结果：确认，或稍后重投（数据库暂时故障等）。
@@ -159,15 +255,13 @@ const PUBLISH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 投递一轮：逐封领取到期的信，交给总线。返回本轮领取的封数。
 /// `publish(主题, 消息 id, 载荷)` 发到 JetStream 并等 PubAck。
-pub async fn dispatch<L, P, E>(
+pub async fn dispatch<P, E>(
     db: &PgPool,
-    recipient: impl Fn(AccountId) -> L,
-    key: &PublicKey,
+    source: &RecipientSource,
     max_age: Duration,
     publish: impl Fn(&'static str, String, Vec<u8>) -> P,
 ) -> sqlx::Result<usize>
 where
-    L: Future<Output = Lookup>,
     P: Future<Output = Result<bool, E>>,
     E: std::fmt::Display,
 {
@@ -191,35 +285,33 @@ where
         } else {
             match AccountId::new(row.get::<i64, _>("account_id") as u64) {
                 None => Outcome::Failed("no notification email".into()),
-                Some(a) => match recipient(a).await {
-                    Err(e) => Outcome::Retry(format!("recipient lookup: {e}")),
-                    Ok(None) => Outcome::Failed("no notification email".into()),
-                    Ok(Some(to)) => {
-                        let paragraphs: Vec<String> = serde_json::from_value(row.get("paragraphs")).unwrap_or_default();
-                        let sealed = Sealed {
-                            to: to.email,
-                            html: mail::render(&to.name, &paragraphs),
-                        };
-                        let outbound = Outbound {
-                            id,
-                            attempt,
-                            subject: subject.clone(),
-                            sealed: seal(key, &sealed),
-                            expires_at: deadline,
-                        };
-                        let body = serde_json::to_vec(&outbound).expect("plain struct serializes");
-                        let msg_id = format!("hermes.mail.{id}.{attempt}");
-                        match tokio::time::timeout(PUBLISH_TIMEOUT, publish(OUTBOUND, msg_id, body)).await {
-                            Ok(Ok(_)) => {
-                                handed_over(db, id, deadline).await?;
-                                tracing::info!(target: "activity", action = "hermes.email.handoff", id, "email handed to the sender");
-                                continue;
+                Some(a) => {
+                    let paragraphs: Vec<String> = serde_json::from_value(row.get("paragraphs")).unwrap_or_default();
+                    match source.seal(a, &paragraphs).await {
+                        Err(e) => Outcome::Retry(format!("recipient lookup: {e}")),
+                        Ok(None) => Outcome::Failed("no notification email".into()),
+                        Ok(Some(sealed)) => {
+                            let outbound = Outbound {
+                                id,
+                                attempt,
+                                subject: subject.clone(),
+                                sealed,
+                                expires_at: deadline,
+                            };
+                            let body = serde_json::to_vec(&outbound).expect("plain struct serializes");
+                            let msg_id = format!("hermes.mail.{id}.{attempt}");
+                            match tokio::time::timeout(PUBLISH_TIMEOUT, publish(OUTBOUND, msg_id, body)).await {
+                                Ok(Ok(_)) => {
+                                    handed_over(db, id, deadline).await?;
+                                    tracing::info!(target: "activity", action = "hermes.email.handoff", id, "email handed to the sender");
+                                    continue;
+                                }
+                                Ok(Err(e)) => Outcome::Retry(format!("bus: {e}")),
+                                Err(_) => Outcome::Retry("bus: publish timed out".into()),
                             }
-                            Ok(Err(e)) => Outcome::Retry(format!("bus: {e}")),
-                            Err(_) => Outcome::Retry("bus: publish timed out".into()),
                         }
                     }
-                },
+                }
             }
         };
         let done = mail::record(db, id, &outcome, max_age).await?;
@@ -293,7 +385,7 @@ where
 }
 
 /// 控制面的后台任务：声明拓扑（失败就退避重试，不阻塞启动），然后消费请求、回报与死信，盯着发信端心跳。
-/// 不含投递循环：它要查收件人，见 `spawn_dispatcher`。
+/// 不含投递循环：它要收件人来源，见 `spawn_dispatcher`。
 pub fn spawn(db: PgPool, bus: Bus) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut backoff = Duration::from_secs(1);
@@ -360,24 +452,20 @@ async fn heartbeat(bus: Bus) {
     }
 }
 
-/// 投递循环。收件人查询由组合根注入（账户归 Apollo）。没有查询能力的地方不要启动它：信会留在账本里等。
-pub fn spawn_dispatcher<L>(
+/// 投递循环。收件人从 `source` 来：寄宿在 jus-server 里是进程内查询，独立运行是 Apollo 的内部接口。
+pub fn spawn_dispatcher(
     db: PgPool,
     bus: Bus,
-    recipient: impl Fn(AccountId) -> L + Send + Sync + 'static,
-    key: PublicKey,
+    source: RecipientSource,
     max_age: Duration,
-) -> tokio::task::JoinHandle<()>
-where
-    L: Future<Output = Lookup> + Send,
-{
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let publish = |subject: &'static str, id: String, body: Vec<u8>| {
             let bus = bus.clone();
             async move { bus.publish(subject, &id, body).await }
         };
         loop {
-            match dispatch(&db, &recipient, &key, max_age, publish).await {
+            match dispatch(&db, &source, max_age, publish).await {
                 Ok(n) if n > 0 => continue,
                 Ok(_) => {}
                 Err(e) => tracing::error!(error = %e, "email ledger unavailable"),
@@ -404,7 +492,8 @@ pub(crate) mod tests {
     fn sealed_recipient_opens_only_with_the_secret_key() {
         let (secret, public) = keypair();
         let config = Config {
-            seal_public_key: STANDARD.encode(public.as_bytes()),
+            seal_public_key: Some(STANDARD.encode(public.as_bytes())),
+            apollo_internal_url: None,
             max_age_hours: 72,
         };
         let key = config.key().unwrap();
@@ -420,9 +509,20 @@ pub(crate) mod tests {
         let opened: Sealed = serde_json::from_slice(&plain).unwrap();
         assert_eq!(opened.to, "jian@example.com");
         assert!(keypair().0.unseal(&STANDARD.decode(&sealed).unwrap()).is_err());
+        let unset = Config {
+            seal_public_key: None,
+            apollo_internal_url: Some("http://apollo-internal:8081".into()),
+            max_age_hours: 72,
+        };
+        assert!(
+            unset.key().is_err(),
+            "经 Apollo 封装时不需要本进程的公钥，进程内封装则必须有"
+        );
+        assert!(RecipientSource::apollo("apollo-internal:8081").is_err());
         assert!(
             Config {
-                seal_public_key: "AAAA".into(),
+                seal_public_key: Some("AAAA".into()),
+                apollo_internal_url: None,
                 max_age_hours: 1
             }
             .key()
@@ -481,7 +581,7 @@ pub(crate) mod tests {
         };
         let _serial = crate::TEST_DB.lock().await;
         let db = PgPool::connect(&url).await.unwrap();
-        hermes::db::migrate(&db, sqlx::migrate!("../migrations")).await.unwrap();
+        hermes::db::migrate_all(&db).await.unwrap();
         sqlx::query("UPDATE hermes.outbox SET failure = 'test reset' WHERE sent_at IS NULL AND failure IS NULL")
             .execute(&db)
             .await
@@ -490,12 +590,15 @@ pub(crate) mod tests {
         let tag = format!("test.{jian}");
         let max_age = Duration::from_secs(72 * 3600);
         let (secret, key) = keypair();
-        let directory = move |a: AccountId| {
-            std::future::ready(Ok((a.get() as i64 == jian).then(|| Recipient {
-                email: "jian@example.com".into(),
-                name: "Jian".into(),
-            })))
-        };
+        let directory = RecipientSource::local(
+            move |a: AccountId| {
+                std::future::ready(Ok((a.get() as i64 == jian).then(|| Recipient {
+                    email: "jian@example.com".into(),
+                    name: "Jian".into(),
+                })))
+            },
+            key.clone(),
+        );
         let published = Mutex::new(Vec::<(String, String, Vec<u8>)>::new());
         let fail = std::sync::atomic::AtomicBool::new(false);
         let publish = |subject: &'static str, id: String, body: Vec<u8>| {
@@ -521,7 +624,7 @@ pub(crate) mod tests {
         assert!(matches!(admit(&db, b"not json").await, Handled::Done));
 
         // 交付：封装后发出，账本记为已交付、推到截止时间，不再领取。
-        assert_eq!(dispatch(&db, directory, &key, max_age, publish).await.unwrap(), 1);
+        assert_eq!(dispatch(&db, &directory, max_age, publish).await.unwrap(), 1);
         assert_eq!(state(&db, &a).await, (1, true, false, None, 1));
         let (subject, msg_id, body) = published.lock().unwrap().pop().unwrap();
         assert_eq!(subject, OUTBOUND);
@@ -532,7 +635,7 @@ pub(crate) mod tests {
             serde_json::from_slice(&secret.unseal(&STANDARD.decode(&outbound.sealed).unwrap()).unwrap()).unwrap();
         assert_eq!(opened.to, "jian@example.com");
         assert!(opened.html.contains("Hello Jian!"));
-        assert_eq!(dispatch(&db, directory, &key, max_age, publish).await.unwrap(), 0);
+        assert_eq!(dispatch(&db, &directory, max_age, publish).await.unwrap(), 0);
 
         // 回报发出：记 sent_at、清空正文；重复回报与迟到的失败都不改动。
         let sent = MailResult {
@@ -555,7 +658,7 @@ pub(crate) mod tests {
         let b = format!("{tag}.b");
         admit(&db, &envelope(&b, jian, "b")).await;
         fail.store(true, std::sync::atomic::Ordering::SeqCst);
-        dispatch(&db, directory, &key, max_age, publish).await.unwrap();
+        dispatch(&db, &directory, max_age, publish).await.unwrap();
         assert_eq!(state(&db, &b).await, (1, false, false, None, 1));
         fail.store(false, std::sync::atomic::Ordering::SeqCst);
         sqlx::query("UPDATE hermes.outbox SET next_attempt_at = now() WHERE request_id = $1")
@@ -564,7 +667,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         published.lock().unwrap().clear();
-        dispatch(&db, directory, &key, max_age, publish).await.unwrap();
+        dispatch(&db, &directory, max_age, publish).await.unwrap();
         assert_eq!(state(&db, &b).await, (2, true, false, None, 1));
         let msg_id = published.lock().unwrap().pop().unwrap().1;
         assert!(msg_id.ends_with(".1"), "第二次交付换了消息 id：{msg_id}");
@@ -575,7 +678,7 @@ pub(crate) mod tests {
             .execute(&db)
             .await
             .unwrap();
-        dispatch(&db, directory, &key, max_age, publish).await.unwrap();
+        dispatch(&db, &directory, max_age, publish).await.unwrap();
         let (_, _, sent, failure, _) = state(&db, &b).await;
         assert!(!sent && failure.unwrap().contains("deadline"));
         let (subject, _, body) = published.lock().unwrap().pop().unwrap();
@@ -587,7 +690,7 @@ pub(crate) mod tests {
         let c = format!("{tag}.c");
         admit(&db, &envelope(&c, nobody, "c")).await;
         published.lock().unwrap().clear();
-        dispatch(&db, directory, &key, max_age, publish).await.unwrap();
+        dispatch(&db, &directory, max_age, publish).await.unwrap();
         assert_eq!(state(&db, &c).await.3.as_deref(), Some("no notification email"));
         assert!(published.lock().unwrap().is_empty());
 

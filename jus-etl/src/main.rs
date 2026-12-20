@@ -134,10 +134,7 @@ async fn main() -> anyhow::Result<()> {
     let pg_pool = PgPool::connect(&config.database_url)
         .await
         .context("connect to PostgreSQL")?;
-    sqlx::migrate!("../migrations")
-        .run(&pg_pool)
-        .await
-        .context("run migrations")?;
+    hermes::db::migrate_all(&pg_pool).await.context("run migrations")?;
     let mut pg = pg_pool.acquire().await?.detach();
     let existing: i64 = sqlx::query_scalar("SELECT count(*) FROM apollo.account")
         .fetch_one(&mut pg)

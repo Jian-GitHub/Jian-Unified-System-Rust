@@ -276,7 +276,7 @@ pub(crate) mod flow {
     pub(crate) async fn setup() -> Option<(PgPool, Arc<Apollo>, AccountId, String)> {
         let url = std::env::var("JUS_TEST_DATABASE_URL").ok()?;
         let db = PgPool::connect(&url).await.unwrap();
-        sqlx::migrate!("../migrations").run(&db).await.unwrap();
+        hermes::db::migrate_all(&db).await.unwrap();
         let apollo = Apollo::new(db.clone(), apollo::Config::ephemeral("https://id.test")).unwrap();
         let (account, token) = apollo::grant::grant_for_tests(&apollo, Scope::JQUANTUM).await;
         Some((db, apollo, account, token))

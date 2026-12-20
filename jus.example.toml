@@ -3,6 +3,7 @@
 
 database_url = "postgres://jus:password@localhost:5432/jus"
 listen = "0.0.0.0:8080"
+# internal_listen = "0.0.0.0:8081"   # 只给集群内服务的内部接口（Apollo 的 /internal/v1/…）；k8s 里只建集群内 Service，网关不路由
 cors_origins = ["https://account.example.com", "https://hephaestus.example.com"]
 
 [apollo]
@@ -13,6 +14,7 @@ grant_days = 90            # 子系统令牌有效期
 # issuer = "https://account.jianunifiedsystem.com"   # 令牌的 iss，各服务验签配置须一致
 # publish_revocations = false   # 吊销经事件发件箱与 NATS KV 送达各服务；部署 NATS（[bus]）之后再打开
 # geoip = "/data/GeoLite2-Country.mmdb"
+# mail_seal_public_key = "…"    # 发信端公钥（`hermes keygen-seal` 打印）：内部接口为独立的 Hermes 管理端封装收件人
 
 [apollo.keys]
 email_public = "…"         # ML-KEM-768 公钥（Base64），与 Go 版兼容
@@ -77,7 +79,7 @@ from = "noreply@example.com"
 # name = "jus-server"                # 也是 NATS 用户名
 
 # [hermes_manager]         # 与 [bus] 一起配置时，邮件经总线交给家里的发信端，不再直连上面的 SMTP
-# seal_public_key = "…"    # `hermes keygen-seal` 打印的发信端公钥
+# seal_public_key = "…"    # `hermes keygen-seal` 打印的发信端公钥（寄宿在这里时由本进程封装）
 # max_age_hours = 72
 
 [telemetry]                # 可观测性；整节可省略：仍有 JSON 日志与本地指标端口

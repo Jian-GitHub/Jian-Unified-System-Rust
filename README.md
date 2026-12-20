@@ -30,6 +30,7 @@ apollo/             Apollo 外壳：每个功能一个文件，用例与路由�
   oauth.rs          GitHub / Google 登录与绑定、一次性 handoff 码
   grant.rs          子系统令牌、JWKS、在线校验
   sso.rs            浏览器 SSO（授权码 + PKCE）、Google Sheets 代理
+  internal.rs       集群内部接口（单独端口 internal_listen）：为 Hermes 管理端封装收件人与正文，只交出密文
   http.rs store.rs crypto.rs   共用：登录态提取、Postgres、密码学
 hephaestus-core/    Hephaestus 纯内核：收入记录、AimerHQ 工资规则、导入预览、报表
   record.rs         记录、覆盖层、汇总、周期、CSV 导出
@@ -44,18 +45,19 @@ jquantum/           JQuantum 外壳
   lib.rs            提交、取结果、集群信息（Python 客户端的接口）
   worker.rs         计算节点：心跳、取作业、mpicxx 编译、mpirun 执行
 hermes/             通信基座：每个服务都链接它；不依赖任何业务上下文、apollo-guard 与 hermes-svc（CI 检查）
-  db.rs             连接池（超时、application_name）与回滚安全的启动迁移
+  db.rs             连接池（超时、application_name）与回滚安全的启动迁移：按 schema 迁移、从拆分前的记录基线
   http.rs           HTTP 外壳：错误与信封、请求体、活动审计、客户端 IP、恒定时间比较
   bus.rs            NATS JetStream 连接与发布（Nats-Msg-Id 去重）、各服务的事件发件箱与转发循环
   mail.rs           通知邮件：事务内写发件箱，后台经 SMTP 投递；收件人由组合根注入；经总线请求发信
 hermes-svc/         Hermes 的服务：管理端与家里的发信端，二进制 hermes；业务服务不链接它
   topology.rs       总线拓扑即代码：stream、消费者、KV 桶，按服务生成的 NATS 权限（特性 manager）
-  manager.rs        管理端：请求入账、封装收件地址交给总线、记回报、数死信、看发信端心跳（特性 manager）
+  manager.rs        管理端：请求入账、取封好的信（进程内封装或经 Apollo 内部接口）交给总线、记回报、数死信、看心跳（特性 manager）
   sender.rs         家里的发信端：拉信、打开封装、交给本机 Postfix、回报；已发日志去重（特性 sender）
-  main.rs           hermes 二进制：--role=manager|sender、nats-config、keygen-seal、keygen-nkey（特性 cli）
+  main.rs           hermes 二进制：--role=manager [--migrate-only]|sender、nats-config、keygen-seal、keygen-nkey（特性 cli）
 jus-etl/            一次性迁移 Go 版 MySQL → PostgreSQL（默认演练并回滚，打印报告）
   apollo.rs         账户重放成凭证事件、Passkey 格式转换、联系方式加密
-migrations/         PostgreSQL 迁移（每个上下文一个 schema）
+migrations/         PostgreSQL 迁移：每个服务一个目录、一个 schema（apollo/ hephaestus/ jquantum/ hermes/），
+                    legacy/ 是拆分前的七条（冻结，只供基线与回滚）
 deploy/             镜像（jus-server、JQuantum 计算节点、Hermes 发信端）与 k8s 清单
 jus.example.toml    配置样例
 spec/apollo.md      Apollo 的全部不变量，一个文件写完
@@ -94,11 +96,27 @@ VictoriaLogs 14 天且不超过 4 GiB、Grafana 与 JUS 仪表盘），`istio.ya
 每个服务都必须能单独回滚（`kubectl rollout undo`），所以迁移采用「扩展—收缩」两步走，CI 检查
 （`tools/check-migrations.sh`）：
 
+- **每个服务只迁移自己的 schema**：迁移放在 `migrations/<schema>/`，应用记录在 `<schema>._sqlx_migrations`
+  （`hermes::db::migrate_schema`）。依赖顺序是 apollo → hephaestus → jquantum → hermes（外键指向 `apollo.account`，
+  部分表以 Apollo、Hephaestus 的同名表为模板）：过渡期的 jus-server 按这个顺序全部迁移，拆开的服务部署时 Apollo 在前。
+  新迁移只建、改本服务 schema 里的对象。
 - **已有迁移不可变**：已合入的迁移文件不许修改、删除、改名；要改结构就加一条新迁移。
 - **新迁移只做扩展**：加表、加可空列或带默认值的列、加索引。旧版本代码必须能在新结构上照常读写。
 - **收缩单独一步**：`DROP TABLE/COLUMN`、`RENAME`、改列类型、`SET NOT NULL` 只能在不再读写它的版本
   全部下线之后做，并在文件里写一行 `-- contract: <理由>`。
 - 启动时忽略库里「已应用但本二进制不认识」的迁移（回滚后的旧镜像正是这种情况），已知迁移的校验和不符仍拒绝启动。
+
+**拆分（唯一一次改写）**：拆分前的七条迁移跨 schema，记在 `public._sqlx_migrations`。它们原样（100% 相同）移进
+`migrations/legacy/` 冻结，按 schema 拆成同版本号的文件，语句逐字相同（测试 `split_is_faithful` 核对），唯一的差别是
+`CREATE SCHEMA` 加了 `IF NOT EXISTS`（记录表就在该 schema 里，要先建 schema）。CI 只在这一次允许顶层迁移移进
+`legacy/`；之后顶层没有迁移，`legacy/` 不许再动，新迁移也不许复用旧版本号。
+
+- **基线**：某个 schema 还没有任何记录、而 `public._sqlx_migrations` 存在时（生产库），把本 schema 中版本已记在
+  那里的迁移直接记为已应用，不重跑；旧记录的校验和必须与 `legacy/` 相符。在 sqlx 的迁移锁里、一个事务完成，
+  几个 Pod 同时启动也只做一次。
+- **两个方向的回滚**：拆分前的镜像只认 `public._sqlx_migrations` 与七条旧迁移。新镜像在某个旧版本拆出的各部分都已
+  应用后把它补记进 `public` 表（新镜像从头建的库也一样），所以旧镜像回滚上来什么都不重跑；拆分之后的新迁移只记在
+  各 schema 自己的表里，旧镜像看不到，照常启动。
 
 ## 开发
 
@@ -111,6 +129,7 @@ cargo clippy --all-targets -- -D warnings
 JUS_TEST_DATABASE_URL=postgres://postgres@localhost:5432/jus cargo test
 
 cargo run -p jus-server -- keygen   # 生成密钥
+JUS_CONFIG=jus.toml cargo run -p jus-server -- migrate   # 只迁移（全部 schema，按依赖顺序）就退出
 JUS_CONFIG=jus.toml cargo run -p jus-server
 JUS_CONFIG=jus.toml cargo run -p jus-server -- worker   # JQuantum 计算节点（需要 MPI 与 QuEST）
 

@@ -322,7 +322,7 @@ mod tests {
             return;
         };
         let db = PgPool::connect(&url).await.unwrap();
-        sqlx::migrate!("../migrations").run(&db).await.unwrap();
+        hermes::db::migrate_all(&db).await.unwrap();
         const TABLE: SnapshotTable = SnapshotTable::new("jquantum");
         sqlx::query("DELETE FROM jquantum.revocation_snapshot")
             .execute(&db)

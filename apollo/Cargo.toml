@@ -33,6 +33,7 @@ bcrypt.workspace = true
 ml-kem.workspace = true
 aes-gcm.workspace = true
 ed25519-dalek.workspace = true
+crypto_box.workspace = true
 webauthn-rs.workspace = true
 maxminddb.workspace = true
 anyhow.workspace = true

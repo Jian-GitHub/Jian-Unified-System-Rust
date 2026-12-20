@@ -415,7 +415,7 @@ mod tests {
         };
         let _serial = crate::TEST_DB.lock().await;
         let db = sqlx::PgPool::connect(&db_url).await.unwrap();
-        hermes::db::migrate(&db, sqlx::migrate!("../migrations")).await.unwrap();
+        hermes::db::migrate_all(&db).await.unwrap();
         sqlx::query("UPDATE hermes.outbox SET failure = 'test reset' WHERE sent_at IS NULL AND failure IS NULL")
             .execute(&db)
             .await
@@ -458,16 +458,6 @@ mod tests {
             .map(|p| format!("{p}.{tag}@example.com"))
             .collect();
         let book: Vec<(i64, String)> = accounts.iter().copied().zip(emails.iter().cloned()).collect();
-        let directory = move |a: jus_kernel::AccountId| {
-            let hit = book
-                .iter()
-                .find(|(id, _)| *id == a.get() as i64)
-                .map(|(_, e)| e.clone());
-            std::future::ready(Ok(hit.map(|email| mail::Recipient {
-                email,
-                name: "Jian".into(),
-            })))
-        };
 
         // 业务在自己的事务里请求发信，转发循环发到总线。
         const JQ: hermes::bus::Outbox = hermes::bus::Outbox::new("jquantum");
@@ -493,6 +483,19 @@ mod tests {
         // 管理端：入账与回报的消费者在后台；交付由测试驱动。
         let manager = crate::manager::spawn(db.clone(), bus.clone());
         let (secret, key) = crate::manager::tests::keypair();
+        let directory = crate::manager::RecipientSource::local(
+            move |a: jus_kernel::AccountId| {
+                let hit = book
+                    .iter()
+                    .find(|(id, _)| *id == a.get() as i64)
+                    .map(|(_, e)| e.clone());
+                std::future::ready(Ok(hit.map(|email| mail::Recipient {
+                    email,
+                    name: "Jian".into(),
+                })))
+            },
+            key.clone(),
+        );
         let dir = std::env::temp_dir().join(format!("hermes-e2e-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("seal.key"), STANDARD.encode(secret.to_bytes())).unwrap();
@@ -523,7 +526,7 @@ mod tests {
         let max_age = Duration::from_secs(72 * 3600);
         let mut settled = false;
         for _ in 0..150 {
-            crate::manager::dispatch(&db, &directory, &key, max_age, |s, id, b| {
+            crate::manager::dispatch(&db, &directory, max_age, |s, id, b| {
                 let bus = bus.clone();
                 async move { bus.publish(s, &id, b).await }
             })
@@ -601,6 +604,162 @@ mod tests {
         manager.abort();
         sqlx::query("DELETE FROM apollo.account WHERE id = ANY($1)")
             .bind(&accounts)
+            .execute(&db)
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// 端到端（需要 PostgreSQL 与 NATS）：独立的管理端经 Apollo 的内部接口（真实路由、单独端口）取封好的信 →
+    /// 总线 → 发信端 → 假 SMTP。管理端从头到尾不见明文：它拿到的、交给总线的、记在账本里的都没有地址与称呼。
+    /// Apollo 不可达时信留在账本里按退避重试；没有通知邮箱的放弃。
+    #[cfg(feature = "manager")]
+    #[tokio::test]
+    async fn standalone_manager_gets_sealed_mail_from_apollo() {
+        use crate::manager::RecipientSource;
+        let (Ok(db_url), Ok(nats_url)) = (
+            std::env::var("JUS_TEST_DATABASE_URL"),
+            std::env::var("JUS_TEST_NATS_URL"),
+        ) else {
+            return;
+        };
+        let _serial = crate::TEST_DB.lock().await;
+        let db = sqlx::PgPool::connect(&db_url).await.unwrap();
+        hermes::db::migrate_all(&db).await.unwrap();
+        sqlx::query("UPDATE hermes.outbox SET failure = 'test reset' WHERE sent_at IS NULL AND failure IS NULL")
+            .execute(&db)
+            .await
+            .unwrap();
+        let bus = hermes::bus::connect(&hermes::bus::Config {
+            url: nats_url,
+            nkey_file: None,
+            creds_file: None,
+            name: "hermes-e2e-apollo".into(),
+        })
+        .await
+        .unwrap();
+        crate::topology::reconcile(bus.jetstream()).await.unwrap();
+        for s in [crate::topology::MAIL, MAIL_OUTBOUND] {
+            bus.jetstream().get_stream(s).await.unwrap().purge().await.unwrap();
+        }
+
+        // Apollo：配置发信端公钥，内部接口挂在单独的端口上。
+        let (secret, public) = crate::manager::tests::keypair();
+        let mut ac = apollo::Config::ephemeral("https://id.test");
+        ac.mail_seal_public_key = Some(STANDARD.encode(public.as_bytes()));
+        let apollo = apollo::Apollo::new(db.clone(), ac).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let internal = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(axum::serve(listener, apollo.internal_router()).into_future());
+
+        let ada = crate::manager::tests::account(&db).await;
+        let nobody = crate::manager::tests::account(&db).await;
+        let email = format!("ada.{ada}@example.com");
+        sqlx::query("UPDATE apollo.account SET given_name = 'Ada', notification_email = $2 WHERE id = $1")
+            .bind(ada)
+            .bind(apollo::account::seal_for_tests(&apollo, &email))
+            .execute(&db)
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for a in [ada, nobody] {
+            let mut conn = db.acquire().await.unwrap();
+            let account = jus_kernel::AccountId::new(a as u64).unwrap();
+            mail::enqueue(&mut conn, account, "standalone", &["sealed by Apollo"])
+                .await
+                .unwrap();
+            ids.push(
+                sqlx::query_scalar::<_, i64>("SELECT max(id) FROM hermes.outbox")
+                    .fetch_one(&db)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let ledger = |id: i64| {
+            let db = db.clone();
+            async move {
+                sqlx::query_as::<_, (i32, bool, bool, Option<String>, String)>(
+                    "SELECT attempts, handed_at IS NOT NULL, sent_at IS NOT NULL, failure, row_to_json(o)::text
+                     FROM hermes.outbox o WHERE id = $1",
+                )
+                .bind(id)
+                .fetch_one(&db)
+                .await
+                .unwrap()
+            }
+        };
+        let max_age = Duration::from_secs(72 * 3600);
+        let publish = |s: &'static str, id: String, b: Vec<u8>| {
+            let bus = bus.clone();
+            async move { bus.publish(s, &id, b).await }
+        };
+
+        // Apollo 不可达：两封都留在账本里退避重试，没有放弃。
+        let down = RecipientSource::apollo("http://127.0.0.1:1").unwrap();
+        assert_eq!(crate::manager::dispatch(&db, &down, max_age, publish).await.unwrap(), 2);
+        for id in &ids {
+            let (attempts, handed, sent, failure, _) = ledger(*id).await;
+            assert_eq!((attempts, handed, sent, failure), (1, false, false, None));
+        }
+        sqlx::query("UPDATE hermes.outbox SET next_attempt_at = now() WHERE id = ANY($1)")
+            .bind(&ids)
+            .execute(&db)
+            .await
+            .unwrap();
+
+        // 管理端拿到的只有密文。
+        let source = RecipientSource::apollo(&internal).unwrap();
+        let account = jus_kernel::AccountId::new(ada as u64).unwrap();
+        let sealed = source.seal(account, &["x".into()]).await.unwrap().unwrap();
+        assert!(!sealed.contains("ada.") && !sealed.contains("Ada"));
+        let opened: Sealed =
+            serde_json::from_slice(&secret.unseal(&STANDARD.decode(&sealed).unwrap()).unwrap()).unwrap();
+        assert_eq!(opened.to, email);
+
+        // 独立的管理端（记回报 + 投递循环）与发信端跑起来。
+        let manager = crate::manager::spawn(db.clone(), bus.clone());
+        let dispatcher = crate::manager::spawn_dispatcher(db.clone(), bus.clone(), source, max_age);
+        let dir = std::env::temp_dir().join(format!("hermes-e2e-apollo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("seal.key"), STANDARD.encode(secret.to_bytes())).unwrap();
+        let _ = std::fs::remove_file(dir.join("sent.log"));
+        let (port, received) = fake_smtp().await;
+        let config = Config {
+            smtp: relay(port),
+            secret_key_file: dir.join("seal.key"),
+            sent_log: dir.join("sent.log"),
+        };
+        let sender = tokio::spawn(Sender::new(bus.clone(), &config).unwrap().run());
+
+        let mut settled = false;
+        for _ in 0..100 {
+            let (_, _, sent, _, _) = ledger(ids[0]).await;
+            let (_, _, _, failure, _) = ledger(ids[1]).await;
+            if sent && failure.is_some() {
+                settled = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(settled, "有通知邮箱的发出，没有的放弃");
+        assert_eq!(ledger(ids[1]).await.3.as_deref(), Some("no notification email"));
+        let mails = received.lock().unwrap().clone();
+        assert_eq!(mails.len(), 1);
+        assert_eq!(mails[0].0, email);
+        assert!(mails[0].1.contains("Hello Ada!") && mails[0].1.contains("sealed by Apollo"));
+        for id in &ids {
+            let row = ledger(*id).await.4;
+            assert!(
+                !row.contains("ada.") && !row.contains("Ada"),
+                "账本里没有地址与称呼：{row}"
+            );
+        }
+
+        server.abort();
+        for task in [manager, dispatcher, sender] {
+            task.abort();
+        }
+        sqlx::query("DELETE FROM apollo.account WHERE id = ANY($1)")
+            .bind([ada, nobody])
             .execute(&db)
             .await
             .unwrap();

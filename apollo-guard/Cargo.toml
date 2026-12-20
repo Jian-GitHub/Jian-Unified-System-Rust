@@ -30,3 +30,5 @@ futures-util.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+# 只在测试里用来建表（迁移）；正常依赖仍不含 hermes（CI 用 -e normal 检查）。
+hermes.workspace = true

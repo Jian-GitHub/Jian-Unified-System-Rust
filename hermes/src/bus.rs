@@ -431,7 +431,7 @@ mod tests {
             return;
         };
         let db = PgPool::connect(&url).await.unwrap();
-        crate::db::migrate(&db, sqlx::migrate!("../migrations")).await.unwrap();
+        crate::db::migrate_all(&db).await.unwrap();
         sqlx::query("DELETE FROM hephaestus.event_outbox")
             .execute(&db)
             .await

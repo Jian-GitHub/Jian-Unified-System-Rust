@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 apollo.workspace = true
 apollo-core.workspace = true
+hermes.workspace = true
 jus-kernel.workspace = true
 anyhow.workspace = true
 base64.workspace = true

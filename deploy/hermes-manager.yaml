@@ -7,6 +7,9 @@
 #   [hermes_manager] apollo_internal_url = "http://apollo-internal.jus.svc:8081"
 #   [telemetry] otlp_endpoint = "http://otel-collector.observability:4318"   # 9464 出指标
 # jus.toml 顶层 hermes_control_plane = false 之后，jus-server 不再跑控制面，只剩这里一份。
+#
+# 数据库：每个服务自己的角色（hermes render 的 db-roles.sql）。口令在 Secret db-hermes-manager（user/password 给主容器，
+# migrator_user/migrator_password 给 initContainer），database_url 里不带用户名口令。回滚：改回 jus 的 DSN。
 apiVersion: v1
 kind: ServiceAccount
 metadata: { name: hermes-manager, namespace: jus }
@@ -32,9 +35,12 @@ spec:
       securityContext: { runAsUser: 10002, runAsGroup: 10002, runAsNonRoot: true, fsGroup: 10002 }
       initContainers:
         - name: migrate
-          image: docker.io/library/hermes:fp-ae791f43c6d3
+          image: docker.io/library/hermes:fp-46cf29286806
           imagePullPolicy: IfNotPresent
           args: ["--role=manager", "--migrate-only"]
+          env:
+            - { name: PGUSER, valueFrom: { secretKeyRef: { name: db-hermes-manager, key: migrator_user } } }
+            - { name: PGPASSWORD, valueFrom: { secretKeyRef: { name: db-hermes-manager, key: migrator_password } } }
           resources:
             requests: { cpu: 5m, memory: 16Mi }
             limits: { cpu: 300m, memory: 64Mi }
@@ -42,9 +48,12 @@ spec:
           volumeMounts: [{ name: config, mountPath: /etc/hermes, readOnly: true }]
       containers:
         - name: hermes-manager
-          image: docker.io/library/hermes:fp-ae791f43c6d3
+          image: docker.io/library/hermes:fp-46cf29286806
           imagePullPolicy: IfNotPresent
           args: ["--role=manager"]
+          env:
+            - { name: PGUSER, valueFrom: { secretKeyRef: { name: db-hermes-manager, key: user } } }
+            - { name: PGPASSWORD, valueFrom: { secretKeyRef: { name: db-hermes-manager, key: password } } }
           ports: [{ containerPort: 9464, name: metrics }]
           resources:
             requests: { cpu: 15m, memory: 24Mi }

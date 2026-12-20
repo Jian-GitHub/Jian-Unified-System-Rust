@@ -7,6 +7,9 @@
 #   jquantum-api.toml  见 README「JQuantum 独立部署」；jwks_url 指 apollo 的 Service
 #   nats.nkey          NATS 用户 jquantum 的种子（hermes keygen-nkey 生成，公钥在 render 的 users.toml）
 # 两个文件属主 10003、权限 600。
+#
+# 数据库：每个服务自己的角色（hermes render 的 db-roles.sql）。口令在 Secret db-jquantum-api（user/password 给主容器，
+# migrator_user/migrator_password 给 initContainer），database_url 里不带用户名口令。回滚：改回 jus 的 DSN。
 apiVersion: v1
 kind: ServiceAccount
 metadata: { name: jquantum, namespace: jus }
@@ -43,9 +46,12 @@ spec:
       securityContext: { runAsUser: 10003, runAsGroup: 10003, runAsNonRoot: true }
       initContainers:
         - name: migrate
-          image: docker.io/library/jquantum-api:fp-4f941670f7bc
+          image: docker.io/library/jquantum-api:fp-9645ebee0474
           imagePullPolicy: IfNotPresent
           args: ["--migrate-only"]
+          env:
+            - { name: PGUSER, valueFrom: { secretKeyRef: { name: db-jquantum-api, key: migrator_user } } }
+            - { name: PGPASSWORD, valueFrom: { secretKeyRef: { name: db-jquantum-api, key: migrator_password } } }
           resources:
             requests: { cpu: 10m, memory: 32Mi }
             limits: { cpu: 500m, memory: 128Mi }
@@ -53,8 +59,11 @@ spec:
           volumeMounts: [{ name: config, mountPath: /etc/jquantum, readOnly: true }]
       containers:
         - name: jquantum-api
-          image: docker.io/library/jquantum-api:fp-4f941670f7bc
+          image: docker.io/library/jquantum-api:fp-9645ebee0474
           imagePullPolicy: IfNotPresent
+          env:
+            - { name: PGUSER, valueFrom: { secretKeyRef: { name: db-jquantum-api, key: user } } }
+            - { name: PGPASSWORD, valueFrom: { secretKeyRef: { name: db-jquantum-api, key: password } } }
           ports:
             - { containerPort: 8080, name: http }
             - { containerPort: 9464, name: metrics }

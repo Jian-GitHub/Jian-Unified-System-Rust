@@ -5,6 +5,9 @@
 # 配置是 Secret apollo-config（不进仓库）：apollo.toml（由 jus.toml 的顶层与 [apollo] 整段生成，含密钥；
 # geoip 指向下面挂的库文件）+ nats.nkey（NATS 用户 apollo）。内容见 README「Apollo 独立部署」。
 # 回滚：apollo-api-vs 的 "/" 与 apollo-internal 的 selector 改回 jus-server（单体代码不变，一直在）。
+#
+# 数据库：每个服务自己的角色（hermes render 的 db-roles.sql）。口令在 Secret db-apollo（user/password 给主容器，
+# migrator_user/migrator_password 给 initContainer），database_url 里不带用户名口令。回滚：改回 jus 的 DSN。
 apiVersion: v1
 kind: ServiceAccount
 metadata: { name: apollo, namespace: jus }
@@ -41,9 +44,12 @@ spec:
       securityContext: { runAsUser: 10005, runAsGroup: 10005, runAsNonRoot: true, fsGroup: 10005 }
       initContainers:
         - name: migrate
-          image: docker.io/library/apollo:fp-5b8c1f752716
+          image: docker.io/library/apollo:fp-ea738d47b97a
           imagePullPolicy: IfNotPresent
           args: ["--migrate-only"]
+          env:
+            - { name: PGUSER, valueFrom: { secretKeyRef: { name: db-apollo, key: migrator_user } } }
+            - { name: PGPASSWORD, valueFrom: { secretKeyRef: { name: db-apollo, key: migrator_password } } }
           resources:
             requests: { cpu: 5m, memory: 32Mi }
             limits: { cpu: 500m, memory: 128Mi }
@@ -51,8 +57,11 @@ spec:
           volumeMounts: [{ name: config, mountPath: /etc/apollo, readOnly: true }]
       containers:
         - name: apollo
-          image: docker.io/library/apollo:fp-5b8c1f752716
+          image: docker.io/library/apollo:fp-ea738d47b97a
           imagePullPolicy: IfNotPresent
+          env:
+            - { name: PGUSER, valueFrom: { secretKeyRef: { name: db-apollo, key: user } } }
+            - { name: PGPASSWORD, valueFrom: { secretKeyRef: { name: db-apollo, key: password } } }
           ports:
             - { containerPort: 8080, name: http }
             - { containerPort: 8081, name: http-internal }

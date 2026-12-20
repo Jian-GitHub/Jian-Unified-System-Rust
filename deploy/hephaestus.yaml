@@ -8,6 +8,9 @@
 # [hephaestus.aimerhq]）生成：
 #   kubectl -n jus create secret generic hephaestus-config --from-file=hephaestus.toml=… --dry-run=client -o yaml | kubectl apply -f -
 # 内容见 README「Hephaestus 独立部署」。
+#
+# 数据库：每个服务自己的角色（hermes render 的 db-roles.sql）。口令在 Secret db-hephaestus（user/password 给主容器，
+# migrator_user/migrator_password 给 initContainer），database_url 里不带用户名口令。回滚：改回 jus 的 DSN。
 apiVersion: v1
 kind: ServiceAccount
 metadata: { name: hephaestus, namespace: jus }
@@ -44,9 +47,12 @@ spec:
       securityContext: { runAsUser: 10004, runAsGroup: 10004, runAsNonRoot: true, fsGroup: 10004 }
       initContainers:
         - name: migrate
-          image: docker.io/library/hephaestus:fp-159ea5a55d59
+          image: docker.io/library/hephaestus:fp-62f3c670eff3
           imagePullPolicy: IfNotPresent
           args: ["--migrate-only"]
+          env:
+            - { name: PGUSER, valueFrom: { secretKeyRef: { name: db-hephaestus, key: migrator_user } } }
+            - { name: PGPASSWORD, valueFrom: { secretKeyRef: { name: db-hephaestus, key: migrator_password } } }
           resources:
             requests: { cpu: 10m, memory: 32Mi }
             limits: { cpu: 500m, memory: 128Mi }
@@ -54,8 +60,11 @@ spec:
           volumeMounts: [{ name: config, mountPath: /etc/hephaestus, readOnly: true }]
       containers:
         - name: hephaestus
-          image: docker.io/library/hephaestus:fp-159ea5a55d59
+          image: docker.io/library/hephaestus:fp-62f3c670eff3
           imagePullPolicy: IfNotPresent
+          env:
+            - { name: PGUSER, valueFrom: { secretKeyRef: { name: db-hephaestus, key: user } } }
+            - { name: PGPASSWORD, valueFrom: { secretKeyRef: { name: db-hephaestus, key: password } } }
           ports:
             - { containerPort: 8080, name: http }
             - { containerPort: 9464, name: metrics }

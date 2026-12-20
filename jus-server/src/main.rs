@@ -15,7 +15,7 @@ use std::time::Duration;
 use anyhow::Context;
 use axum::extract::DefaultBodyLimit;
 use axum::http::{HeaderValue, Method, header};
-use hermes::bus::Outbox;
+use hermes::outbox::Outbox;
 use serde::Deserialize;
 use tower_http::cors::CorsLayer;
 

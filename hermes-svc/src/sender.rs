@@ -460,7 +460,7 @@ mod tests {
         let book: Vec<(i64, String)> = accounts.iter().copied().zip(emails.iter().cloned()).collect();
 
         // 业务在自己的事务里请求发信，转发循环发到总线。
-        const JQ: hermes::bus::Outbox = hermes::bus::Outbox::new("jquantum");
+        const JQ: hermes::outbox::Outbox = hermes::outbox::Outbox::new("jquantum");
         let mut requests = Vec::new();
         for (i, a) in accounts.iter().enumerate() {
             let mut tx = db.begin().await.unwrap();
@@ -476,9 +476,10 @@ mod tests {
         }
         let publish = |subject: String, id: String, body: Vec<u8>| {
             let bus = bus.clone();
-            async move { bus.publish(&subject, &id, body).await }
+            async move { bus.relay_publish(&subject, &id, body).await }
         };
-        assert_eq!(JQ.relay(&db, publish).await.unwrap(), 3);
+        let mut grace = hermes::bus::Grace::new(hermes::bus::NO_STREAM_GRACE);
+        assert_eq!(JQ.relay(&db, &mut grace, publish).await.unwrap(), 3);
 
         // 管理端：入账与回报的消费者在后台；交付由测试驱动。
         let manager = crate::manager::spawn(db.clone(), bus.clone());

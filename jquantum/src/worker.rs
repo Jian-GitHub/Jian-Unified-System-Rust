@@ -17,7 +17,7 @@ use sqlx::{PgPool, Row};
 use tokio::process::Command;
 
 /// 本服务的事件发件箱。
-const EVENTS: hermes::bus::Outbox = hermes::bus::Outbox::new("jquantum");
+const EVENTS: hermes::outbox::Outbox = hermes::outbox::Outbox::new("jquantum");
 
 /// 全局咨询锁：(8, 0) 表示“集群正在运行一个作业”。
 const CLUSTER_LOCK: (i32, i32) = (8, 0);

@@ -25,8 +25,8 @@ use crate::account::date_json;
 use crate::http::{Session, invalid};
 use crate::passkey::PageReq;
 use crate::store::{self, from_time, to_time};
-use hermes::bus::Outbox;
 use hermes::http::{AppError, AppResult, Body, Data, activity, done};
+use hermes::outbox::Outbox;
 use jus_contracts::revocation::Update;
 
 const EVENTS: Outbox = Outbox::new("apollo");
@@ -397,7 +397,7 @@ mod tests {
                     let (bus, revocations) = (bus.clone(), revocations.clone());
                     async move {
                         match bus {
-                            Some(bus) => bus.relay_publish(&subject, &id, body).await.map_err(|e| e.to_string()),
+                            Some(bus) => bus.relay_publish(&subject, &id, body).await,
                             None => {
                                 // 没有 NATS：按监听者读 KV 条目的方式直接合并。
                                 let (bucket, key) = jus_contracts::kv_target(&subject).unwrap();
@@ -407,7 +407,8 @@ mod tests {
                         }
                     }
                 };
-                EVENTS.relay(&db, publish).await.unwrap()
+                let mut grace = hermes::bus::Grace::new(hermes::bus::NO_STREAM_GRACE);
+                EVENTS.relay(&db, &mut grace, publish).await.unwrap()
             }
         };
         let eventually = |want: Vec<(GrantPrincipal, bool)>| {

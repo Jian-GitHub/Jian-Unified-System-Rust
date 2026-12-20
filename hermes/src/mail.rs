@@ -21,7 +21,7 @@ use serde::Deserialize;
 use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, PgPool, Row};
 
-use crate::bus::Outbox;
+use crate::outbox::Outbox;
 
 #[derive(Clone, Deserialize)]
 pub struct Config {

@@ -173,7 +173,12 @@ pub struct Permissions {
 
 /// 业务服务：发自己的事件与发信请求，读 KV（本地验签要吊销快照；JWKS 走 apollo 的 HTTPS）。
 fn service(user: &'static str) -> Permissions {
-    let mut publish = vec![events::of(user), REQUESTED.to_owned()];
+    // STREAM.NAMES：发布得到 no responders 时，发件箱按主题查 stream，分辨“没有 stream”与“JetStream 暂不可用”。
+    let mut publish = vec![
+        events::of(user),
+        REQUESTED.to_owned(),
+        "$JS.API.STREAM.NAMES".to_owned(),
+    ];
     for b in BUCKETS {
         // 读 KV：桶信息、直接读取、监听（有序消费者及其流控回复）。
         publish.extend([

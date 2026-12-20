@@ -1,21 +1,27 @@
-//! 消息总线：NATS JetStream 的连接与发布，以及事件发件箱。
+//! 消息总线：NATS JetStream 的连接与发布，以及发布失败的分类。
 //!
-//! 服务改了业务数据、要让别的服务知道时，在同一个事务里 `Outbox::enqueue` 一条事件；
-//! 转发循环（`Outbox::spawn`）在事务之外把它发到 JetStream，收到 PubAck 后才记为已发布。
-//! 因此事件“至少一次”送达：业务回滚则事件不存在；发出后、记账前进程退出，重启后会再发一次，
-//! 由消息 id（`Nats-Msg-Id` = "<schema>.<id>"）在 JetStream 的去重窗口内识别为重复。消费者仍须幂等。
+//! 事件发件箱（`crate::outbox`）经这里的 `relay_publish` 把事件发到 JetStream；失败时按 [`Failure`] 决定
+//! 停下重试还是跳过那一条。分类以 async-nats 0.53 的错误种类为准，认不出的一律按暂时故障处理：
+//! 把暂时故障当成永久会丢掉事件（例如吊销），把永久故障当成暂时只是停下并告警（即以前的行为）。
+//! “没有 stream”介于两者之间：按宽限期（[`Grace`]）决定，部署顺序出错（先转发、后声明拓扑）不会成批丢事件。
 //!
 //! 这里不声明 stream 与 consumer：拓扑由 Hermes 管理端统一声明。信封（`Envelope`）是契约，在 `jus_contracts`。
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use async_nats::jetstream::{self, context::PublishError, message::PublishMessage};
+use async_nats::jetstream::context::{
+    GetStreamByNameErrorKind, GetStreamError, GetStreamErrorKind, KeyValueErrorKind, PublishErrorKind,
+};
+use async_nats::jetstream::kv::{CreateErrorKind, EntryErrorKind, UpdateErrorKind};
+use async_nats::jetstream::{self, ErrorCode, context::PublishError, message::PublishMessage};
 use jus_contracts::{Envelope, kv_target};
 use serde::Deserialize;
 use serde_json::Value;
-use sqlx::{AssertSqlSafe, PgConnection, PgPool};
-use time::OffsetDateTime;
+
+/// 旧路径：发件箱已移到 `crate::outbox`。保留到并行的分支都改用新路径为止。
+pub use crate::outbox::Outbox;
 
 /// `[bus]` 配置段。不配置就不连 NATS，事件留在发件箱里，配置好之后补发。
 #[derive(Clone, Debug, Deserialize)]
@@ -81,16 +87,29 @@ impl Bus {
         Ok(ack.duplicate)
     }
 
-    /// 发件箱转发用的发布：`$KV.<bucket>.<key>` 主题走 `put_monotonic`，其余走 `publish`。
-    pub async fn relay_publish(
-        &self,
-        subject: &str,
-        msg_id: &str,
-        payload: Vec<u8>,
-    ) -> Result<bool, async_nats::Error> {
-        match kv_target(subject) {
-            Some((bucket, key)) => Ok(!self.put_monotonic(bucket, key, payload).await?),
-            None => Ok(self.publish(subject, msg_id, payload).await?),
+    /// 发件箱转发用的发布：`$KV.<bucket>.<key>` 主题走 `put_monotonic`，其余走 `publish`。失败已分好类。
+    pub async fn relay_publish(&self, subject: &str, msg_id: &str, payload: Vec<u8>) -> Result<bool, Failure> {
+        if let Some((bucket, key)) = kv_target(subject) {
+            return Ok(!self.put_monotonic(bucket, key, payload).await?);
+        }
+        match self.publish(subject, msg_id, payload).await {
+            Ok(duplicate) => Ok(duplicate),
+            Err(e) => Err(match classify(&e) {
+                Failure::NoStream(detail) => self.confirm_no_stream(subject, detail).await,
+                other => other,
+            }),
+        }
+    }
+
+    /// 发布得到 no responders 时 async-nats 报 `StreamNotFound`，但 JetStream 正在启动、重启或选主时也是这样。
+    /// 按主题查一次 stream（`$JS.API.STREAM.NAMES`）：确实没有才是 `NoStream`；查到了、或查询本身失败，都按暂时故障。
+    async fn confirm_no_stream(&self, subject: &str, detail: String) -> Failure {
+        match self.js.stream_by_subject(subject).await {
+            Err(e) if e.kind() == GetStreamByNameErrorKind::NotFound => Failure::NoStream(detail),
+            // 发布只拒绝含空白的主题；空段、首尾的点要到这里才查出来。
+            Err(e) if e.kind() == GetStreamByNameErrorKind::InvalidSubject => permanent("invalid_subject", e),
+            Ok(stream) => Failure::Transient(format!("{detail} (stream {stream} matches the subject)")),
+            Err(e) => Failure::Transient(format!("{detail}; stream lookup failed: {e}")),
         }
     }
 
@@ -100,17 +119,28 @@ impl Bus {
     /// 为什么不直接 put：KV 每个键只留最后一个值，多副本转发会乱序，旧值可能盖掉新值，
     /// 新启动、没有本地快照的订阅者就会读到被“撤销”的吊销。比较的是业务上的版本号而不是发件箱序号：
     /// 数据库从备份恢复后序号会倒退，按序号比较会把之后的新吊销全部当成过时丢掉。
-    pub async fn put_monotonic(&self, bucket: &str, key: &str, payload: Vec<u8>) -> Result<bool, async_nats::Error> {
-        let ours: Envelope = serde_json::from_slice(&payload)?;
-        let store = self.js.get_key_value(bucket).await?;
-        let mut last: async_nats::Error = "KV compare-and-set kept conflicting".into();
+    pub async fn put_monotonic(&self, bucket: &str, key: &str, payload: Vec<u8>) -> Result<bool, Failure> {
+        let ours: Envelope = serde_json::from_slice(&payload).map_err(|e| permanent("bad_envelope", e))?;
+        let store = self.js.get_key_value(bucket).await.map_err(|e| match e.kind() {
+            KeyValueErrorKind::InvalidStoreName => permanent("invalid_subject", e),
+            _ => classify(&e),
+        })?;
         for _ in 0..8 {
-            let written = match store.entry(key).await? {
+            let entry = store.entry(key).await.map_err(|e| match e.kind() {
+                EntryErrorKind::InvalidKey => permanent("invalid_subject", e),
+                _ => classify(&e),
+            })?;
+            // Err(None)：CAS 冲突，重读再比；Err(Some)：其他失败，交给调用方。
+            let written: Result<(), Option<Failure>> = match entry {
                 None => store
                     .create(key, payload.clone().into())
                     .await
                     .map(drop)
-                    .map_err(Into::into),
+                    .map_err(|e| match e.kind() {
+                        CreateErrorKind::AlreadyExists => None,
+                        CreateErrorKind::InvalidKey => Some(permanent("invalid_subject", e)),
+                        _ => Some(classify(&e)),
+                    }),
                 Some(e) => {
                     // 删除标记（Delete/Purge）不算值：照常覆盖。
                     let theirs = (e.operation == jetstream::kv::Operation::Put)
@@ -123,15 +153,20 @@ impl Bus {
                         .update(key, payload.clone().into(), e.revision)
                         .await
                         .map(drop)
-                        .map_err(Into::into)
+                        .map_err(|e| match e.kind() {
+                            UpdateErrorKind::WrongLastRevision => None,
+                            UpdateErrorKind::InvalidKey => Some(permanent("invalid_subject", e)),
+                            _ => Some(classify(&e)),
+                        })
                 }
             };
             match written {
                 Ok(()) => return Ok(true),
-                Err(e) => last = e,
+                Err(None) => {}
+                Err(Some(f)) => return Err(f),
             }
         }
-        Err(last)
+        Err(Failure::Transient("KV compare-and-set kept conflicting".into()))
     }
 
     /// 底层的 JetStream 上下文：管理端声明拓扑、两端拉取消费者时用。
@@ -148,388 +183,240 @@ fn not_newer(ours: &Value, theirs: &Value) -> bool {
     }
 }
 
-/// 一个服务的事件发件箱：`<schema>.event_outbox`。用 `const` 声明，schema 在编译期校验。
-#[derive(Clone, Copy, Debug)]
-pub struct Outbox {
-    schema: &'static str,
-}
-
-/// 每轮最多领取的条数。
-const BATCH: i64 = 100;
-/// 单条发布（含等 PubAck）的上限。租约（1 分钟）按 BATCH 条都慢到上限也不至于过期的量级来定，
-/// 即使过期，另一个副本重发的也是同一个消息 id，由 JetStream 去重。
-const PUBLISH_TIMEOUT: Duration = Duration::from_secs(10);
-
-impl Outbox {
-    /// schema 只能是小写字母、数字与下划线（会被拼进 SQL），否则编译失败（const 上下文）或 panic。
-    pub const fn new(schema: &'static str) -> Self {
-        let bytes = schema.as_bytes();
-        assert!(
-            !bytes.is_empty() && bytes[0].is_ascii_lowercase(),
-            "schema must be an identifier"
-        );
-        let mut i = 0;
-        while i < bytes.len() {
-            let b = bytes[i];
-            assert!(
-                b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_',
-                "schema must be an identifier"
-            );
-            i += 1;
-        }
-        Self { schema }
-    }
-
-    /// 写入一条事件。在调用方的事务里执行，业务回滚时事件也不存在。返回它的消息 id。
-    pub async fn enqueue(
-        &self,
-        conn: &mut PgConnection,
-        subject: &str,
-        version: i32,
-        payload: &Value,
-    ) -> sqlx::Result<String> {
-        let id: i64 = sqlx::query_scalar(
-            self.sql("INSERT INTO {s}.event_outbox (subject, version, payload) VALUES ($1, $2, $3) RETURNING id"),
-        )
-        .bind(subject)
-        .bind(version)
-        .bind(payload)
-        .fetch_one(conn)
-        .await?;
-        Ok(self.msg_id(id))
-    }
-
-    /// 把语句里的 `{s}` 换成 schema。schema 已在 `new` 里校验为标识符，拼进 SQL 是安全的。
-    fn sql(&self, template: &'static str) -> AssertSqlSafe<String> {
-        AssertSqlSafe(template.replace("{s}", self.schema))
-    }
-
-    fn msg_id(&self, id: i64) -> String {
-        format!("{}.{id}", self.schema)
-    }
-
-    /// 领取一批未发布的事件：写上 1 分钟租约后立即提交（单条语句即一个短事务），发布在事务之外进行。
-    /// 返回这次租约的到期时间（同一语句里的 now() 相同，整批一样）与按入箱顺序排好的事件。
-    async fn claim(&self, db: &PgPool) -> sqlx::Result<(Option<OffsetDateTime>, Vec<(i64, Envelope)>)> {
-        let rows: Vec<(i64, String, i32, Value, OffsetDateTime, OffsetDateTime)> = sqlx::query_as(self.sql(
-            "UPDATE {s}.event_outbox SET lease_until = now() + interval '1 minute'
-             WHERE id IN (SELECT id FROM {s}.event_outbox
-                          WHERE published_at IS NULL AND (lease_until IS NULL OR lease_until < now())
-                          ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED)
-             RETURNING id, subject, version, payload, created_at, lease_until",
-        ))
-        .bind(BATCH)
-        .fetch_all(db)
-        .await?;
-        let lease = rows.first().map(|r| r.5);
-        let mut batch: Vec<_> = rows
-            .into_iter()
-            .map(|(id, kind, version, payload, occurred_at, _)| {
-                let envelope = Envelope {
-                    id: self.msg_id(id),
-                    kind,
-                    version,
-                    occurred_at,
-                    trace_id: None,
-                    payload,
-                };
-                (id, envelope)
-            })
-            .collect();
-        // RETURNING 不保证顺序；按入箱顺序发布。
-        batch.sort_by_key(|(id, _)| *id);
-        Ok((lease, batch))
-    }
-
-    /// 转发一轮：领取一批，按顺序逐条交给 `publish`（主题、消息 id、信封 JSON）。
-    /// 发出的记为已发布；第一次失败就停下，其余的释放租约留待下一轮，并把错误交给调用方退避。
-    /// 返回本轮发布的条数。
-    pub async fn relay<F, E>(
-        &self,
-        db: &PgPool,
-        publish: impl Fn(String, String, Vec<u8>) -> F,
-    ) -> Result<usize, RelayError<E>>
-    where
-        F: Future<Output = Result<bool, E>>,
-    {
-        let (lease, batch) = self.claim(db).await?;
-        if batch.is_empty() {
-            return Ok(0);
-        }
-        let mut sent = 0;
-        let mut failure = None;
-        for (_, envelope) in &batch {
-            let body = serde_json::to_vec(envelope).expect("JSON values serialize");
-            let attempt = publish(envelope.kind.clone(), envelope.id.clone(), body);
-            match tokio::time::timeout(PUBLISH_TIMEOUT, attempt).await {
-                Ok(Ok(_)) => sent += 1,
-                Ok(Err(e)) => {
-                    failure = Some(RelayError::Publish(e));
-                    break;
-                }
-                Err(_) => {
-                    failure = Some(RelayError::Timeout);
-                    break;
-                }
-            }
-        }
-        let ids = |part: &[(i64, Envelope)]| part.iter().map(|(id, _)| *id).collect::<Vec<_>>();
-        let (published, rest) = batch.split_at(sent);
-        // 发出的无论租约是否还在都记为已发布；没发出的只在租约仍是自己的时候释放
-        // （租约过期后别的副本可能已重新领取，不能替它释放，更不能把它已发布的改回未发布）。
-        sqlx::query(self.sql(
-            "UPDATE {s}.event_outbox SET published_at = CASE WHEN id = ANY($1) THEN now() END,
-               lease_until = CASE WHEN lease_until = $3 THEN NULL ELSE lease_until END
-             WHERE published_at IS NULL AND (id = ANY($1) OR (id = ANY($2) AND lease_until = $3))",
-        ))
-        .bind(ids(published))
-        .bind(ids(rest))
-        .bind(lease)
-        .execute(db)
-        .await?;
-        match failure {
-            Some(e) => Err(e),
-            None => Ok(sent),
-        }
-    }
-
-    /// 最老一条未发布事件已等待的秒数，没有积压时为 0。供指标与告警。
-    pub async fn oldest_unpublished(&self, db: &PgPool) -> sqlx::Result<f64> {
-        sqlx::query_scalar(self.sql(
-            "SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(created_at)), 0)::float8
-             FROM {s}.event_outbox WHERE published_at IS NULL",
-        ))
-        .fetch_one(db)
-        .await
-    }
-
-    /// 在后台持续转发到 `bus`。空闲时每秒查一次；出错按 1 秒起、翻倍、最多 60 秒退避。
-    /// 同时维护指标 `outbox_oldest_unpublished_seconds{schema}`，并每小时清理已发布超过 14 天的事件（长于 EVENTS 流的 7 天，留出重放与对账的余量）。
-    pub fn spawn(self, db: PgPool, bus: Bus) -> tokio::task::JoinHandle<()> {
-        tokio::spawn(async move {
-            let publish = |subject: String, id: String, body: Vec<u8>| {
-                let bus = bus.clone();
-                async move { bus.relay_publish(&subject, &id, body).await }
-            };
-            let gauge = metrics::gauge!("outbox_oldest_unpublished_seconds", "schema" => self.schema);
-            let mut backoff = Duration::from_secs(1);
-            let mut swept = Instant::now();
-            loop {
-                let pause = match self.relay(&db, publish).await {
-                    Ok(n) => {
-                        backoff = Duration::from_secs(1);
-                        if n as i64 == BATCH {
-                            continue;
-                        }
-                        Duration::from_secs(1)
-                    }
-                    Err(e) => {
-                        tracing::warn!(schema = self.schema, error = %e, ?backoff, "event relay failed");
-                        let pause = backoff;
-                        backoff = (backoff * 2).min(Duration::from_secs(60));
-                        pause
-                    }
-                };
-                match self.oldest_unpublished(&db).await {
-                    Ok(age) => gauge.set(age),
-                    Err(e) => tracing::warn!(schema = self.schema, error = %e, "event outbox unavailable"),
-                }
-                if swept.elapsed() > Duration::from_secs(3600) {
-                    swept = Instant::now();
-                    let sweep = "DELETE FROM {s}.event_outbox WHERE published_at < now() - interval '14 days'";
-                    if let Err(e) = sqlx::query(self.sql(sweep)).execute(&db).await {
-                        tracing::warn!(schema = self.schema, error = %e, "event outbox cleanup failed");
-                    }
-                }
-                tokio::time::sleep(pause).await;
-            }
-        })
-    }
-}
-
-/// 转发一轮的失败。
+/// 一次发布失败的性质，决定发件箱停下重试还是跳过这一条（见 `crate::outbox`）。
 #[derive(Debug)]
-pub enum RelayError<E> {
-    Db(sqlx::Error),
-    Publish(E),
-    Timeout,
+pub enum Failure {
+    /// 稍后重试可能成功：超时、断线、在途确认已满、JetStream 暂不可用（5xx）、KV 的 CAS 冲突用尽等。
+    Transient(String),
+    /// 没有 stream（或 KV 桶）承接这个主题。NATS 刚启动、管理端还没声明拓扑时也是这样，
+    /// 所以按宽限期（[`Grace`]）决定它是暂时的还是永久的。
+    NoStream(String),
+    /// 重试也不会成功。`reason` 是指标标签（`too_large`、`invalid_subject`、`bad_envelope`、`rejected`）；
+    /// `detail` 是错误文本，不含载荷。
+    Permanent { reason: &'static str, detail: String },
 }
 
-impl<E> From<sqlx::Error> for RelayError<E> {
-    fn from(e: sqlx::Error) -> Self {
-        Self::Db(e)
-    }
-}
-
-impl<E: std::fmt::Display> std::fmt::Display for RelayError<E> {
+impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Db(e) => write!(f, "outbox: {e}"),
-            Self::Publish(e) => write!(f, "publish: {e}"),
-            Self::Timeout => write!(f, "publish timed out"),
+            Self::Transient(d) => write!(f, "{d}"),
+            Self::NoStream(d) => write!(f, "no stream: {d}"),
+            Self::Permanent { reason, detail } => write!(f, "{reason}: {detail}"),
         }
+    }
+}
+
+/// 没有 stream 承接的宽限期：连续这么久之后才把事件记为失败。
+pub const NO_STREAM_GRACE: Duration = Duration::from_secs(600);
+/// 两次“没有 stream”相隔超过它就重新计时：转发退避最长 60 秒，更长的间隔说明中途停过，不算连续。
+const GRACE_GAP: Duration = Duration::from_secs(180);
+
+impl Failure {
+    /// 是否永久：永久的返回指标用的原因，暂时的返回 None。没有 stream 的按宽限期决定。
+    pub fn verdict(&self, grace: &mut Grace, subject: &str) -> Option<&'static str> {
+        match self {
+            Self::Transient(_) => None,
+            Self::NoStream(_) => grace.expired(subject).then_some("no_stream"),
+            Self::Permanent { reason, .. } => Some(reason),
+        }
+    }
+}
+
+/// 每条路由（普通主题本身；KV 为 `$KV.<桶>`，桶在则所有键都在）连续“没有 stream”的起止时间。
+/// 只在本进程内存里：重启后重新计时，偏保守。该路由发布成功一次就清掉。
+pub struct Grace {
+    period: Duration,
+    seen: HashMap<String, (Instant, Instant)>,
+}
+
+impl Grace {
+    pub fn new(period: Duration) -> Self {
+        Self {
+            period,
+            seen: HashMap::new(),
+        }
+    }
+
+    /// 记一次“没有 stream”，返回是否已连续满宽限期。
+    fn expired(&mut self, subject: &str) -> bool {
+        let now = Instant::now();
+        let (first, last) = self.seen.entry(route(subject).to_owned()).or_insert((now, now));
+        if now - *last > GRACE_GAP {
+            *first = now;
+        }
+        *last = now;
+        now - *first >= self.period
+    }
+
+    pub fn clear(&mut self, subject: &str) {
+        if !self.seen.is_empty() {
+            self.seen.remove(route(subject));
+        }
+    }
+}
+
+fn route(subject: &str) -> &str {
+    match kv_target(subject) {
+        Some((bucket, _)) => &subject[..4 + bucket.len()],
+        None => subject,
+    }
+}
+
+fn permanent(reason: &'static str, e: impl std::fmt::Display) -> Failure {
+    Failure::Permanent {
+        reason,
+        detail: e.to_string(),
+    }
+}
+
+/// 给一个 async-nats 的错误分类：顺着 source 链找到第一个能判断的错误。
+/// - `PublishError`：`StreamNotFound`（发布得到 no responders）→ 没有 stream；`MaxPayloadExceeded`（客户端按服务器的
+///   max_payload 拒发）→ 永久；`TimedOut`、`BrokenPipe`、`MaxAckPending` → 暂时；`WrongLastSequence`、
+///   `WrongLastMessageId` 只出现在 KV 的 CAS 写入，是冲突 → 暂时；`Other` 看它的来源。
+/// - `async_nats::SubjectError`（主题格式非法）→ 永久。
+/// - JetStream API 错误（`jetstream::Error`，含 `GetStreamError` 里的）→ 见 [`api`]。
+/// - 其余（例如发出请求失败、应答解析失败）→ 暂时。
+///
+/// 发布权限不足（Permissions Violation）在客户端只表现为等不到确认（`TimedOut`），无法与网络超时区分，只能按暂时故障：
+/// 入箱时的主题校验（`Outbox::enqueue`）与生成的 NATS 权限一致，正是为了不让这种事件进入发件箱。
+pub fn classify(err: &(dyn std::error::Error + 'static)) -> Failure {
+    let detail = err.to_string();
+    let mut cur = Some(err);
+    while let Some(e) = cur {
+        if let Some(e) = e.downcast_ref::<PublishError>() {
+            match e.kind() {
+                PublishErrorKind::StreamNotFound => return Failure::NoStream(detail),
+                PublishErrorKind::MaxPayloadExceeded => return permanent("too_large", detail),
+                PublishErrorKind::Other => {}
+                _ => return Failure::Transient(detail),
+            }
+        } else if let Some(e) = e.downcast_ref::<jetstream::Error>() {
+            return api(e, detail);
+        } else if let Some(e) = e.downcast_ref::<GetStreamError>() {
+            if let GetStreamErrorKind::JetStream(e) = e.kind() {
+                return api(&e, detail);
+            }
+        } else if e.is::<async_nats::SubjectError>() {
+            return permanent("invalid_subject", detail);
+        }
+        cur = e.source();
+    }
+    Failure::Transient(detail)
+}
+
+/// JetStream API 的错误：stream 不存在（10059，取 KV 桶时）→ 没有 stream；消息或消息头超过 stream 的上限
+/// （10054、10097）→ 永久 `too_large`；stream 已封存（10109）→ 永久 `rejected`。其余一律暂时：
+/// 5xx 本来就是暂时的（例如 discard=new 的 stream 已满、存储失败、集群不可用），其他 4xx 没有逐一核实能否重试成功，
+/// 宁可停下告警也不丢事件。
+fn api(e: &jetstream::Error, detail: String) -> Failure {
+    match e.error_code() {
+        ErrorCode::STREAM_NOT_FOUND => Failure::NoStream(detail),
+        ErrorCode::STREAM_MESSAGE_EXCEEDS_MAXIMUM | ErrorCode::STREAM_HEADER_EXCEEDS_MAXIMUM => {
+            permanent("too_large", detail)
+        }
+        ErrorCode::STREAM_SEALED => permanent("rejected", detail),
+        _ => Failure::Transient(detail),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use time::OffsetDateTime;
 
-    const EVENTS: Outbox = Outbox::new("hephaestus");
-
-    #[test]
-    #[should_panic(expected = "schema must be an identifier")]
-    fn schema_is_an_identifier() {
-        Outbox::new("apollo; DROP TABLE x");
-    }
-
-    /// 记下发布的消息 id，按 id 决定结果。
-    fn recorder<'a>(
-        seen: &'a Mutex<Vec<Envelope>>,
-        fail: &'a str,
-    ) -> impl Fn(String, String, Vec<u8>) -> std::future::Ready<Result<bool, String>> + 'a {
-        move |subject, id, body| {
-            let envelope: Envelope = serde_json::from_slice(&body).unwrap();
-            assert_eq!(
-                (envelope.kind.as_str(), envelope.id.as_str()),
-                (subject.as_str(), id.as_str())
-            );
-            seen.lock().unwrap().push(envelope);
-            std::future::ready(if id == fail { Err("nats down".into()) } else { Ok(false) })
+    fn reason(f: &Failure) -> &str {
+        match f {
+            Failure::Transient(_) => "transient",
+            Failure::NoStream(_) => "no_stream",
+            Failure::Permanent { reason, .. } => reason,
         }
     }
 
-    async fn put(db: &PgPool, subject: &str) -> String {
-        let mut conn = db.acquire().await.unwrap();
-        EVENTS
-            .enqueue(&mut conn, subject, 1, &serde_json::json!({ "n": subject }))
-            .await
-            .unwrap()
+    /// 只看错误种类的分类，不需要 NATS。
+    #[test]
+    fn publish_error_kinds_are_classified() {
+        let kind = |k| reason(&classify(&PublishError::new(k))).to_owned();
+        assert_eq!(kind(PublishErrorKind::StreamNotFound), "no_stream");
+        assert_eq!(kind(PublishErrorKind::MaxPayloadExceeded), "too_large");
+        for k in [
+            PublishErrorKind::TimedOut,
+            PublishErrorKind::BrokenPipe,
+            PublishErrorKind::MaxAckPending,
+            PublishErrorKind::WrongLastSequence,
+            PublishErrorKind::Other,
+        ] {
+            assert_eq!(kind(k), "transient", "{k:?}");
+        }
+        let subject = PublishError::with_source(PublishErrorKind::Other, async_nats::SubjectError::InvalidFormat);
+        assert_eq!(reason(&classify(&subject)), "invalid_subject");
+        let api = |code: u64, status: usize| {
+            let e: jetstream::Error =
+                serde_json::from_value(serde_json::json!({"code": status, "err_code": code, "description": "x"}))
+                    .unwrap();
+            reason(&classify(&PublishError::with_source(PublishErrorKind::Other, e))).to_owned()
+        };
+        assert_eq!(api(10054, 400), "too_large");
+        assert_eq!(api(10109, 400), "rejected");
+        assert_eq!(api(10077, 503), "transient", "discard=new 的 stream 已满");
+        assert_eq!(api(10158, 409), "transient", "未核实的 4xx 按暂时");
     }
 
-    /// (已发布, 仍持有租约)
-    async fn state(db: &PgPool, msg_id: &str) -> (bool, bool) {
-        let id: i64 = msg_id.rsplit('.').next().unwrap().parse().unwrap();
-        sqlx::query_as(
-            "SELECT published_at IS NOT NULL, lease_until IS NOT NULL FROM hephaestus.event_outbox WHERE id = $1",
-        )
-        .bind(id)
-        .fetch_one(db)
-        .await
-        .unwrap()
-    }
-
-    fn ids(seen: &Mutex<Vec<Envelope>>) -> Vec<String> {
-        seen.lock().unwrap().drain(..).map(|e| e.id).collect()
-    }
-
-    /// 各场景共用一张表、依次执行：relay 会领取表里所有待发的事件。
+    /// 真实的 JetStream 返回的各种失败。需要 `JUS_TEST_NATS_URL`。
     #[tokio::test]
-    async fn outbox_relay() {
-        let Ok(url) = std::env::var("JUS_TEST_DATABASE_URL") else {
+    async fn relay_failures_are_classified() {
+        let Ok(url) = std::env::var("JUS_TEST_NATS_URL") else {
             return;
         };
-        let db = PgPool::connect(&url).await.unwrap();
-        crate::db::migrate_all(&db).await.unwrap();
-        sqlx::query("DELETE FROM hephaestus.event_outbox")
-            .execute(&db)
-            .await
-            .unwrap();
-        let seen = Mutex::new(Vec::new());
-
-        // 业务回滚，事件也不存在。
-        let mut tx = db.begin().await.unwrap();
-        EVENTS
-            .enqueue(&mut tx, "hephaestus.t.rolled_back", 1, &serde_json::json!({}))
-            .await
-            .unwrap();
-        tx.rollback().await.unwrap();
-        assert_eq!(EVENTS.relay(&db, recorder(&seen, "")).await.unwrap(), 0);
-
-        // 第二条发布失败：第一条记为已发布，其余释放租约，错误交给调用方退避。
-        let (a, b, c) = (
-            put(&db, "hephaestus.t.a").await,
-            put(&db, "hephaestus.t.b").await,
-            put(&db, "hephaestus.t.c").await,
-        );
-        let err = EVENTS.relay(&db, recorder(&seen, &b)).await;
-        assert!(matches!(err, Err(RelayError::Publish(_))));
-        assert_eq!(ids(&seen), [a.clone(), b.clone()]);
-        assert_eq!(state(&db, &a).await, (true, false));
-        assert_eq!(state(&db, &b).await, (false, false));
-        assert_eq!(state(&db, &c).await, (false, false));
-        // 下一轮按入箱顺序补发其余的；信封带着类型、版本、载荷与入箱时间。
-        assert_eq!(EVENTS.relay(&db, recorder(&seen, "")).await.unwrap(), 2);
-        let sent = seen.lock().unwrap().drain(..).collect::<Vec<_>>();
-        assert_eq!(
-            sent.iter().map(|e| e.id.clone()).collect::<Vec<_>>(),
-            [b.clone(), c.clone()]
-        );
-        assert_eq!((sent[0].kind.as_str(), sent[0].version), ("hephaestus.t.b", 1));
-        assert_eq!(sent[0].payload, serde_json::json!({ "n": "hephaestus.t.b" }));
-        assert!(sent[0].id.starts_with("hephaestus."));
-        assert!((OffsetDateTime::now_utc() - sent[0].occurred_at).whole_seconds() < 60);
-        assert_eq!(
-            EVENTS.relay(&db, recorder(&seen, "")).await.unwrap(),
-            0,
-            "已发布的不再发"
-        );
-
-        // 慢副本：A 发布途中租约过期，B 领取并发出；A 随后失败，也不能把 B 已发布的改回未发布。
-        let d = put(&db, "hephaestus.t.d").await;
-        let b_seen = Mutex::new(Vec::new());
-        let slow = |_: String, _: String, _: Vec<u8>| {
-            let (db, b_seen) = (db.clone(), &b_seen);
-            async move {
-                sqlx::query("UPDATE hephaestus.event_outbox SET lease_until = now() - interval '1 second'")
-                    .execute(&db)
-                    .await
-                    .unwrap();
-                assert_eq!(EVENTS.relay(&db, recorder(b_seen, "")).await.unwrap(), 1);
-                Err::<bool, _>("timed out")
-            }
+        let config = Config {
+            url,
+            nkey_file: None,
+            creds_file: None,
+            name: "hermes-test".into(),
         };
-        assert!(EVENTS.relay(&db, slow).await.is_err());
-        assert_eq!(ids(&b_seen), [d.as_str()]);
-        assert_eq!(state(&db, &d).await, (true, false));
-
-        // 两个副本同时转发：每条只发一次。
-        let mut all = Vec::new();
-        for i in 0..5 {
-            all.push(put(&db, &format!("hephaestus.t.x{i}")).await);
-        }
-        let (r1, r2) = tokio::join!(
-            EVENTS.relay(&db, recorder(&seen, "")),
-            EVENTS.relay(&db, recorder(&seen, ""))
-        );
-        assert_eq!(r1.unwrap() + r2.unwrap(), 5);
-        let mut published = ids(&seen);
-        published.sort();
-        all.sort();
-        assert_eq!(published, all);
-
-        // 积压指标：只剩一条十分钟前入箱、仍在别人租约里的事件。
-        let late = put(&db, "hephaestus.t.late").await;
-        sqlx::query(
-            "UPDATE hephaestus.event_outbox SET created_at = now() - interval '10 minutes',
-               lease_until = now() + interval '1 minute' WHERE published_at IS NULL",
-        )
-        .execute(&db)
+        let bus = connect(&config).await.unwrap();
+        let js = bus.jetstream();
+        let _ = js.delete_stream("HERMES_CLASSIFY").await;
+        js.create_stream(jetstream::stream::Config {
+            name: "HERMES_CLASSIFY".into(),
+            subjects: vec!["hermes.classify.>".into()],
+            max_message_size: 100,
+            ..Default::default()
+        })
         .await
         .unwrap();
+        let fail = |subject: &'static str, body: Vec<u8>| {
+            let bus = bus.clone();
+            async move { reason(&bus.relay_publish(subject, "hermes.1", body).await.unwrap_err()).to_owned() }
+        };
         assert_eq!(
-            EVENTS.relay(&db, recorder(&seen, "")).await.unwrap(),
-            0,
-            "租约中的不领取"
+            fail("nobody.listens", b"x".to_vec()).await,
+            "no_stream",
+            "查过确实没有 stream"
         );
-        let oldest = EVENTS.oldest_unpublished(&db).await.unwrap();
-        assert!((599.0..700.0).contains(&oldest), "{oldest}");
-        assert_eq!(state(&db, &late).await, (false, true));
-        sqlx::query("DELETE FROM hephaestus.event_outbox")
-            .execute(&db)
-            .await
-            .unwrap();
+        assert_eq!(
+            fail("hermes.classify.a", vec![b'x'; 200]).await,
+            "too_large",
+            "超过 stream 的上限"
+        );
+        assert_eq!(
+            fail("hermes.classify.a", vec![b'x'; 2 << 20]).await,
+            "too_large",
+            "超过服务器的 max_payload"
+        );
+        assert_eq!(fail("hermes.classify.a b", b"x".to_vec()).await, "invalid_subject");
+        assert_eq!(fail("hermes.classify..a", b"x".to_vec()).await, "invalid_subject");
+        assert_eq!(fail("$KV.hermes_test_kv.1", b"not json".to_vec()).await, "bad_envelope");
+        let envelope = serde_json::to_vec(&Envelope {
+            id: "apollo.1".into(),
+            kind: "$KV.no_such_bucket.1".into(),
+            version: 1,
+            occurred_at: OffsetDateTime::UNIX_EPOCH,
+            trace_id: None,
+            payload: serde_json::json!({}),
+        })
+        .unwrap();
+        assert_eq!(fail("$KV.no_such_bucket.1", envelope).await, "no_stream", "KV 桶不存在");
+        js.delete_stream("HERMES_CLASSIFY").await.unwrap();
     }
 
     /// 真实的 JetStream：同一个消息 id 发两次，第二次被判为重复；没有 stream 承接的主题发布失败。
@@ -660,5 +547,18 @@ mod tests {
                 .is_err()
         );
         js.delete_key_value("hermes_test_kv").await.unwrap();
+    }
+
+    #[test]
+    fn grace_counts_per_route() {
+        let mut grace = Grace::new(NO_STREAM_GRACE);
+        assert!(!grace.expired("events.apollo.a"));
+        assert!(!grace.expired("events.apollo.a"), "十分钟之内");
+        assert_eq!(route("$KV.revoked_grants.42"), "$KV.revoked_grants");
+        assert_eq!(route("events.apollo.a"), "events.apollo.a");
+        let mut now = Grace::new(Duration::ZERO);
+        assert!(now.expired("$KV.revoked_grants.1"));
+        now.clear("$KV.revoked_grants.2");
+        assert!(now.seen.is_empty(), "同一个桶的任一键发布成功就清掉");
     }
 }

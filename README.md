@@ -72,7 +72,9 @@ spec/apollo.md      Apollo 的全部不变量，一个文件写完
 - **指标**：`:9464/metrics`。`jus_http_requests_total`、`jus_http_request_duration_seconds`（RED）、
   `jus_activity_total{action,outcome}`（业务活动）、`jus_db_pool_*`、`jus_uptime_seconds`；
   邮件：`hermes_outbox_pending`、`hermes_outbox_oldest_unsent_seconds`、`hermes_mail_dead_total{by}`、
-  `hermes_sender_last_seen_seconds`（家里发信端的心跳，经总线发信时）。
+  `hermes_sender_last_seen_seconds`（家里发信端的心跳，经总线发信时）；
+  事件发件箱：`outbox_oldest_unpublished_seconds{schema}`（不含已失败的）、`outbox_failed{schema}`（永远发不出去、
+  已跳过、等人处理的条数）、`outbox_failed_total{schema,reason}`。失败的事件修好原因后用 `Outbox::requeue_failed` 重新排队。
 
 部署在 `deploy/`：`observability.yaml` 是监测栈（Collector 尾部采样、Tempo 7 天、VictoriaMetrics 30 天、
 VictoriaLogs 14 天且不超过 4 GiB、Grafana 与 JUS 仪表盘），`istio.yaml` 是网关追踪与访问日志、

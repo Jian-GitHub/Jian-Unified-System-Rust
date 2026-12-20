@@ -11,7 +11,7 @@ use argon2::Argon2;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier, SaltString};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use hmac::{Hmac, Mac};
 use jus_kernel::{AccountId, Timestamp};
 use ml_kem::kem::{Decapsulate, Encapsulate};
@@ -20,6 +20,8 @@ use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+
+use crate::verify::{self, Audience, GrantClaims, KeySet};
 
 type DecapsulationKey = <MlKem768 as KemCore>::DecapsulationKey;
 type EncapsulationKey = <MlKem768 as KemCore>::EncapsulationKey;
@@ -207,9 +209,11 @@ impl Default for Passwords {
 
 // ───────────────────────────── 令牌（EdDSA JWT） ─────────────────────────────
 
-/// 账户令牌的声明。`id` 与 `authVersion` 的名字与 Go 版一致，前端无需改动。
+/// 账户令牌的声明。`id` 与 `authVersion` 的名字与 Go 版一致，前端无需改动；`iss` 是新增的，旧令牌没有。
 #[derive(Serialize, Deserialize)]
 pub struct AccountClaims {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iss: Option<String>,
     pub id: u64,
     #[serde(rename = "authVersion")]
     pub auth_version: u64,
@@ -218,38 +222,46 @@ pub struct AccountClaims {
     pub typ: String,
 }
 
-/// 子系统令牌的声明。`tokenId` 指向 apollo.grant_token，用于在线吊销检查。
-#[derive(Serialize, Deserialize)]
-pub struct GrantClaims {
-    pub id: u64,
-    #[serde(rename = "tokenId")]
-    pub token_id: u64,
-    pub scope: u8,
-    pub iat: i64,
-    pub exp: i64,
-    pub typ: String,
-}
-
 pub struct Tokens {
     current: SigningKey,
-    /// 轮换宽限期内的上一把公钥：只验不签。
-    previous: Option<VerifyingKey>,
+    /// 当前公钥在前，其后是退役的公钥：只验不签，按 kid 选用。
+    keys: KeySet,
+    issuer: String,
     account_ttl: Duration,
 }
 
 impl Tokens {
-    /// `seed` 与 `previous` 都是 Base64 编码的 32 字节 Ed25519 种子。
-    pub fn new(seed: &str, previous: Option<&str>, account_ttl: Duration) -> Result<Self, KeyError> {
-        let key = |raw: &str| -> Result<SigningKey, KeyError> {
-            let bytes: [u8; 32] = decode_key(raw, "signing key")?
-                .try_into()
-                .map_err(|_| KeyError("signing key must be 32 bytes"))?;
-            Ok(SigningKey::from_bytes(&bytes))
+    /// `seed` 与 `previous_seed` 是 Base64 编码的 32 字节 Ed25519 种子；`retired` 是退役签名密钥的公钥
+    /// （标准或 URL 安全 Base64，后者即 JWKS 里的 `x`）。退役的公钥会一直出现在 JWKS 里，直到从配置删除。
+    pub fn new(
+        seed: &str,
+        retired: &[String],
+        previous_seed: Option<&str>,
+        issuer: &str,
+        account_ttl: Duration,
+    ) -> Result<Self, KeyError> {
+        let bytes = |raw: &str, what: &'static str| -> Result<[u8; 32], KeyError> {
+            let raw = raw.trim();
+            let decoded = STANDARD.decode(raw).or_else(|_| URL_SAFE_NO_PAD.decode(raw));
+            decoded.ok().and_then(|b| b.try_into().ok()).ok_or(KeyError(what))
         };
-        let previous = previous.map(|p| key(p).map(|k| k.verifying_key())).transpose()?;
+        let seed_key = |raw: &str| bytes(raw, "signing key must be 32 bytes").map(|b| SigningKey::from_bytes(&b));
+        let current = seed_key(seed)?;
+        let mut keys = vec![current.verifying_key()];
+        let previous = previous_seed.map(|p| seed_key(p).map(|k| k.verifying_key()));
+        for key in previous.into_iter().chain(retired.iter().map(|raw| {
+            let b = bytes(raw, "retired public key must be 32 bytes")?;
+            VerifyingKey::from_bytes(&b).map_err(|_| KeyError("retired public key is invalid"))
+        })) {
+            let key = key?;
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
         Ok(Self {
-            current: key(seed)?,
-            previous,
+            current,
+            keys: KeySet::new(keys),
+            issuer: issuer.into(),
             account_ttl,
         })
     }
@@ -258,12 +270,8 @@ impl Tokens {
         STANDARD.encode(SigningKey::generate(&mut OsRng).to_bytes())
     }
 
-    fn kid(key: &VerifyingKey) -> String {
-        URL_SAFE_NO_PAD.encode(&Sha256::digest(key.as_bytes())[..8])
-    }
-
-    fn sign<T: Serialize>(&self, claims: &T) -> String {
-        let header = json!({ "alg": "EdDSA", "typ": "JWT", "kid": Self::kid(&self.current.verifying_key()) });
+    fn sign<T: Serialize>(&self, typ: &str, claims: &T) -> String {
+        let header = json!({ "alg": "EdDSA", "typ": typ, "kid": verify::kid(&self.current.verifying_key()) });
         let head = URL_SAFE_NO_PAD.encode(header.to_string());
         let body = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).expect("claims serialize"));
         let input = format!("{head}.{body}");
@@ -271,38 +279,28 @@ impl Tokens {
         format!("{input}.{signature}")
     }
 
+    /// 与其他服务同一条验签路径（[`KeySet::open`]）。带 `iss` 的必须是自己签发的；旧令牌没有 `iss`，到期前照常接受。
     fn verify<T: for<'de> Deserialize<'de>>(&self, token: &str) -> Option<T> {
-        let mut parts = token.split('.');
-        let (head, body, signature) = (parts.next()?, parts.next()?, parts.next()?);
-        if parts.next().is_some() || token.len() > 4096 {
+        let (_, claims) = self.keys.open(token).ok()?;
+        if claims.get("iss").is_some_and(|iss| iss != self.issuer.as_str()) {
             return None;
         }
-        let header: serde_json::Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(head).ok()?).ok()?;
-        if header["alg"] != "EdDSA" {
-            return None;
-        }
-        let signature = ed25519_dalek::Signature::from_slice(&URL_SAFE_NO_PAD.decode(signature).ok()?).ok()?;
-        let input = format!("{head}.{body}");
-        let current = self.current.verifying_key();
-        let accepted = [Some(current), self.previous]
-            .into_iter()
-            .flatten()
-            .any(|key| key.verify(input.as_bytes(), &signature).is_ok());
-        if !accepted {
-            return None;
-        }
-        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(body).ok()?).ok()
+        serde_json::from_value(claims).ok()
     }
 
     pub fn issue_account(&self, account: AccountId, version: AuthVersion, now: Timestamp) -> String {
         let iat = now.unix_millis() / 1000;
-        self.sign(&AccountClaims {
-            id: account.get(),
-            auth_version: version.get(),
-            iat,
-            exp: iat + self.account_ttl.as_secs() as i64,
-            typ: "account".into(),
-        })
+        self.sign(
+            "JWT",
+            &AccountClaims {
+                iss: Some(self.issuer.clone()),
+                id: account.get(),
+                auth_version: version.get(),
+                iat,
+                exp: iat + self.account_ttl.as_secs() as i64,
+                typ: "account".into(),
+            },
+        )
     }
 
     /// 验签并检查到期；认证版本由调用者对照数据库核对。
@@ -313,36 +311,41 @@ impl Tokens {
         Some((AccountId::new(claims.id)?, AuthVersion::new(claims.auth_version)))
     }
 
+    /// 子系统令牌：RFC 9068 的 `at+jwt`，受众由权限决定，带签发时的认证版本供其他服务本地比对。
     pub fn issue_grant(
         &self,
         account: AccountId,
         grant_id: u64,
         scope: Scope,
+        version: AuthVersion,
         issued: Timestamp,
         expires: Timestamp,
     ) -> String {
-        self.sign(&GrantClaims {
-            id: account.get(),
-            token_id: grant_id,
-            scope: scope.bits(),
-            iat: issued.unix_millis() / 1000,
-            exp: expires.unix_millis() / 1000,
-            typ: "grant".into(),
-        })
+        let iat = issued.unix_millis() / 1000;
+        self.sign(
+            "at+jwt",
+            &GrantClaims {
+                iss: Some(self.issuer.clone()),
+                aud: Some(Audience::of(scope)),
+                id: account.get(),
+                token_id: grant_id,
+                scope: scope.bits(),
+                auth_version: Some(version.get()),
+                iat,
+                nbf: Some(iat),
+                exp: expires.unix_millis() / 1000,
+                typ: "grant".into(),
+            },
+        )
     }
 
     pub fn verify_grant(&self, token: &str) -> Option<GrantClaims> {
         self.verify::<GrantClaims>(token).filter(|c| c.typ == "grant")
     }
 
-    /// RFC 8037 OKP 公钥集，子系统用它离线验签。
+    /// RFC 8037 OKP 公钥集（当前与退役的），子系统用它离线验签。
     pub fn jwks(&self) -> serde_json::Value {
-        let keys: Vec<_> = [Some(self.current.verifying_key()), self.previous]
-            .into_iter()
-            .flatten()
-            .map(|k| json!({ "kty": "OKP", "crv": "Ed25519", "use": "sig", "alg": "EdDSA", "kid": Self::kid(&k), "x": URL_SAFE_NO_PAD.encode(k.as_bytes()) }))
-            .collect();
-        json!({ "keys": keys })
+        self.keys.jwks()
     }
 }
 
@@ -387,16 +390,25 @@ pub(crate) mod tests {
         assert!(!p.verify("anything", None));
     }
 
+    const ISSUER: &str = verify::DEFAULT_ISSUER;
+
     #[test]
     fn tokens_verify_and_rotate() {
         let old_seed = Tokens::generate_seed();
-        let old = Tokens::new(&old_seed, None, Duration::from_secs(3600)).unwrap();
+        let old = Tokens::new(&old_seed, &[], None, ISSUER, Duration::from_secs(3600)).unwrap();
         let now = Timestamp::from_unix_millis(1_700_000_000_000);
         let id = AccountId::new(9_007_199_254_740_993).unwrap();
         let token = old.issue_account(id, AuthVersion::new(3), now);
         assert_eq!(old.verify_account(&token, now), Some((id, AuthVersion::new(3))));
 
-        let rotated = Tokens::new(&Tokens::generate_seed(), Some(&old_seed), Duration::from_secs(3600)).unwrap();
+        let rotated = Tokens::new(
+            &Tokens::generate_seed(),
+            &[],
+            Some(&old_seed),
+            ISSUER,
+            Duration::from_secs(3600),
+        )
+        .unwrap();
         assert!(
             rotated.verify_account(&token, now).is_some(),
             "旧密钥在宽限期内只验不签"
@@ -408,5 +420,52 @@ pub(crate) mod tests {
         assert!(old.verify_grant(&token).is_none(), "账户令牌不能冒充子系统令牌");
         let forged = format!("{}x", &token[..token.len() - 1]);
         assert!(old.verify_account(&forged, now).is_none());
+
+        // 退役名单只放公钥（JWKS 里的 x 也可以），按 kid 选用；再退役一次，最早的密钥仍然可验。
+        let x = old.jwks()["keys"][0]["x"].as_str().unwrap().to_owned();
+        let retired = Tokens::new(&Tokens::generate_seed(), &[x], None, ISSUER, Duration::from_secs(3600)).unwrap();
+        assert_eq!(retired.verify_account(&token, now), Some((id, AuthVersion::new(3))));
+        assert!(Tokens::new(&old_seed, &["AAAA".into()], None, ISSUER, Duration::ZERO).is_err());
+        let stranger = Tokens::new(&Tokens::generate_seed(), &[], None, ISSUER, Duration::from_secs(3600)).unwrap();
+        assert!(stranger.verify_account(&token, now).is_none(), "未知 kid 被拒绝");
+        let elsewhere = Tokens::new(&old_seed, &[], None, "https://evil.test", Duration::from_secs(3600)).unwrap();
+        assert!(elsewhere.verify_account(&token, now).is_none(), "别的签发者");
+    }
+
+    /// 新格式的子系统令牌：at+jwt、iss、aud、nbf、authVersion；Apollo 自己仍接受没有这些字段的旧令牌。
+    #[test]
+    fn grant_tokens_expand_compatibly() {
+        let seed = Tokens::generate_seed();
+        let tokens = Tokens::new(&seed, &[], None, ISSUER, Duration::from_secs(3600)).unwrap();
+        let (now, id) = (
+            Timestamp::from_unix_millis(1_700_000_000_000),
+            AccountId::new(7).unwrap(),
+        );
+        let scope = Scope::JQUANTUM.union(Scope::HEPHAESTUS);
+        let token = tokens.issue_grant(
+            id,
+            5,
+            scope,
+            AuthVersion::new(2),
+            now,
+            now.plus(Duration::from_secs(60)),
+        );
+        let header: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(token.split('.').next().unwrap()).unwrap()).unwrap();
+        assert_eq!(header["typ"], "at+jwt");
+        let claims = tokens.verify_grant(&token).unwrap();
+        assert_eq!(
+            claims.aud,
+            Some(Audience::Many(vec!["jquantum".into(), "hephaestus".into()]))
+        );
+        assert_eq!(
+            (claims.auth_version, claims.nbf, claims.iss.as_deref()),
+            (Some(2), Some(1_700_000_000), Some(ISSUER))
+        );
+
+        let legacy = json!({ "id": 7, "tokenId": 5, "scope": 1, "iat": 1, "exp": 2, "typ": "grant" });
+        let legacy = tokens.sign("JWT", &legacy);
+        let claims = tokens.verify_grant(&legacy).expect("旧令牌到期前照常可验");
+        assert_eq!((claims.iss, claims.aud, claims.auth_version), (None, None, None));
     }
 }

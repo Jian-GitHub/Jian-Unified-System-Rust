@@ -144,6 +144,11 @@ async fn main() -> anyhow::Result<()> {
             let bus = hermes::bus::connect(c)
                 .await
                 .map_err(|e| anyhow::anyhow!("connect to NATS: {e}"))?;
+            // 打开 publish_revocations 之前的吊销也要送达各服务的本地验签：每次启动全量补发一遍（重复无害）。
+            match apollo.republish_revocations().await {
+                Ok(n) => tracing::info!(entries = n, "revocations republished"),
+                Err(e) => tracing::warn!(error = ?e, "republishing revocations failed"),
+            }
             for outbox in [
                 Outbox::new("apollo"),
                 Outbox::new("hephaestus"),

@@ -3,6 +3,7 @@
 //! 每个功能一个文件，用例与路由写在一起，从上到下一次读完：
 //! `account`（注册、登录、资料）、`passkey`、`oauth`、`grant`（子系统令牌）、`sso`（浏览器 SSO 与 Sheets）。
 //! 共用的部分：`http`（登录态；错误与信封在 `hermes::http`）、`store`（事件流、资料、握手）、`crypto`。
+//! `verify` 是给其他服务链接的验签基座：只有公钥，不依赖这里的其他模块。
 //!
 //! 同一进程里的其他上下文（Hephaestus、JQuantum）直接调用 [`Apollo`] 的公开方法，不走网络。
 
@@ -14,6 +15,7 @@ pub mod oauth;
 pub mod passkey;
 pub mod sso;
 pub mod store;
+pub mod verify;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -55,6 +57,13 @@ pub struct Config {
     pub sheets: Option<oauth::ProviderConfig>,
     #[serde(default)]
     pub sso_clients: Vec<sso::ClientConfig>,
+    /// 令牌的签发者（`iss`），各服务的验签配置必须与它一致。
+    #[serde(default = "default_issuer")]
+    pub issuer: String,
+    /// 把认证版本的前进与子系统令牌的吊销写进事件发件箱，经 NATS KV 让其他服务本地拒绝。
+    /// 发件箱只有配置了 `[bus]` 才会转发，所以 NATS 部署之前保持关闭，免得发件箱无限增长。
+    #[serde(default)]
+    pub publish_revocations: bool,
 }
 
 #[derive(Clone, Deserialize)]
@@ -64,6 +73,9 @@ pub struct Keys {
     pub email_index: String,
     pub signing: String,
     pub previous_signing: Option<String>,
+    /// 退役签名密钥的公钥（Base64）：只验不签，留在 JWKS 里直到用它签发的令牌全部到期。
+    #[serde(default)]
+    pub retired_public: Vec<String>,
     /// OAuth 浏览器绑定 Cookie 的 HMAC 密钥。
     pub cookie: String,
 }
@@ -84,6 +96,9 @@ fn default_session_hours() -> u64 {
 fn default_grant_days() -> u64 {
     90
 }
+fn default_issuer() -> String {
+    verify::DEFAULT_ISSUER.into()
+}
 
 pub struct Apollo {
     pub(crate) db: PgPool,
@@ -102,7 +117,9 @@ impl Apollo {
         let vault = Vault::new(&k.email_public, &k.email_private, &k.email_index)?;
         let tokens = Tokens::new(
             &k.signing,
+            &k.retired_public,
             k.previous_signing.as_deref(),
+            &config.issuer,
             Duration::from_secs(config.session_hours * 3600),
         )?;
         let webauthn = passkey::build(&config.webauthn)?;
@@ -198,6 +215,9 @@ impl Apollo {
             let after = evolve(loaded.state, &event);
             match store::append(&mut tx, account, loaded.seq, &after, &event, self.now()).await {
                 Ok(_) => {
+                    if event.bumps_auth_version() {
+                        grant::auth_version_bumped(self, &mut tx, account, after.auth_version()).await?;
+                    }
                     tx.commit().await?;
                     audit_credential(account, &event);
                     return Ok((event, after));
@@ -225,6 +245,11 @@ impl Apollo {
     /// 子系统令牌的在线校验，供同进程的 JQuantum 等上下文调用。
     pub async fn check_grant(&self, token: &str, required: apollo_core::values::Scope) -> AppResult<AccountId> {
         grant::check(self, token, required).await
+    }
+
+    /// 启动时把现存的吊销全量补发一遍（见 [`grant::republish_revocations`]）。
+    pub async fn republish_revocations(&self) -> AppResult<usize> {
+        grant::republish_revocations(self).await
     }
 
     /// 浏览器 SSO 会话的内省，供同进程的 Hephaestus 调用。
@@ -272,6 +297,7 @@ impl Config {
                 email_index: random(),
                 signing: Tokens::generate_seed(),
                 previous_signing: None,
+                retired_public: Vec::new(),
                 cookie: random(),
             },
             webauthn: WebAuthnConfig {
@@ -284,6 +310,8 @@ impl Config {
             google: None,
             sheets: None,
             sso_clients: Vec::new(),
+            issuer: default_issuer(),
+            publish_revocations: false,
         }
     }
 }

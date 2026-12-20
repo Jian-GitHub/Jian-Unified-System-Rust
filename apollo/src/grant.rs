@@ -2,6 +2,8 @@
 //!
 //! 令牌是 EdDSA 签名的 JWT，子系统可以只拿 JWKS 公钥离线验签；
 //! 需要实时吊销语义时，同进程的上下文调用 [`check`]，它同时核对吊销、到期、认证版本与权限。
+//! 拆成独立服务后，其他服务用 `crate::verify` 本地验签；吊销与认证版本的前进在同一事务里写进事件发件箱，
+//! 经 NATS KV（`auth_versions`、`revoked_grants`）送达它们（`publish_revocations` 打开时）。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,15 +17,19 @@ use jus_kernel::AccountId;
 use rand_core::{OsRng, RngCore};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::Row;
 use sqlx::postgres::PgRow;
+use sqlx::{PgConnection, Row};
 
 use crate::Apollo;
 use crate::account::date_json;
 use crate::http::{Session, invalid};
 use crate::passkey::PageReq;
 use crate::store::{self, from_time, to_time};
+use crate::verify::Update;
+use hermes::bus::Outbox;
 use hermes::http::{AppError, AppResult, Body, Data, activity, done};
+
+const EVENTS: Outbox = Outbox::new("apollo");
 
 pub fn routes() -> Router<Arc<Apollo>> {
     Router::new()
@@ -106,7 +112,9 @@ pub(crate) async fn issue(
     .await?;
     let grant_id = GrantId::new(id as u64).ok_or(AppError::unavailable("zero grant id"))?;
     let grant = Grant::issue(grant_id, account, name, scope, now, lifetime, version).map_err(AppError::unavailable)?;
-    let value = apollo.tokens.issue_grant(account, id as u64, scope, now, expires);
+    let value = apollo
+        .tokens
+        .issue_grant(account, id as u64, scope, version, now, expires);
     Ok((grant, value))
 }
 
@@ -189,10 +197,11 @@ async fn remove(State(apollo): State<Arc<Apollo>>, s: Session, Body(req): Body<I
 }
 
 pub(crate) async fn revoke(apollo: &Apollo, account: AccountId, id: i64) -> AppResult<()> {
+    let mut tx = apollo.db.begin().await?;
     let row = sqlx::query("SELECT * FROM apollo.grant_token WHERE id = $1 AND account_id = $2 FOR UPDATE")
         .bind(id)
         .bind(account.get() as i64)
-        .fetch_optional(&apollo.db)
+        .fetch_optional(&mut *tx)
         .await?
         .ok_or(AppError::NotFound)?;
     let mut grant = restore(&row)?;
@@ -200,9 +209,92 @@ pub(crate) async fn revoke(apollo: &Apollo, account: AccountId, id: i64) -> AppR
     sqlx::query("UPDATE apollo.grant_token SET revoked = $2 WHERE id = $1")
         .bind(id)
         .bind(grant.is_revoked())
-        .execute(&apollo.db)
+        .execute(&mut *tx)
         .await?;
+    let expires_at = grant.expires_at().unix_millis() / 1000;
+    publish(apollo, &mut tx, [revoked(grant.id().get(), account.get(), expires_at)]).await?;
+    tx.commit().await?;
     Ok(())
+}
+
+fn revoked(grant: u64, account: u64, expires_at: i64) -> Update {
+    Update::GrantRevoked {
+        grant,
+        account,
+        expires_at,
+    }
+}
+
+/// 在调用方的事务里把吊销写进发件箱；`publish_revocations` 关闭时什么都不做。
+async fn publish(apollo: &Apollo, tx: &mut PgConnection, updates: impl IntoIterator<Item = Update>) -> AppResult<()> {
+    if apollo.config.publish_revocations {
+        for u in updates {
+            EVENTS.enqueue(tx, &u.subject(), 1, &u.payload()).await?;
+        }
+    }
+    Ok(())
+}
+
+/// 尚未到期却已失效的授权：被吊销的，或签发时的认证版本已不是当前的（INV-06）。
+async fn dead_grants(tx: &mut PgConnection, account: Option<AccountId>) -> AppResult<Vec<Update>> {
+    let rows: Vec<(i64, i64, time::OffsetDateTime)> = sqlx::query_as(
+        "SELECT g.id, g.account_id, g.expires_at FROM apollo.grant_token g
+         JOIN apollo.credential_view c ON c.account_id = g.account_id
+         WHERE g.expires_at > now() AND (g.revoked OR g.issued_under <> c.auth_version)
+           AND ($1::bigint IS NULL OR g.account_id = $1)",
+    )
+    .bind(account.map(|a| a.get() as i64))
+    .fetch_all(tx)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(g, a, e)| revoked(g as u64, a as u64, e.unix_timestamp()))
+        .collect())
+}
+
+/// 认证版本前进（在凭证命令的事务里，投影已更新）：发布新版本；同时把该账户尚未到期的旧授权逐个列为吊销——
+/// 旧格式令牌不带认证版本，其他服务只能按授权 id 拒绝它们。
+pub(crate) async fn auth_version_bumped(
+    apollo: &Apollo,
+    tx: &mut PgConnection,
+    account: AccountId,
+    version: AuthVersion,
+) -> AppResult<()> {
+    if !apollo.config.publish_revocations {
+        return Ok(());
+    }
+    let mut updates = vec![Update::AuthVersion {
+        account: account.get(),
+        version: version.get(),
+    }];
+    updates.extend(dead_grants(tx, Some(account)).await?);
+    publish(apollo, tx, updates).await
+}
+
+/// 全量补发：所有前进过的认证版本与所有尚未到期却已失效的授权。打开 `publish_revocations` 之前发生的吊销
+/// 也因此送达；重复发布无害（KV 只留最新值，消费方单调合并）。返回写入发件箱的条数。
+pub async fn republish_revocations(apollo: &Apollo) -> AppResult<usize> {
+    if !apollo.config.publish_revocations {
+        return Ok(0);
+    }
+    let mut tx = apollo.db.begin().await?;
+    // FOR SHARE：与正在提交的版本前进串行，保证补发的旧值不会排在新值之后写进 KV（KV 只留最后一个值）。
+    let versions: Vec<(i64, i64)> =
+        sqlx::query_as("SELECT account_id, auth_version FROM apollo.credential_view WHERE auth_version > 0 FOR SHARE")
+            .fetch_all(&mut *tx)
+            .await?;
+    let mut updates: Vec<_> = versions
+        .into_iter()
+        .map(|(a, v)| Update::AuthVersion {
+            account: a as u64,
+            version: v as u64,
+        })
+        .collect();
+    updates.extend(dead_grants(&mut tx, None).await?);
+    let n = updates.len();
+    publish(apollo, &mut tx, updates).await?;
+    tx.commit().await?;
+    Ok(n)
 }
 
 async fn jwks(State(apollo): State<Arc<Apollo>>) -> Json<Value> {
@@ -229,4 +321,166 @@ pub async fn check(apollo: &Apollo, token: &str, required: Scope) -> AppResult<A
         _ => AppError::Credentials,
     })?;
     Ok(grant.owner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::verify::{self, AUTH_VERSIONS, GrantPrincipal, REVOKED_GRANTS, Revocations, Verifier};
+    use crate::{Config, flow};
+    use apollo_core::credential::CredentialCommand;
+    use async_nats::jetstream;
+
+    /// Apollo 签发的授权，其他服务只凭 HTTP 提供的 JWKS 就能本地验签；吊销与认证版本的前进
+    /// 经发件箱送达 [`Revocations`]。配置了 `JUS_TEST_NATS_URL` 时走真实链路：发件箱 → 转发 → KV → 监听。
+    #[tokio::test]
+    async fn grants_verify_locally_and_revocations_reach_subscribers() {
+        let mut config = Config::ephemeral("https://id.test");
+        config.publish_revocations = true;
+        let Some(c) = flow::Client::new(config).await else {
+            return;
+        };
+        let (apollo, db) = (c.apollo.clone(), c.apollo.db.clone());
+        sqlx::query("DELETE FROM apollo.event_outbox WHERE published_at IS NULL")
+            .execute(&db)
+            .await
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let jwks_url = format!("http://{}/.well-known/jwks.json", listener.local_addr().unwrap());
+        let router = apollo.router();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let verifier = Verifier::new(verify::Config {
+            issuer: verify::DEFAULT_ISSUER.into(),
+            audience: "jquantum".into(),
+            jwks_url: Some(jwks_url),
+            require_audience: true,
+        });
+
+        let reg = c
+            .ok(
+                "/v1/account/registration",
+                None,
+                json!({"email": flow::unique_email(), "password": "Correct-Horse-9", "confirm_password": "Correct-Horse-9"}),
+            )
+            .await;
+        let account = apollo
+            .authenticate(reg["token"].as_str().unwrap())
+            .await
+            .unwrap()
+            .account;
+        let grant = |scope| issue(&apollo, account, Label::parse("t").unwrap(), scope);
+        let (first, second) = (
+            grant(Scope::JQUANTUM).await.unwrap(),
+            grant(Scope::JQUANTUM).await.unwrap(),
+        );
+        let local = |token: String| {
+            let verifier = &verifier;
+            async move { verifier.verify_grant(&token, Scope::JQUANTUM).await }
+        };
+        let p1 = local(first.1).await.unwrap();
+        let p2 = local(second.1).await.unwrap();
+        assert_eq!((p1.account, p1.auth_version), (account, Some(0)));
+        let hephaestus = grant(Scope::HEPHAESTUS).await.unwrap().1;
+        assert_eq!(local(hephaestus).await, Err(verify::VerifyError::Audience));
+
+        let nats = match std::env::var("JUS_TEST_NATS_URL") {
+            Ok(url) => Some(nats(&url).await),
+            Err(_) => None,
+        };
+        let revocations = Arc::new(Revocations::default());
+        let deliver = |nats: Option<&(hermes::bus::Bus, jetstream::Context)>| {
+            let (db, revocations) = (db.clone(), revocations.clone());
+            let bus = nats.map(|n| n.0.clone());
+            async move {
+                let publish = |subject: String, id: String, body: Vec<u8>| {
+                    let (bus, revocations) = (bus.clone(), revocations.clone());
+                    async move {
+                        match bus {
+                            Some(bus) => bus.publish(&subject, &id, body).await.map_err(|e| e.to_string()),
+                            None => {
+                                // 没有 NATS：按监听者读 KV 条目的方式直接合并。
+                                let (bucket, key) = subject.strip_prefix("$KV.").unwrap().split_once('.').unwrap();
+                                revocations.apply(verify::Update::from_entry(bucket, key, &body).unwrap());
+                                Ok(false)
+                            }
+                        }
+                    }
+                };
+                EVENTS.relay(&db, publish).await.unwrap()
+            }
+        };
+        let eventually = |want: Vec<(GrantPrincipal, bool)>| {
+            let revocations = revocations.clone();
+            async move {
+                for _ in 0..100 {
+                    if want.iter().all(|(p, revoked)| revocations.is_revoked(p) == *revoked) {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                panic!("revocations did not arrive");
+            }
+        };
+
+        // 吊销一个授权；监听在吊销之后才开始，靠启动时的全量读取拿到它。
+        revoke(&apollo, account, p1.grant_id as i64).await.unwrap();
+        assert_eq!(deliver(nats.as_ref()).await, 1);
+        if let Some((_, js)) = &nats {
+            drop(verify::watch(js.clone(), revocations.clone()));
+        }
+        eventually(vec![(p1, true), (p2, false)]).await;
+
+        // 全局登出：认证版本前进，旧授权不论新旧格式都失效（新格式靠版本，旧格式靠逐个列出的授权 id）。
+        apollo
+            .execute(account, |_| Ok(CredentialCommand::RevokeAllSessions))
+            .await
+            .unwrap();
+        assert_eq!(
+            deliver(nats.as_ref()).await,
+            4,
+            "版本 + 三个尚未到期的旧授权（含已吊销的）"
+        );
+        let legacy_p2 = GrantPrincipal {
+            auth_version: None,
+            ..p2
+        };
+        eventually(vec![(p2, true), (legacy_p2, true)]).await;
+        let fresh = local(grant(Scope::JQUANTUM).await.unwrap().1).await.unwrap();
+        assert_eq!(fresh.auth_version, Some(1));
+        assert!(!revocations.is_revoked(&fresh));
+        if nats.is_some() {
+            assert_eq!(revocations.check(&fresh, true), Ok(()), "已同步，敏感操作放行");
+        } else {
+            assert_eq!(revocations.check(&fresh, true), Err(verify::VerifyError::Stale));
+        }
+
+        // 补发：两个版本前进前就已失效的授权与当前认证版本。
+        assert!(republish_revocations(&apollo).await.unwrap() >= 4);
+        sqlx::query("DELETE FROM apollo.event_outbox WHERE published_at IS NULL")
+            .execute(&db)
+            .await
+            .unwrap();
+    }
+
+    /// 连上测试用 NATS，确保两个 KV 桶存在（正式环境由 Hermes 管理端声明）。
+    async fn nats(url: &str) -> (hermes::bus::Bus, jetstream::Context) {
+        let config = hermes::bus::Config {
+            url: url.into(),
+            creds_file: None,
+            name: "apollo-test".into(),
+        };
+        let bus = hermes::bus::connect(&config).await.unwrap();
+        let js = jetstream::new(async_nats::connect(url).await.unwrap());
+        for bucket in [AUTH_VERSIONS, REVOKED_GRANTS] {
+            if js.get_key_value(bucket).await.is_err() {
+                let kv = jetstream::kv::Config {
+                    bucket: bucket.into(),
+                    history: 1,
+                    ..Default::default()
+                };
+                js.create_key_value(kv).await.unwrap();
+            }
+        }
+        (bus, js)
+    }
 }

@@ -10,6 +10,8 @@ frontend_url = "https://account.example.com"
 default_language = "en"
 session_hours = 168        # 账户令牌有效期
 grant_days = 90            # 子系统令牌有效期
+# issuer = "https://account.jianunifiedsystem.com"   # 令牌的 iss，各服务验签配置须一致
+# publish_revocations = false   # 吊销经事件发件箱与 NATS KV 送达各服务；部署 NATS（[bus]）之后再打开
 # geoip = "/data/GeoLite2-Country.mmdb"
 
 [apollo.keys]
@@ -17,7 +19,8 @@ email_public = "…"         # ML-KEM-768 公钥（Base64），与 Go 版兼容
 email_private = "…"
 email_index = "…"          # 邮箱盲索引的 HMAC 密钥
 signing = "…"              # Ed25519 种子：账户令牌与子系统令牌
-# previous_signing = "…"   # 轮换期间仍接受的旧签名密钥
+# previous_signing = "…"   # 轮换期间仍接受的旧签名密钥（种子）
+# retired_public = ["…"]   # 退役签名密钥的公钥（Base64，或 JWKS 里的 x）：只验不签，按 kid 选用
 cookie = "…"               # OAuth 浏览器绑定 Cookie 的 HMAC 密钥
 
 [apollo.webauthn]

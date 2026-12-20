@@ -38,7 +38,15 @@ spec:
   template:
     metadata:
       labels: { app: apollo }
-      annotations: { prometheus.io/scrape: "true", prometheus.io/port: "9464" }
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9464"
+        sidecar.istio.io/proxyCPU: "10m"
+        sidecar.istio.io/proxyMemory: "64Mi"
+        sidecar.istio.io/proxyCPULimit: "300m"
+        sidecar.istio.io/proxyMemoryLimit: "192Mi"
+        traffic.sidecar.istio.io/excludeOutboundIPRanges: "10.0.0.252/32"   # Postgres 在宿主机上，绕过 sidecar（initContainer 迁移时 sidecar 还没起）
+        proxy.istio.io/config: '{"holdApplicationUntilProxyStarts": true}'
     spec:
       serviceAccountName: apollo
       securityContext: { runAsUser: 10005, runAsGroup: 10005, runAsNonRoot: true, fsGroup: 10005 }

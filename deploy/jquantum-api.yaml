@@ -12,7 +12,7 @@
 # migrator_user/migrator_password 给 initContainer），database_url 里不带用户名口令。回滚：改回 jus 的 DSN。
 apiVersion: v1
 kind: ServiceAccount
-metadata: { name: jquantum, namespace: jus }
+metadata: { name: jquantum-api, namespace: jus }
 ---
 apiVersion: v1
 kind: Service
@@ -40,9 +40,17 @@ spec:
   template:
     metadata:
       labels: { app: jquantum-api }
-      annotations: { prometheus.io/scrape: "true", prometheus.io/port: "9464" }
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9464"
+        sidecar.istio.io/proxyCPU: "10m"
+        sidecar.istio.io/proxyMemory: "64Mi"
+        sidecar.istio.io/proxyCPULimit: "300m"
+        sidecar.istio.io/proxyMemoryLimit: "192Mi"
+        traffic.sidecar.istio.io/excludeOutboundIPRanges: "10.0.0.252/32"   # Postgres 在宿主机上，绕过 sidecar（initContainer 迁移时 sidecar 还没起）
+        proxy.istio.io/config: '{"holdApplicationUntilProxyStarts": true}'
     spec:
-      serviceAccountName: jquantum
+      serviceAccountName: jquantum-api
       securityContext: { runAsUser: 10003, runAsGroup: 10003, runAsNonRoot: true }
       initContainers:
         - name: migrate

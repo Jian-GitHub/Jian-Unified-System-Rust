@@ -11,7 +11,7 @@ kind: Namespace
 metadata:
   name: jus
   labels:
-    istio-injection: disabled
+    istio-injection: enabled
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -35,6 +35,12 @@ spec:
       annotations:   # 指标抓取（VictoriaMetrics / Prometheus 都认这组注解）
         prometheus.io/scrape: "true"
         prometheus.io/port: "9464"
+        sidecar.istio.io/proxyCPU: "10m"
+        sidecar.istio.io/proxyMemory: "64Mi"
+        sidecar.istio.io/proxyCPULimit: "300m"
+        sidecar.istio.io/proxyMemoryLimit: "192Mi"
+        traffic.sidecar.istio.io/excludeOutboundIPRanges: "10.0.0.252/32"
+        proxy.istio.io/config: '{"holdApplicationUntilProxyStarts": true}'
     spec:
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 30   # SIGTERM 后停止接新连接，把手上的请求做完

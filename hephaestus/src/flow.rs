@@ -564,6 +564,11 @@ async fn ledger_lifecycle() {
         (Some("35500"), d.json["id"].clone()),
         "接替的草稿按现在的条目算"
     );
+    let reopened = w.get(&inv).await;
+    assert_eq!(
+        reopened.json["replacement_id"], void.json["replacement_id"],
+        "重开作废发票也能找到替代草稿"
+    );
     // 换抬头：重开给另一个法律实体
     let other = w.json("POST", "/api/v2/clients", None, json!({"name": "C Ltd"})).await;
     let moved = w

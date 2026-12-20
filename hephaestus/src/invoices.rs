@@ -227,7 +227,17 @@ async fn detail(tx: &mut PgConnection, owner: AccountId, mut inv: Invoice) -> HR
                     .all(|(a, b)| (a.kind, a.stream, a.amount) == (b.kind, b.stream, b.amount));
             v["out_of_sync"] = json!(!same);
         }
-        Status::Void => {}
+        Status::Void => {
+            // 作废时开的替代草稿（重开发票时也要能跳过去，不只在作废那一次响应里）
+            let replacement: Option<i64> = sqlx::query_scalar(
+                "SELECT id FROM hephaestus.invoice WHERE owner_id = $1 AND replaces_id = $2 ORDER BY id DESC LIMIT 1",
+            )
+            .bind(owner_id(owner))
+            .bind(inv.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            v["replacement_id"] = json!(replacement.map(|n| n.to_string()));
+        }
     }
     v["entries"] = json!(rows.iter().map(View::from).collect::<Vec<_>>());
     Ok(v)
@@ -651,7 +661,7 @@ async fn void(
     .bind(&reason)
     .execute(&mut *tx)
     .await?;
-    let replacement = if r.replace {
+    if r.replace {
         let new: i64 = sqlx::query_scalar(
             "INSERT INTO hephaestus.invoice (owner_id, client_id, status, period_from, period_to, lines, replaces_id)
              VALUES ($1, $2, 'draft', $3::date, $4::date, $5, $6) RETURNING id",
@@ -665,13 +675,9 @@ async fn void(
         .fetch_one(&mut *tx)
         .await?;
         claim(&mut tx, ctx.owner, Some(new), &released).await?;
-        Some(new)
-    } else {
-        None
-    };
+    }
     let inv = load(&mut tx, ctx.owner, id).await?;
-    let mut v = detail(&mut tx, ctx.owner, inv).await?;
-    v["replacement_id"] = json!(replacement.map(|n| n.to_string()));
+    let v = detail(&mut tx, ctx.owner, inv).await?;
     tx.commit().await?;
     Ok(Out(v))
 }

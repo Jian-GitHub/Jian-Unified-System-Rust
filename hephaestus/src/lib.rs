@@ -1,16 +1,20 @@
 //! Hephaestus 的外壳：HTTP 入口、Postgres、表格解析。
 //!
-//! 浏览器是另一个源上的 SPA，用 HttpOnly Cookie 保存一个 Apollo SSO 会话；每个请求都在进程内
-//! 向 Apollo 内省这个会话，所以 Apollo 里的登出、改密、吊销授权立即生效。所有者就是 Apollo 账户。
+//! 浏览器是另一个源上的 SPA，用 HttpOnly Cookie 保存一个 Apollo SSO 会话；每个请求都经 Apollo 的
+//! 内部接口内省这个会话（`link`：单体里在进程内、每次都问，独立服务经网络、带有界的缓存），
+//! 所以 Apollo 里的登出、改密、吊销授权立即（独立服务：60 秒内）生效。所有者就是 Apollo 账户。
 //!
 //! 本文件：配置、错误、请求与响应的形状、幂等命令。`session`：登录、会话、CSRF 与来源检查；
-//! `records`：记录与报表；`imports`：来源、导入批次与 Google Sheets；`files`：CSV 与 XLSX 解析。
+//! `link`：通往 Apollo 的链路与会话缓存；`records`：记录与报表；`imports`：来源、导入批次与 Google Sheets；
+//! `files`：CSV 与 XLSX 解析。独立服务的组合根是 `main.rs`（二进制 `hephaestus`）。
 
 pub mod files;
 pub mod imports;
+pub mod link;
 pub mod records;
 pub mod session;
 
+pub use link::{ApolloLink, Policy};
 pub use session::Ctx;
 
 use std::collections::HashMap;
@@ -18,7 +22,6 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use apollo::Apollo;
 use axum::extract::{FromRequestParts, Query, Request};
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode, header};
@@ -73,7 +76,7 @@ fn secure() -> bool {
 
 pub struct Hephaestus {
     pub(crate) db: PgPool,
-    pub(crate) apollo: Arc<Apollo>,
+    pub(crate) apollo: ApolloLink,
     pub(crate) config: Config,
     /// 取自 `config.aimerhq`；未配置时为空规则。
     pub(crate) aimerhq: hephaestus_core::aimerhq::Rules,
@@ -81,7 +84,7 @@ pub struct Hephaestus {
 }
 
 impl Hephaestus {
-    pub fn new(db: PgPool, apollo: Arc<Apollo>, mut config: Config) -> anyhow::Result<Arc<Self>> {
+    pub fn new(db: PgPool, apollo: ApolloLink, mut config: Config) -> anyhow::Result<Arc<Self>> {
         if config.state_secret.len() < 32 {
             anyhow::bail!("hephaestus.state_secret needs at least 32 characters");
         }
@@ -116,6 +119,11 @@ impl Hephaestus {
             .layer(axum::middleware::from_fn_with_state(self.clone(), session::guard))
             .layer(axum::extract::DefaultBodyLimit::max(1 << 20))
             .with_state(self.clone())
+    }
+
+    /// Apollo 的内部接口是否可达（独立服务的就绪报告用；不影响就绪）。
+    pub async fn apollo_reachable(&self) -> bool {
+        self.apollo.ping().await
     }
 
     /// 当前时间，RFC 3339。

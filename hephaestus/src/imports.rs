@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use apollo::sso::{SheetsAction, SheetsResult};
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, State};
 use axum::http::{HeaderMap, HeaderValue, header};
@@ -12,12 +11,14 @@ use hephaestus_core::import::{self, Batch, Grid, Known, Mapping, Needs};
 use hephaestus_core::record::Record;
 use hephaestus_core::{Error, go_hash, parse_id};
 use hermes::http::{AppError, activity};
+use jus_contracts::internal::SheetsReply;
 use jus_kernel::AccountId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
 
+use crate::link::SheetsAction;
 use crate::records::save;
 use crate::session::read_cookie;
 use crate::{Body, Ctx, HError, HResult, Hephaestus, Out, Params, owner_id};
@@ -524,13 +525,14 @@ struct Connection {
     connected: bool,
 }
 
-async fn sheets(h: &Hephaestus, owner: AccountId, action: SheetsAction<'_>) -> HResult<SheetsResult> {
-    apollo::sso::sheets(&h.apollo, owner, action)
+async fn sheets(h: &Hephaestus, ctx: &Ctx, action: SheetsAction<'_>) -> HResult<SheetsReply> {
+    h.apollo
+        .sheets(&h.config.client_id, &ctx.token, action)
         .await
         .map_err(google_error)
 }
 
-fn connection(r: SheetsResult) -> Connection {
+fn connection(r: SheetsReply) -> Connection {
     Connection {
         url: r.url,
         bound: r.bound,
@@ -539,7 +541,7 @@ fn connection(r: SheetsResult) -> Connection {
 }
 
 async fn google_status(State(h): State<Arc<Hephaestus>>, ctx: Ctx) -> HResult<Out<Connection>> {
-    Ok(Out(connection(sheets(&h, ctx.owner, SheetsAction::Status).await?)))
+    Ok(Out(connection(sheets(&h, &ctx, SheetsAction::Status).await?)))
 }
 
 fn google_cookie_name(h: &Hephaestus) -> String {
@@ -548,7 +550,7 @@ fn google_cookie_name(h: &Hephaestus) -> String {
 
 /// 开始连接：Apollo 给出 Google 授权地址；把其中的 state 签名后存进只在回调路径可见的 Cookie。
 async fn google_connect(State(h): State<Arc<Hephaestus>>, ctx: Ctx) -> HResult<Response> {
-    let r = sheets(&h, ctx.owner, SheetsAction::Start).await?;
+    let r = sheets(&h, &ctx, SheetsAction::Start).await?;
     let state = url::Url::parse(&r.url)
         .ok()
         .and_then(|u| u.query_pairs().find(|(k, _)| k == "state").map(|(_, v)| v.into_owned()))
@@ -565,7 +567,7 @@ async fn google_connect(State(h): State<Arc<Hephaestus>>, ctx: Ctx) -> HResult<R
 }
 
 async fn google_disconnect(State(h): State<Arc<Hephaestus>>, ctx: Ctx) -> HResult<Response> {
-    let r = sheets(&h, ctx.owner, SheetsAction::Disconnect).await?;
+    let r = sheets(&h, &ctx, SheetsAction::Disconnect).await?;
     let mut res = Out(connection(r)).into_response();
     res.headers_mut().append(
         header::SET_COOKIE,
@@ -595,7 +597,7 @@ async fn google_callback(
     let result = if ok
         && sheets(
             &h,
-            ctx.owner,
+            &ctx,
             SheetsAction::Finish {
                 state: &q.state,
                 code: &q.code,
@@ -638,7 +640,7 @@ async fn google_stage(
         spreadsheet: &req.spreadsheet,
         range: &req.range,
     };
-    let rows = match apollo::sso::sheets(&h.apollo, ctx.owner, read).await {
+    let rows = match h.apollo.sheets(&h.config.client_id, &ctx.token, read).await {
         Ok(r) => r.rows,
         Err(AppError::Forbidden) => {
             return Err(Error::conflict("Google Sheets authorization required; connect again").into());

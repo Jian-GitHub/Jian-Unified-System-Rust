@@ -62,6 +62,11 @@ state_secret = "…至少 32 个字符…"
 # cookie_name = "hephaestus_session"
 # cookie_secure = true
 origins = ["https://hephaestus.example.com"]
+# 单体里 Hephaestus 在进程内经 Apollo 的内部路由表登录，不需要别的配置。独立服务 hephaestus 读自己的
+# hephaestus.toml（HEPHAESTUS_CONFIG）：同样的 [hephaestus] 段，外加
+# [apollo]
+# internal_url = "http://apollo-internal.jus.svc:8081"   # 本文件 internal_listen 开的端口
+# 以及 database_url、listen、max_connections = 6、可选的 [bus]（name = "hephaestus"）与 [telemetry]。见 README「Hephaestus 独立部署」。
 
 # [hephaestus.aimerhq]      # AimerHQ 导入的参与者例外；含真实名字，只写在服务器的 jus.toml 里。不配置：每单一人、参与者未知
 # owner = "Alex"                                  # 所有者在参与者名单里的名字

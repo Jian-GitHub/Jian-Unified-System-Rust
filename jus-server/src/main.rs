@@ -158,7 +158,9 @@ async fn main() -> anyhow::Result<()> {
         .layer(DefaultBodyLimit::max(64 * 1024))
         .route("/healthz", axum::routing::get(|| async { "ok" }));
     if let Some(c) = config.hephaestus {
-        app = app.merge(hephaestus::Hephaestus::new(db.clone(), apollo.clone(), c)?.router());
+        // Hephaestus 经 Apollo 的内部路由表登录：单体里在进程内调用，不经网络、不缓存（与拆分前相同）。
+        let link = hephaestus::ApolloLink::InProcess(apollo.internal_router());
+        app = app.merge(hephaestus::Hephaestus::new(db.clone(), link, c)?.router());
     }
     let bus = match &config.bus {
         Some(c) => {

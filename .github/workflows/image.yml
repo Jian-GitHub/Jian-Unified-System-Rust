@@ -38,6 +38,7 @@ env:
   # 运维现有的部署步骤不用改。新增服务时同时在 tools/fingerprint.sh 的 extras 表里登记它的 Dockerfile 与迁移。
   IMAGES: |
     [
+      {"image": "hephaestus", "packages": "hephaestus", "dockerfile": "deploy/hephaestus.Dockerfile", "archs": ["arm64"], "smoke": "hephaestus --version", "legacy_tarball": false},
       {"image": "jquantum-api", "packages": "jquantum", "dockerfile": "deploy/jquantum-api.Dockerfile", "archs": ["arm64"], "smoke": "jquantum-api --version", "legacy_tarball": false},
       {"image": "jus-server", "packages": "jus-server jus-etl", "dockerfile": "deploy/Dockerfile",
        "archs": ["arm64"], "smoke": "jus-server keygen", "legacy_tarball": true},

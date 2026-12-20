@@ -1,7 +1,7 @@
 //! 浏览器 SSO（授权码 + PKCE）与 Google Sheets 代理。
 //!
 //! Hephaestus 是另一个源（origin）上的浏览器应用：用户在 Apollo 授权，Hephaestus 的服务端换取不透明会话令牌。
-//! 在模块化单体里，Hephaestus 直接调用 [`introspect`] 与 [`sheets`]；HTTP 路由保留给进程外的客户端。
+//! Hephaestus 经内部接口（`internal.rs`：换码、内省、登出、Sheets）调用这里的函数；单体里在进程内调用同一张内部路由表。
 
 use std::sync::Arc;
 
@@ -169,7 +169,7 @@ async fn authorize(
         .into_response())
 }
 
-// ───────────────────────────── 客户端在进程内的调用 ─────────────────────────────
+// ───────────────────────────── 客户端的调用（经内部接口） ─────────────────────────────
 
 /// 授权码换会话。成功时同时签发一个 Hephaestus 子系统授权，用户可在 Apollo 里看到并吊销它。
 pub async fn exchange(

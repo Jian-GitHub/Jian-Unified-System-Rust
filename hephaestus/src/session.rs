@@ -1,4 +1,4 @@
-//! 会话：经 Apollo SSO 登录（授权码 + PKCE）、每个请求的会话内省与 CSRF 校验、来源检查、登出。
+//! 会话：经 Apollo SSO 登录（授权码 + PKCE）、每个请求的会话内省（经 `link`）与 CSRF 校验、来源检查、登出。
 //! 文件末尾是 Hephaestus 的端到端测试，从登录一路走到导入与报表。
 
 use std::sync::Arc;
@@ -14,6 +14,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hephaestus_core::Error;
 use hermes::http::{AppError, ClientIp, activity};
+use jus_contracts::internal::SsoExchange;
 use jus_kernel::AccountId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -88,13 +89,12 @@ impl FromRequestParts<Arc<Hephaestus>> for Ctx {
         if token.is_empty() {
             return Err(Error::new("UNAUTHENTICATED", "Apollo login required").into());
         }
-        let view = apollo::sso::introspect(&h.apollo, &h.config.client_id, &token).await?;
+        let view = h.apollo.session(&h.config.client_id, &token, unsafe_method).await?;
         if unsafe_method && !hermes::http::same(csrf.as_bytes(), view.csrf_token.as_bytes()) {
             return Err(Error::new("FORBIDDEN", "invalid CSRF token").into());
         }
-        let owner = view
-            .account
-            .ok_or_else(|| Error::new("UNAUTHENTICATED", "Apollo login required"))?;
+        let owner =
+            AccountId::new(view.account).ok_or_else(|| Error::new("UNAUTHENTICATED", "Apollo login required"))?;
         hermes::http::record_user(owner);
         Ok(Self {
             owner,
@@ -206,7 +206,7 @@ struct CallbackReq {
     error: String,
 }
 
-/// 授权回调：核对 state，在进程内用授权码与 PKCE 换会话，写会话 Cookie。
+/// 授权回调：核对 state，经 Apollo 的内部接口用授权码与 PKCE 换会话，写会话 Cookie。
 async fn auth_callback(
     State(h): State<Arc<Hephaestus>>,
     ip: ClientIp,
@@ -241,7 +241,13 @@ async fn auth_callback(
         return fail("denied");
     }
     let redirect = format!("{}/api/v1/auth/callback", h.config.public_url);
-    let view = match apollo::sso::exchange(&h.apollo, &h.config.client_id, &q.code, &redirect, &p.verifier).await {
+    let exchange = SsoExchange {
+        client: h.config.client_id.clone(),
+        code: q.code,
+        redirect_uri: redirect,
+        verifier: p.verifier,
+    };
+    let view = match h.apollo.exchange(&exchange).await {
         Ok(v) => v,
         Err(AppError::Forbidden) => return fail("denied"),
         Err(AppError::Credentials) => return fail("invalid_callback"),
@@ -268,7 +274,7 @@ async fn session(ctx: Ctx) -> Out<Value> {
 
 /// 登出：结束 Apollo 里的这个会话（连同它背后的授权），并清掉 Cookie。
 async fn logout(State(h): State<Arc<Hephaestus>>, ctx: Ctx) -> HResult<Response> {
-    apollo::sso::revoke(&h.apollo, &h.config.client_id, &ctx.token).await?;
+    h.apollo.revoke(&h.config.client_id, &ctx.token).await?;
     let mut res = Out(json!({})).into_response();
     res.headers_mut()
         .append(header::SET_COOKIE, h.cookie(&h.config.cookie_name, "", "/", 0));
@@ -311,9 +317,9 @@ mod tests {
 /// 端到端：Apollo 注册 → SSO 登录 → 记录 → 导入 → 报表 → 登出 → 删号级联。
 /// 需要 `JUS_TEST_DATABASE_URL`；没有就跳过。
 #[cfg(test)]
-mod flow {
+pub(crate) mod flow {
     use super::*;
-    use crate::Config;
+    use crate::{ApolloLink, Config};
     use apollo::Apollo;
     use axum::Router;
     use axum::body::Body as HttpBody;
@@ -322,19 +328,25 @@ mod flow {
     use std::collections::HashMap;
     use tower::ServiceExt;
 
-    struct World {
-        app: Router,
-        cookie: String,
-        csrf: String,
+    /// 一个注册好的 Apollo 账户，经单体式的进程内链路登录了 Hephaestus。
+    pub(crate) struct World {
+        pub app: Router,
+        pub cookie: String,
+        pub csrf: String,
+        pub apollo: Arc<Apollo>,
+        pub db: PgPool,
+        /// Apollo 的账户令牌（授权页用它）。
+        pub token: String,
+        pub config: Config,
     }
 
-    struct Reply {
-        status: StatusCode,
-        headers: HeaderMap,
-        json: Value,
+    pub(crate) struct Reply {
+        pub status: StatusCode,
+        pub headers: HeaderMap,
+        pub json: Value,
     }
 
-    async fn send(app: &Router, req: axum::http::Request<HttpBody>) -> Reply {
+    pub(crate) async fn send(app: &Router, req: axum::http::Request<HttpBody>) -> Reply {
         let res = app.clone().oneshot(req).await.unwrap();
         let status = res.status();
         let headers = res.headers().clone();
@@ -355,8 +367,63 @@ mod flow {
             .map(|v| v.split(';').next().unwrap().to_owned())
     }
 
+    /// 浏览器：开始登录 → Apollo 授权（账户令牌）→ 回调。返回会话 Cookie 与 CSRF 令牌。
+    /// `app` 同时挂着 Apollo 的对外路由（授权页）与 Hephaestus。
+    pub(crate) async fn login(app: &Router, token: &str) -> (String, String) {
+        let start = send(
+            app,
+            axum::http::Request::get("/api/v1/auth/start?return_to=/records")
+                .body(HttpBody::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(start.status, StatusCode::FOUND);
+        let location = url::Url::parse(start.headers[header::LOCATION].to_str().unwrap()).unwrap();
+        let q: HashMap<String, String> = location.query_pairs().into_owned().collect();
+        let state_cookie = set_cookie(&start.headers, "heph_sso").unwrap();
+        let code = send(
+            app,
+            axum::http::Request::post("/v1/sso/authorize")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .body(HttpBody::from(
+                    json!({"client_id": q["client_id"], "redirect_uri": q["redirect_uri"],
+                           "code_challenge": q["code_challenge"]})
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        let code = code.json["code"].as_str().unwrap().to_owned();
+        let back = send(
+            app,
+            axum::http::Request::get(format!("/api/v1/auth/callback?code={code}&state={}", q["state"]))
+                .header(header::COOKIE, &state_cookie)
+                .body(HttpBody::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(back.headers[header::LOCATION], "https://h.test/records");
+        let cookie = set_cookie(&back.headers, "heph").unwrap();
+        let me = send(
+            app,
+            axum::http::Request::get("/api/v1/session")
+                .header(header::COOKIE, &cookie)
+                .body(HttpBody::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(me.status, StatusCode::OK, "{}", me.json);
+        (cookie, me.json["csrf_token"].as_str().unwrap().to_owned())
+    }
+
     impl World {
-        async fn new() -> Option<Self> {
+        pub async fn new() -> Option<Self> {
+            Self::with(|_| {}).await
+        }
+
+        /// `configure` 可以改 Apollo 的配置（例如接上假的 Google）。
+        pub async fn with(configure: impl FnOnce(&mut apollo::Config)) -> Option<Self> {
             let url = std::env::var("JUS_TEST_DATABASE_URL").ok()?;
             let db = PgPool::connect(&url).await.unwrap();
             hermes::db::migrate_all(&db).await.unwrap();
@@ -367,6 +434,7 @@ mod flow {
                 scope: 4,
                 enabled: true,
             });
+            configure(&mut ac);
             let apollo = Apollo::new(db.clone(), ac).unwrap();
             let config = Config {
                 client_id: "hephaestus".into(),
@@ -378,14 +446,22 @@ mod flow {
                 origins: vec![],
                 aimerhq: None,
             };
-            let h = Hephaestus::new(db, apollo.clone(), config).unwrap();
-            let app = apollo.router().merge(h.router());
+            let mut w = Self {
+                app: Router::new(),
+                cookie: String::new(),
+                csrf: String::new(),
+                apollo,
+                db,
+                token: String::new(),
+                config,
+            };
+            w.app = w.app_with(ApolloLink::InProcess(w.apollo.internal_router()));
 
             // Apollo 账户
             let email = format!("h{}@example.com", &random_hex()[..12]);
             let pw = "Correct-Horse-9";
             let reg = send(
-                &app,
+                &w.app,
                 axum::http::Request::post("/v1/account/registration")
                     .header("content-type", "application/json")
                     .body(HttpBody::from(
@@ -394,58 +470,15 @@ mod flow {
                     .unwrap(),
             )
             .await;
-            let token = reg.json["data"]["token"].as_str().unwrap().to_owned();
+            w.token = reg.json["data"]["token"].as_str().unwrap().to_owned();
+            (w.cookie, w.csrf) = login(&w.app, &w.token).await;
+            Some(w)
+        }
 
-            // 浏览器：开始登录 → Apollo 授权 → 回调
-            let start = send(
-                &app,
-                axum::http::Request::get("/api/v1/auth/start?return_to=/records")
-                    .body(HttpBody::empty())
-                    .unwrap(),
-            )
-            .await;
-            assert_eq!(start.status, StatusCode::FOUND);
-            let location = url::Url::parse(start.headers[header::LOCATION].to_str().unwrap()).unwrap();
-            let q: HashMap<String, String> = location.query_pairs().into_owned().collect();
-            let state_cookie = set_cookie(&start.headers, "heph_sso").unwrap();
-            let code = send(
-                &app,
-                axum::http::Request::post("/v1/sso/authorize")
-                    .header("content-type", "application/json")
-                    .header("authorization", format!("Bearer {token}"))
-                    .body(HttpBody::from(
-                        json!({"client_id": q["client_id"], "redirect_uri": q["redirect_uri"],
-                               "code_challenge": q["code_challenge"]})
-                        .to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await;
-            let code = code.json["code"].as_str().unwrap().to_owned();
-            let back = send(
-                &app,
-                axum::http::Request::get(format!("/api/v1/auth/callback?code={code}&state={}", q["state"]))
-                    .header(header::COOKIE, &state_cookie)
-                    .body(HttpBody::empty())
-                    .unwrap(),
-            )
-            .await;
-            assert_eq!(back.headers[header::LOCATION], "https://h.test/records");
-            let cookie = set_cookie(&back.headers, "heph").unwrap();
-            let me = send(
-                &app,
-                axum::http::Request::get("/api/v1/session")
-                    .header(header::COOKIE, &cookie)
-                    .body(HttpBody::empty())
-                    .unwrap(),
-            )
-            .await;
-            assert_eq!(me.status, StatusCode::OK, "{}", me.json);
-            Some(Self {
-                app,
-                cookie,
-                csrf: me.json["csrf_token"].as_str().unwrap().to_owned(),
-            })
+        /// 同一个 Apollo 与数据库上的另一个 Hephaestus（指定链路），连同 Apollo 的对外路由。
+        pub fn app_with(&self, link: ApolloLink) -> Router {
+            let h = Hephaestus::new(self.db.clone(), link, self.config.clone()).unwrap();
+            self.apollo.router().merge(h.router())
         }
 
         fn req(&self, method: &str, path: &str) -> axum::http::request::Builder {

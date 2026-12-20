@@ -212,6 +212,95 @@ pub mod internal {
     /// 账户不存在或没有通知邮箱：`404`，信封 `{"code":404,"message":NO_RECIPIENT}`。
     /// 调用方只在看到这个 message 时放弃这封信；别的 404（例如地址配错、打到了别的服务）按暂时故障重试。
     pub const NO_RECIPIENT: &str = "no_recipient";
+
+    // ── Hephaestus → Apollo：浏览器 SSO 会话与 Google Sheets 代理 ──
+    // 会话令牌是 Apollo 签发的不透明令牌（浏览器 Cookie 里那一个）：只在 exchange 的回应里出现一次，
+    // 之后只在请求体里（从不在路径、查询串里），Apollo 只存它的 SHA-256。
+
+    /// 授权码 + PKCE 换会话：请求 [`SsoExchange`]，`200` 回 [`SsoSession`]（带 `token`）。
+    pub const SSO_EXCHANGE_ROUTE: &str = "/internal/v1/sso/exchange";
+    /// 会话内省：请求 [`SsoToken`]，`200` 回 [`SsoSession`]（不带 `token`）；无效是 `401` + [`CREDENTIALS`]。
+    pub const SSO_INTROSPECT_ROUTE: &str = "/internal/v1/sso/introspect";
+    /// 结束会话并吊销它背后的授权：请求 [`SsoToken`]，`200` 回 `{}`；令牌本来就无效也是 `200`。
+    pub const SSO_REVOKE_ROUTE: &str = "/internal/v1/sso/revoke";
+    /// Google Sheets 的一次操作（axum 路由模板），`{action}` 是 [`SHEETS_ACTIONS`] 之一：
+    /// 请求 [`SheetsRequest`]，`200` 回 [`SheetsReply`]。账户取自会话令牌，调用方不能替别人操作。
+    pub const SHEETS_ROUTE: &str = "/internal/v1/sheets/{action}";
+    pub const SHEETS_ACTIONS: [&str; 5] = ["status", "start", "finish", "read", "disconnect"];
+
+    /// [`SHEETS_ROUTE`] 的具体路径。
+    pub fn sheets_path(action: &str) -> String {
+        format!("/internal/v1/sheets/{action}")
+    }
+
+    #[derive(Debug, Serialize, Deserialize)]
+    pub struct SsoExchange {
+        pub client: String,
+        pub code: String,
+        pub redirect_uri: String,
+        pub verifier: String,
+    }
+
+    #[derive(Debug, Serialize, Deserialize)]
+    pub struct SsoToken {
+        pub client: String,
+        pub token: String,
+    }
+
+    /// 一个有效的会话。字段与 Apollo 的 `sso::SessionView` 相同，另加数字形式的 `account`。
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub struct SsoSession {
+        /// 只有 exchange 的回应带它。
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        pub token: String,
+        pub account: u64,
+        pub display_name: String,
+        pub csrf_token: String,
+        /// RFC 3339。
+        pub expires_at: String,
+        pub scope: u8,
+    }
+
+    /// Sheets 请求：会话令牌决定账户；其余字段按操作取用（finish：state、code；read：spreadsheet、range）。
+    #[derive(Debug, Default, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct SheetsRequest {
+        pub client: String,
+        pub token: String,
+        pub state: String,
+        pub code: String,
+        pub spreadsheet: String,
+        pub range: String,
+    }
+
+    #[derive(Debug, Default, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct SheetsReply {
+        pub url: String,
+        pub bound: bool,
+        pub connected: bool,
+        pub rows: Vec<Vec<String>>,
+    }
+
+    /// 失败的回应体：`{"code":<状态码>,"message":…,"error":<下面的稳定错误码>}`。调用方只信这个字段：
+    /// 没有它的 4xx/5xx（网关、Envoy、地址配错）一律按暂时故障处理，不当成「令牌无效」。
+    #[derive(Debug, Serialize, Deserialize)]
+    pub struct Failure {
+        pub error: String,
+    }
+
+    /// `401`：令牌或授权码无效、过期、认证版本已变、授权已吊销。
+    pub const CREDENTIALS: &str = "credentials";
+    /// `403`：客户端已停用、权限不足；Sheets：没有绑定 Google 或没有授权。
+    pub const FORBIDDEN: &str = "forbidden";
+    /// `400`：输入不合法（表格链接、范围）。
+    pub const INVALID: &str = "invalid";
+    /// `404`：Sheets：表格没有共享给绑定的 Google 账户。
+    pub const NOT_FOUND: &str = "not_found";
+    /// `409`：冲突。
+    pub const CONFLICT: &str = "conflict";
+    /// `503`：Apollo 的数据库或 Google 暂时不可用。
+    pub const UNAVAILABLE: &str = "unavailable";
 }
 
 #[cfg(test)]
@@ -230,6 +319,12 @@ mod tests {
             internal::SEALED_MAIL_ROUTE.replace("{id}", "42"),
             internal::sealed_mail_path(42)
         );
+        for action in internal::SHEETS_ACTIONS {
+            assert_eq!(
+                internal::SHEETS_ROUTE.replace("{action}", action),
+                internal::sheets_path(action)
+            );
+        }
     }
 
     #[test]

@@ -163,22 +163,22 @@ pub const MAP: &[Identity] = &[
         ports: APP_PORTS,
         calls: &[
             nats("事件发件箱转发"),
-            // 今天在进程内调 apollo::sso::{introspect, exchange, revoke}（hephaestus/src/session.rs）。
+            // hephaestus/src/link.rs 的 ApolloLink::Http；路径见 jus_contracts::internal::SSO_*_ROUTE。
             Call {
                 to: "apollo",
                 port: INTERNAL,
                 method: "POST",
                 paths: &["/internal/v1/sso/*"],
-                planned: true,
-                why: "SSO：introspect 会话、exchange 授权码、revoke 登出",
+                planned: false,
+                why: "SSO：exchange 授权码、introspect 会话（带有界缓存）、revoke 登出",
             },
-            // 今天在进程内调 apollo::sso::sheets（hephaestus/src/imports.rs）：Google 的授权归 Apollo。
+            // jus_contracts::internal::SHEETS_ROUTE：Google 的刷新令牌不出 Apollo，账户取自会话令牌。
             Call {
                 to: "apollo",
                 port: INTERNAL,
                 method: "POST",
                 paths: &["/internal/v1/sheets/*"],
-                planned: true,
+                planned: false,
                 why: "Google Sheets：授权状态、连接、断开、读表格",
             },
         ],
@@ -551,6 +551,29 @@ mod tests {
         assert!(jus_contracts::internal::SEALED_MAIL_ROUTE.starts_with(prefix));
         assert!(jus_contracts::internal::sealed_mail_path(7).starts_with(prefix));
         assert_eq!((call.port, call.method), (INTERNAL, "POST"));
+
+        // Hephaestus 的每条内部路由都落在它被放行的前缀里。
+        use jus_contracts::internal as wire;
+        let heph = identity("hephaestus").unwrap();
+        let allowed = |route: &str| {
+            heph.calls.iter().any(|c| {
+                c.to == "apollo"
+                    && (c.port, c.method) == (INTERNAL, "POST")
+                    && !c.planned
+                    && c.paths.iter().any(|p| route.starts_with(p.trim_end_matches('*')))
+            })
+        };
+        let sheets = wire::SHEETS_ACTIONS.map(wire::sheets_path);
+        for route in [
+            wire::SSO_EXCHANGE_ROUTE,
+            wire::SSO_INTROSPECT_ROUTE,
+            wire::SSO_REVOKE_ROUTE,
+        ]
+        .into_iter()
+        .chain(sheets.iter().map(String::as_str))
+        {
+            assert!(allowed(route), "{route}");
+        }
     }
 
     #[test]

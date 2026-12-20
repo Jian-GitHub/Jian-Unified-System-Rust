@@ -29,14 +29,17 @@ apollo/             Apollo 外壳：每个功能一个文件，用例与路由�
   oauth.rs          GitHub / Google 登录与绑定、一次性 handoff 码
   grant.rs          子系统令牌、JWKS、在线校验
   sso.rs            浏览器 SSO（授权码 + PKCE）、Google Sheets 代理
-  internal.rs       集群内部接口（单独端口 internal_listen）：为 Hermes 管理端封装收件人与正文，只交出密文
+  internal.rs       集群内部接口（单独端口 internal_listen）：为 Hermes 管理端封装收件人与正文，只交出密文；
+                    Hephaestus 的 SSO（换码、内省、登出）与 Google Sheets 代理
   http.rs store.rs crypto.rs   共用：登录态提取、Postgres、密码学
 hephaestus-core/    Hephaestus 纯内核：收入记录、AimerHQ 工资规则、导入预览、报表
   record.rs         记录、覆盖层、汇总、周期、CSV 导出
   import.rs         表格映射、预览与提交计划
   aimerhq.rs        AimerHQ 规则档
-hephaestus/         Hephaestus 外壳：经 Apollo SSO 登录的收入 API
+hephaestus/         Hephaestus 外壳：经 Apollo SSO 登录的收入 API；不依赖 apollo（CI 检查）
   session.rs        登录、会话、CSRF；端到端测试
+  link.rs           通往 Apollo 内部接口的链路（进程内或 HTTP）、会话缓存（故障隔离）；端到端测试
+  main.rs           独立服务 hephaestus：--migrate-only、/healthz、/readyz、经 apollo-internal 登录
   records.rs imports.rs files.rs   记录与报表、导入与 Google Sheets、CSV/XLSX 解析
 jquantum-core/      JQuantum 纯内核：电路结构校验、QuEST C++ 生成、集群容量
   codegen.rs        门表与代码生成
@@ -62,7 +65,7 @@ jus-etl/            一次性迁移 Go 版 MySQL → PostgreSQL（默认演练�
   apollo.rs         账户重放成凭证事件、Passkey 格式转换、联系方式加密
 migrations/         PostgreSQL 迁移：每个服务一个目录、一个 schema（apollo/ hephaestus/ jquantum/ hermes/），
                     legacy/ 是拆分前的七条（冻结，只供基线与回滚）
-deploy/             镜像（jus-server、jquantum-api、JQuantum 计算节点、Hermes 发信端）与 k8s 清单
+deploy/             镜像（jus-server、jquantum-api、hephaestus、JQuantum 计算节点、Hermes 发信端）与 k8s 清单
 jus.example.toml    配置样例
 spec/apollo.md      Apollo 的全部不变量，一个文件写完
 ```
@@ -145,6 +148,56 @@ name = "jquantum"                                    # NATS 用户名（hermes r
 otlp_endpoint = "http://otel-collector.observability:4318"
 ```
 
+## Hephaestus 独立部署
+
+Hephaestus 的收入 API 可以作为独立服务 `hephaestus` 部署（镜像 `deploy/hephaestus.Dockerfile`），单独发布、单独回滚。
+它是浏览器的 BFF：浏览器看到的接口、Cookie 名与格式和单体里完全相同，单体签发的会话 Cookie 直接可用（反过来也一样），
+切换与回滚都不需要重新登录。登录与会话全部经 Apollo 的内部接口（集群内的 `apollo-internal:8081`，网关到不了），
+本服务不链接 Apollo 服务端；Google 的刷新令牌不出 Apollo，Apollo 代它读表格，账户取自会话令牌。
+
+| 内部接口（POST，`jus_contracts::internal`） | 请求 | 回应 |
+|---|---|---|
+| `/internal/v1/sso/exchange` | `{client, code, redirect_uri, verifier}` | 会话 + 不透明会话令牌 |
+| `/internal/v1/sso/introspect` | `{client, token}` | 会话（无令牌） |
+| `/internal/v1/sso/revoke` | `{client, token}` | `{}` |
+| `/internal/v1/sheets/{status,start,finish,read,disconnect}` | `{client, token, state, code, spreadsheet, range}` | `{url, bound, connected, rows}` |
+
+失败是 `{"code":状态码,"message":…,"error":"credentials|forbidden|invalid|not_found|conflict|unavailable"}`；
+调用方只信带 `error` 的回答，网关或 Envoy 的 401/403/404 一律按暂时故障处理。单体里的 Hephaestus 在进程内调用
+同一张内部路由表（不经网络、不缓存，行为与拆分前相同）。
+
+Apollo 短暂停机时不拖垮 Hephaestus：内省成功的会话按令牌的 SHA-256 缓存在内存里（最多 1 万条，不存原始令牌）。
+距上次确认不到 60 秒直接用；超过 60 秒重新内省，Apollo 不可达或 5xx 时读请求（GET/HEAD）用缓存到 15 分钟，
+写请求 503（“changes are paused”）；Apollo 明确回答无效时立即逐出并 401。所以吊销的生效延迟平时不超过 60 秒，
+Apollo 停机期间写不超过 60 秒、读不超过 15 分钟（只限停机前已确认的会话）。指标
+`hephaestus_session_fallback_total{outcome=served|refused}`。
+
+不在启动时迁移：initContainer 先跑 `hephaestus --migrate-only`（Apollo 的 schema 须已迁移）；`/readyz` 要求数据库可达、
+本二进制的 hephaestus 迁移都已应用，Apollo 是否可达只报告（`apollo`），不影响就绪。配置（`HEPHAESTUS_CONFIG`）：
+
+```toml
+database_url = "postgres://hephaestus:…@postgres.jus.svc:5432/jus"
+listen = "0.0.0.0:8080"
+max_connections = 6
+[apollo]
+internal_url = "http://apollo-internal.jus.svc:8081"   # Apollo（今天是 jus-server）的 internal_listen
+[hephaestus]                                           # 与 jus.toml 的 [hephaestus] 相同，含 [hephaestus.aimerhq]
+authorize_url = "https://account.example.com/authorize"
+public_url = "https://hephaestus.example.com"
+state_secret = "…"                                     # 与单体相同：登录进行中的 state Cookie 跨切换有效
+origins = ["https://hephaestus.example.com"]
+[bus]                                                  # 可选：转发 hephaestus 的事件发件箱
+url = "nats://nats.jus.svc:4222"
+nkey_file = "/etc/hephaestus/nats.nkey"
+name = "hephaestus"
+[telemetry]
+otlp_endpoint = "http://otel-collector.observability:4318"
+```
+
+顺序：jus-server 打开 `internal_listen`（集群内 Service `apollo-internal:8081`）→ `hermes render` 重新生成并应用授权策略
+（hephaestus → apollo:8081 的两条已是 active）→ 部署 hephaestus（ServiceAccount `hephaestus`）→ 网关把 Hephaestus 的
+`/api/v1/` 路由从 jus-server 切过去。回滚就是把路由切回 jus-server：会话都在 Apollo 里，谁签发的都通用。
+
 ## 代码组织原则
 
 理解或修改一个功能，最多打开两个文件：内核里一个，外壳里一个。
@@ -196,6 +249,7 @@ JUS_CONFIG=jus.toml cargo run -p jus-server -- migrate   # 只迁移（全部 sc
 JUS_CONFIG=jus.toml cargo run -p jus-server
 JUS_CONFIG=jus.toml cargo run -p jus-server -- worker   # JQuantum 计算节点（需要 MPI 与 QuEST）
 JQUANTUM_CONFIG=jquantum-api.toml cargo run -p jquantum --bin jquantum-api   # JQuantum 接口作为独立服务
+HEPHAESTUS_CONFIG=hephaestus.toml cargo run -p hephaestus --bin hephaestus     # Hephaestus 作为独立服务
 
 # 切换：先演练，读报告，再加 --commit。[apollo.keys] 的邮箱密钥必须沿用 Go 版的 ML-KEM 密钥。
 JUS_CONFIG=jus.toml cargo run -p jus-etl -- --apollo mysql://… --hephaestus mysql://… \

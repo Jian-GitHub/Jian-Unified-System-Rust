@@ -270,7 +270,7 @@ impl Apollo {
         grant::republish_revocations(self).await
     }
 
-    /// 浏览器 SSO 会话的内省，供同进程的 Hephaestus 调用。
+    /// 浏览器 SSO 会话的内省（Hephaestus 经内部接口调用 [`sso::introspect`]；这里给测试与运维）。
     pub async fn introspect_sso(&self, client: &str, token: &str) -> AppResult<sso::SessionView> {
         sso::introspect(self, client, token).await
     }

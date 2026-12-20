@@ -136,6 +136,15 @@ jobs:
             echo "::error::jquantum must not depend on other services, found: $bad"; exit 1
           fi
 
+      # Hephaestus 单独部署（hephaestus）：经 Apollo 的内部接口登录，不能连带编进 Apollo 服务端或别的业务服务。
+      # 单体里的进程内链路由 jus-server 注入（Apollo 的内部路由表）；apollo 只是 hephaestus 的 dev 依赖（端到端测试）。
+      - name: hephaestus depends on no other service
+        run: |
+          deps=$(cargo tree -p hephaestus -e normal --prefix none --locked | awk '{print $1}' | sort -u)
+          if bad=$(echo "$deps" | grep -xE 'apollo(-core|-guard)?|jquantum(-core)?|hermes-svc'); then
+            echo "::error::hephaestus must not depend on other services, found: $bad"; exit 1
+          fi
+
       # spec/apollo.md「内核纯度规则」第 2 条：无 async、无 I/O、不读时钟。所有 *-core、jus-kernel 与 jus-contracts 同样适用。
       - name: kernel purity
         run: |

@@ -1,6 +1,6 @@
 [package]
 name = "hephaestus"
-description = "Hephaestus 的外壳：HTTP、Postgres、表格解析；经由同进程的 Apollo 登录"
+description = "Hephaestus 的外壳：HTTP、Postgres、表格解析；经 Apollo 的内部接口登录（库，以及独立服务 hephaestus）"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,13 +9,23 @@ publish.workspace = true
 [lints]
 workspace = true
 
+# 独立服务：经 Apollo 的内部接口（apollo-internal:8081）登录，不链接 Apollo 服务端（CI 检查 hephaestus 不依赖 apollo）。
+[[bin]]
+name = "hephaestus"
+path = "src/main.rs"
+
 [dependencies]
 hephaestus-core.workspace = true
-apollo.workspace = true
-hermes.workspace = true
+hermes = { workspace = true, features = ["telemetry"] }
 jus-kernel.workspace = true
-tokio.workspace = true
+jus-contracts.workspace = true
+tokio = { workspace = true, features = ["sync"] }
 axum.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+reqwest.workspace = true
+metrics.workspace = true
+toml.workspace = true
 sqlx.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -32,5 +42,6 @@ csv.workspace = true
 anyhow.workspace = true
 
 [dev-dependencies]
-tower.workspace = true
+# 端到端测试用真实的 Apollo（内部路由挂在真实的 TCP 端口上）；正常依赖里没有它。
+apollo.workspace = true
 http-body-util.workspace = true

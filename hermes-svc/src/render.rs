@@ -617,7 +617,7 @@ spec:
         assert!(md.starts_with("<!-- h -->"));
         for needle in [
             "| `hermes-manager` | `apollo` | 8081 | POST | `/internal/v1/accounts/*` | active |",
-            "| `hephaestus` | `apollo` | 8081 | POST | `/internal/v1/sso/*` | planned |",
+            "| `hephaestus` | `apollo` | 8081 | POST | `/internal/v1/sso/*` | active |",
             "| `jquantum-api` | `apollo` | 8080 | GET | `/.well-known/jwks.json` | active |",
             "| `hermes-sender` | `nats` | 8443 |",
             "| `jquantum-api` | jquantum-api | — | `jquantum` |",

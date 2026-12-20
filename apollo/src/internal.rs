@@ -2,26 +2,32 @@
 //! 只在集群内可达的 Service `apollo-internal:8081`），从不并进 [`Apollo::router`]，所以公网网关到不了。
 //! 路径与类型在 `jus_contracts::internal`。
 //!
-//! 目前只有一个：Hermes 管理端为一封通知邮件取「封好的信」。收件地址归 Apollo：这里解密通知邮箱、
-//! 渲染正文（称呼在里面），整体封给家里发信端的公钥（`[apollo] mail_seal_public_key`），只交出密文。
-//! 管理端、NATS 与 JP 上的日志因此从不见明文地址与称呼；回应、错误与日志里都没有地址。
+//! - 封好的信：Hermes 管理端为一封通知邮件取「封好的信」。收件地址归 Apollo：这里解密通知邮箱、
+//!   渲染正文（称呼在里面），整体封给家里发信端的公钥（`[apollo] mail_seal_public_key`），只交出密文。
+//!   管理端、NATS 与 JP 上的日志因此从不见明文地址与称呼；回应、错误与日志里都没有地址。
+//! - SSO 与 Sheets：独立部署的 Hephaestus（以及单体里进程内的 Hephaestus，走同一个路由表）换会话、内省、
+//!   登出，经 Apollo 读 Google 表格。Google 的刷新令牌不出 Apollo；Sheets 的账户取自会话令牌，
+//!   调用方不能替别人操作。失败带稳定的错误码（[`jus_contracts::internal::Failure`]），语义与进程内调用相同。
 
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, FromRequest, Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use crypto_box::PublicKey;
-use jus_contracts::internal::{NO_RECIPIENT, SEALED_MAIL_ROUTE, SealRequest, SealedMail};
+use jus_contracts::internal::{self as wire, NO_RECIPIENT, SEALED_MAIL_ROUTE, SealRequest, SealedMail};
 use jus_contracts::mail::Sealed;
 use jus_kernel::AccountId;
+use serde::de::DeserializeOwned;
 use serde_json::json;
 
 use crate::Apollo;
+use crate::sso::{self, SessionView, SheetsAction};
 use hermes::http::{AppError, AppResult, Body, activity};
 
 /// 内部路由。请求体只有几段纯文本，64 KiB 足够。
@@ -31,6 +37,19 @@ pub fn routes() -> Router<Arc<Apollo>> {
             SEALED_MAIL_ROUTE,
             activity("apollo.internal.sealed_mail", post(sealed_mail)),
         )
+        .route(
+            wire::SSO_EXCHANGE_ROUTE,
+            activity("apollo.internal.sso.exchange", post(sso_exchange)),
+        )
+        .route(
+            wire::SSO_INTROSPECT_ROUTE,
+            activity("apollo.internal.sso.introspect", post(sso_introspect)),
+        )
+        .route(
+            wire::SSO_REVOKE_ROUTE,
+            activity("apollo.internal.sso.revoke", post(sso_revoke)),
+        )
+        .route(wire::SHEETS_ROUTE, activity("apollo.internal.sheets", post(sheets)))
         .layer(DefaultBodyLimit::max(64 * 1024))
 }
 
@@ -80,6 +99,128 @@ async fn sealed_mail(
         )
             .into_response(),
     })
+}
+
+// ───────────────────────────── SSO 与 Sheets ─────────────────────────────
+
+/// 内部接口的失败：状态码 + 稳定错误码。`Unavailable` 的原因只进日志（数据库、Google 的状态，没有令牌）。
+pub struct Fail(pub AppError);
+
+impl IntoResponse for Fail {
+    fn into_response(self) -> Response {
+        let (status, error) = match &self.0 {
+            AppError::Credentials | AppError::Challenge => (StatusCode::UNAUTHORIZED, wire::CREDENTIALS),
+            AppError::Forbidden => (StatusCode::FORBIDDEN, wire::FORBIDDEN),
+            AppError::Invalid => (StatusCode::BAD_REQUEST, wire::INVALID),
+            AppError::NotFound => (StatusCode::NOT_FOUND, wire::NOT_FOUND),
+            AppError::Conflict | AppError::LastCredential => (StatusCode::CONFLICT, wire::CONFLICT),
+            AppError::Unavailable(reason) => {
+                tracing::error!(%reason, "internal request failed");
+                (StatusCode::SERVICE_UNAVAILABLE, wire::UNAVAILABLE)
+            }
+        };
+        let body = json!({ "code": status.as_u16(), "message": error, "error": error });
+        let mut res = (status, axum::Json(body)).into_response();
+        res.extensions_mut().insert(hermes::http::Outcome(self.0.outcome()));
+        res
+    }
+}
+
+impl From<AppError> for Fail {
+    fn from(e: AppError) -> Self {
+        Self(e)
+    }
+}
+
+/// JSON 请求体；解析失败是带错误码的 400。
+pub struct Wire<T>(pub T);
+
+impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Wire<T> {
+    type Rejection = Fail;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Fail> {
+        let bytes = Bytes::from_request(req, state)
+            .await
+            .map_err(|_| Fail(AppError::Invalid))?;
+        serde_json::from_slice(&bytes)
+            .map(Self)
+            .map_err(|_| Fail(AppError::Invalid))
+    }
+}
+
+fn session(view: SessionView) -> Result<wire::SsoSession, Fail> {
+    let account = view
+        .account
+        .ok_or_else(|| AppError::unavailable("session without account"))?;
+    Ok(wire::SsoSession {
+        token: view.token,
+        account: account.get(),
+        display_name: view.display_name,
+        csrf_token: view.csrf_token,
+        expires_at: view.expires_at,
+        scope: view.scope,
+    })
+}
+
+async fn sso_exchange(
+    State(apollo): State<Arc<Apollo>>,
+    Wire(req): Wire<wire::SsoExchange>,
+) -> Result<axum::Json<wire::SsoSession>, Fail> {
+    let view = sso::exchange(&apollo, &req.client, &req.code, &req.redirect_uri, &req.verifier).await?;
+    Ok(axum::Json(session(view)?))
+}
+
+async fn sso_introspect(
+    State(apollo): State<Arc<Apollo>>,
+    Wire(req): Wire<wire::SsoToken>,
+) -> Result<axum::Json<wire::SsoSession>, Fail> {
+    let view = sso::introspect(&apollo, &req.client, &req.token).await?;
+    if let Some(account) = view.account {
+        hermes::http::record_user(account);
+    }
+    Ok(axum::Json(session(view)?))
+}
+
+async fn sso_revoke(
+    State(apollo): State<Arc<Apollo>>,
+    Wire(req): Wire<wire::SsoToken>,
+) -> Result<axum::Json<serde_json::Value>, Fail> {
+    sso::revoke(&apollo, &req.client, &req.token).await?;
+    Ok(axum::Json(json!({})))
+}
+
+/// Sheets：先内省会话得到账户，再代它操作。
+async fn sheets(
+    State(apollo): State<Arc<Apollo>>,
+    Path(action): Path<String>,
+    Wire(req): Wire<wire::SheetsRequest>,
+) -> Result<axum::Json<wire::SheetsReply>, Fail> {
+    let action = match action.as_str() {
+        "status" => SheetsAction::Status,
+        "start" => SheetsAction::Start,
+        "finish" => SheetsAction::Finish {
+            state: &req.state,
+            code: &req.code,
+        },
+        "read" => SheetsAction::Read {
+            spreadsheet: &req.spreadsheet,
+            range: &req.range,
+        },
+        "disconnect" => SheetsAction::Disconnect,
+        _ => return Err(Fail(AppError::NotFound)),
+    };
+    let account = sso::introspect(&apollo, &req.client, &req.token)
+        .await?
+        .account
+        .ok_or_else(|| AppError::unavailable("session without account"))?;
+    hermes::http::record_user(account);
+    let r = sso::sheets(&apollo, account, action).await?;
+    Ok(axum::Json(wire::SheetsReply {
+        url: r.url,
+        bound: r.bound,
+        connected: r.connected,
+        rows: r.rows,
+    }))
 }
 
 #[cfg(test)]

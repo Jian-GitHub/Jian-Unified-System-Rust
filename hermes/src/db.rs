@@ -128,6 +128,11 @@ pub async fn migrate_schema(db: &PgPool, schema: &str) -> Result<(), MigrateErro
 
 async fn locked(conn: &mut PgConnection, schema: &str, migrator: &Migrator) -> Result<(), MigrateError> {
     conn.lock().await?;
+    // 已是最新就什么都不做，不发任何 DDL：运行时角色（只有本 schema 的 DML，见 hermes render 的 db-roles.sql）
+    // 因此也能照常走这一步，例如独立的 Hermes 管理端启动时。真有迁移要做时由 `<服务>_migrator` 来做。
+    if up_to_date(conn, schema, migrator).await? {
+        return conn.unlock().await;
+    }
     // 记录表就在本 schema 里，所以 schema 要先于第一条迁移存在（第一条迁移因此写的是 IF NOT EXISTS）。
     let exists: bool = sqlx::query_scalar("SELECT to_regnamespace($1) IS NOT NULL")
         .bind(schema)
@@ -142,6 +147,34 @@ async fn locked(conn: &mut PgConnection, schema: &str, migrator: &Migrator) -> R
     migrator.run(&mut *conn).await?;
     mirror_legacy(conn).await?;
     conn.unlock().await
+}
+
+/// 本二进制认识的迁移都已成功应用、校验和相符，且没有失败的记录（sqlx 对失败的记录报 Dirty，这里交给它去报）。
+/// schema 不存在或本角色看不见时为 false：走完整的路，该建就建、该报错就报错。
+async fn up_to_date(conn: &mut PgConnection, schema: &str, migrator: &Migrator) -> Result<bool, MigrateError> {
+    let visible: Option<bool> =
+        sqlx::query_scalar("SELECT has_schema_privilege(oid, 'USAGE') FROM pg_namespace WHERE nspname = $1")
+            .bind(schema)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if visible != Some(true) {
+        return Ok(false);
+    }
+    let table = format!("{schema}._sqlx_migrations");
+    let done = applied(conn, &table).await?;
+    let current = migrator
+        .iter()
+        .filter(|m| !m.migration_type.is_down_migration())
+        .all(|m| done.iter().any(|(v, c)| *v == m.version && c[..] == *m.checksum));
+    if !current {
+        return Ok(false);
+    }
+    let dirty: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT EXISTS (SELECT 1 FROM {table} WHERE NOT success)"
+    )))
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(!dirty)
 }
 
 /// 某张迁移记录表里成功应用的版本；表不存在时为空。
@@ -198,7 +231,32 @@ async fn baseline(conn: &mut PgConnection, schema: &str, migrator: &Migrator) ->
     Ok(())
 }
 
+/// 镜像要读每个 schema 的迁移记录、写 `public._sqlx_migrations`。按服务分的迁移角色（属主）只碰得到自己的
+/// schema，就跳过镜像：镜像只为拆分前的镜像回滚，而服务改用自己的角色之后，拆分前的镜像（只认共用角色 jus、
+/// 迁移全部 schema）已不是回滚目标；生产库建于拆分前，七条旧迁移本来就都在 public 表里，镜像在那里本就无事可做。
+/// 共用角色 jus（过渡期的单体，属主们的成员）照旧镜像。
+async fn may_mirror(conn: &mut PgConnection) -> Result<bool, MigrateError> {
+    let ok: Option<bool> = sqlx::query_scalar(
+        "SELECT bool_and(has_schema_privilege(n.oid, 'USAGE') AND CASE
+                 WHEN c.oid IS NULL THEN n.nspname <> 'public' OR has_schema_privilege(n.oid, 'CREATE')
+                 WHEN n.nspname = 'public' THEN has_table_privilege(c.oid, 'SELECT') AND has_table_privilege(c.oid, 'INSERT')
+                 ELSE has_table_privilege(c.oid, 'SELECT') END)
+         FROM pg_namespace n LEFT JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = '_sqlx_migrations'
+         WHERE n.nspname = ANY($1)",
+    )
+    .bind(SCHEMAS.iter().chain(&["public"]).collect::<Vec<_>>())
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(ok.unwrap_or(true))
+}
+
 async fn mirror_legacy(conn: &mut PgConnection) -> Result<(), MigrateError> {
+    if !may_mirror(conn).await? {
+        tracing::info!(
+            "legacy mirror skipped: this role reaches only its own schema (pre-split images are not a rollback target)"
+        );
+        return Ok(());
+    }
     let mut parts = Vec::new();
     for schema in SCHEMAS {
         let known: Vec<i64> = migrator(schema)

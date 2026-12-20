@@ -8,8 +8,9 @@
 //!                                           （k8s 的 initContainer），不连 NATS
 //!   hermes render --out <目录> [--users users.toml] [--mtls permissive|strict] [--dry-run]
 //!                 [--gateway-sa 命名空间/SA] [--monitoring-sa 命名空间/SA] [--trust-domain 域] [--server-name 名字]
+//!                 [--db-role-prefix 前缀]
 //!                                           从通信地图（map.rs）生成 nats-server.conf（给了 --users 才生成）、
-//!                                           istio-authz.yaml、services.md
+//!                                           istio-authz.yaml、db-roles.sql、services.md
 //!   hermes nats-config <users.toml>         只打印 nats-server 的用户与权限片段
 //!   hermes keygen-seal <私钥文件>            生成发信端的封装密钥对：私钥写进文件（0600），打印公钥
 //!   hermes keygen-nkey <种子文件>            生成一个 NATS 用户的 NKey：种子写进文件（0600），打印公钥
@@ -17,6 +18,8 @@
 //! 配置路径：`--config`，否则 HERMES_CONFIG，否则 ./hermes.toml。
 //!
 //! 独立的管理端拥有 hermes schema：启动时自己迁移它（Apollo 的 schema 要先迁移好，外键指向 apollo.account）。
+//! 按服务分数据库角色之后（`db-roles.sql`），迁移由 initContainer 以 `hermes_migrator` 跑 `--migrate-only`；
+//! 主容器的运行时角色 `hermes` 没有 DDL 权限，启动时的迁移在已是最新时什么都不做（`hermes::db::migrate_schema`）。
 //! 配置了 `[hermes_manager] apollo_internal_url` 才跑投递循环；本进程从不见明文收件地址。
 //! 与寄宿在 jus-server 里的管理端同时运行无害：两边按同一套租约领取，每封信只交付一次。
 
@@ -42,7 +45,8 @@ struct Config {
     telemetry: Option<hermes::telemetry::Config>,
 }
 
-/// 管理端的连接池：只有入账、回报与逐封交付几条短语句，4 条连接足够。
+/// 管理端的连接池：只有入账、回报与逐封交付几条短语句，4 条连接足够。与通信地图里 hermes-manager 的
+/// 数据库身份一致（角色的连接上限按它算，测试检查）。
 const MANAGER_POOL: u32 = 4;
 
 #[tokio::main]
@@ -97,6 +101,7 @@ fn render(args: &[String]) -> anyhow::Result<()> {
             "--monitoring-sa" => o.monitoring_sa = value()?.clone(),
             "--trust-domain" => o.trust_domain = value()?.clone(),
             "--server-name" => o.nats.name = value()?.clone(),
+            "--db-role-prefix" => o.db_role_prefix = value()?.clone(),
             "--mtls" => {
                 o.mtls = match value()?.as_str() {
                     "permissive" => hermes_svc::render::Mtls::Permissive,
@@ -254,6 +259,12 @@ async fn shutdown() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn manager_pool_matches_the_map() {
+        let db = hermes_svc::map::identity("hermes-manager").unwrap().db.unwrap();
+        assert_eq!((db.schema, db.pool), ("hermes", super::MANAGER_POOL));
+    }
+
     #[test]
     fn example_configs_parse() {
         let sender: super::Config = toml::from_str(

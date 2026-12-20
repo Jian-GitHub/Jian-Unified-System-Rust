@@ -57,7 +57,8 @@ hermes/             通信基座：每个服务都链接它；不依赖任何业
   telemetry.rs      可观测性（特性 telemetry）：JSON 日志、OTLP 追踪、Prometheus 指标、活动审计；各服务的二进制共用
 hermes-svc/         Hermes 的服务：管理端与家里的发信端，二进制 hermes；业务服务不链接它
   map.rs            通信地图即代码：每个身份的 NATS 权限、允许的同步调用（HTTP 路由）、开放的端口；地图指纹
-  render.rs         `hermes render`：从地图生成 nats-server.conf、istio-authz.yaml、services.md（确定性输出）
+  render.rs         `hermes render`：从地图生成 nats-server.conf、istio-authz.yaml、db-roles.sql、services.md（确定性输出）
+  dbroles.rs        数据库角色即代码：每个服务的属主、迁移、运行时三个角色与最小权限（db-roles.sql）
   topology.rs       总线拓扑即代码：stream、消费者、KV 桶（特性 manager 时声明）
   manager.rs        管理端：请求入账、取封好的信（进程内封装或经 Apollo 内部接口）交给总线、记回报、数死信、看心跳（特性 manager）
   sender.rs         家里的发信端：拉信、打开封装、交给本机 Postfix、回报；已发日志去重（特性 sender）
@@ -100,7 +101,8 @@ hermes keygen-nkey nats-<用户>.seed            # 每个 NATS 用户一次：�
 hermes render --out out/ --users users.toml    # [--mtls strict] [--dry-run] [--gateway-sa ns/sa] [--monitoring-sa ns/sa]
 #   out/nats-server.conf  完整的 NATS 配置（只有公钥）→ ConfigMap
 #   out/istio-authz.yaml  PeerAuthentication + 默认拒绝的 AuthorizationPolicy → kubectl apply
-#   out/services.md       给人看的通信地图：身份、调用、主题
+#   out/db-roles.sql      每个服务的数据库角色与权限（超级用户执行，幂等，不含口令）
+#   out/services.md       给人看的通信地图：身份、调用、主题、数据库身份
 ```
 
 `users.toml` 形如 `[users]` 下 `jus-server = "U…"`；用户名是地图里的 NATS 用户（JQuantum 的是 `jquantum`）。
@@ -271,6 +273,30 @@ Apollo 停机时其他服务的表现：
 | hermes（发信端） | 无信可发，心跳照常 |
 | jus-server（第 3 步之前） | 它自己承载一份 Apollo，不受影响；第 2 步之后流量不到它 |
 | 浏览器 | 账户站的登录、注册、改密不可用；已签发的令牌在本地验签的服务里照常 |
+
+### 数据库角色（按服务）
+
+一个库 `jus`，每个服务一个 schema、三个角色（`hermes render` 的 `db-roles.sql`，从地图的 `db` 生成）：
+
+| 角色 | 登录 | 权限 | 谁用 |
+|---|---|---|---|
+| `<r>_owner` | 否 | 拥有本 schema 与其中全部对象；属主之外只有 `REFERENCES (id) ON apollo.account`（将来的外键） | 只经迁移角色 |
+| `<r>_migrator` | 是，最多 3 条 | 属主的成员（INHERIT FALSE），登录即 `SET ROLE <r>_owner`：建的对象归属主 | initContainer `--migrate-only` |
+| `<r>` | 是，池的两倍 | 本 schema 的 DML、序列取值，迁移记录只读；`statement_timeout`、事务内空闲 30 秒 | 服务本身 |
+
+`<r>` 是 apollo（池 8）、hephaestus（6，statement_timeout 60 秒：导入时同一所有者的写在咨询锁上等）、jquantum（4）、
+hermes（4），其余 15 秒。运行时角色没有任何跨 schema 的权限：外键以表的属主身份执行，所以 Apollo 删账户能级联
+到别的 schema，别的服务插入引用 `apollo.account` 的行也不需要读它。库的 CONNECT、TEMPORARY 从 PUBLIC 收回。
+
+`hermes::db::migrate_schema` 在已是最新时不发任何 DDL（运行时角色也能走），镜像 `public._sqlx_migrations` 在角色碰不到
+别的 schema 时跳过（只为拆分前的镜像回滚；服务改用自己的角色后它们已不是回滚目标）。共用角色 `jus` 不删不减：它是
+每个属主的成员，读写、迁移全部 schema 的能力不变，是每一步的回滚路径。上线：超级用户执行 `db-roles.sql`
+（`\password` 设口令）→ 一次只切一个服务：配置的 `database_url` 去掉用户名与口令，initContainer 的环境变量
+`PGUSER=<r>_migrator`、主容器 `PGUSER=<r>`，`PGPASSWORD` 各取自自己的 Secret（sqlx 在 URL 里没有用户时读它们）
+→ 就绪、没有 permission denied → 下一个。回滚：PGUSER/PGPASSWORD 改回 `jus`（或 URL 写回 `jus:…@`）。计算节点（`jus-server worker`）与 jus-server 仍用 `jus`。
+
+故障演练：`tools/fault-drill.sh`（运维执行，`--dry-run` 先看命令，`--yes` 才真的缩容）逐个停掉 apollo、hephaestus、
+jquantum-api、hermes-manager、nats，按上面各节写的降级表检查其余服务，恢复后确认回到基线、发件箱排空，打印汇总表。
 
 ## 代码组织原则
 

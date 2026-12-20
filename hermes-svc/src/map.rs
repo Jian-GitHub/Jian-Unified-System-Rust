@@ -14,6 +14,7 @@
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use crate::dbroles::Db;
 use crate::topology::{
     DEAD, DURABLES, MAIL, MAIL_OUTBOUND, MANAGER_DEAD, MANAGER_REQUESTS, MANAGER_RESULTS, SENDER, STREAMS,
 };
@@ -121,6 +122,8 @@ pub struct Identity {
     pub bus: Option<Bus>,
     pub ports: &'static [Port],
     pub calls: &'static [Call],
+    /// 数据库身份（`crate::dbroles` 生成角色与权限）。None：不连数据库，或仍用共用角色 `jus`（过渡期的单体）。
+    pub db: Option<Db>,
 }
 
 const APP_PORTS: &[Port] = &[
@@ -132,6 +135,10 @@ const APOLLO_PORTS: &[Port] = &[
     port(INTERNAL, "http", Exposure::Internal),
     port(METRICS, "http", Exposure::Monitoring),
 ];
+
+/// 外键都指向 `apollo.account (id)`（`ON DELETE CASCADE`）：属主为将来的迁移保留 REFERENCES。
+/// 运行时角色不需要它：外键检查以被引用表属主的身份执行（见 `crate::dbroles`）。
+const ACCOUNT_FK: &[(&str, &str)] = &[("apollo.account", "id")];
 
 /// 全部身份。顺序就是生成物里的顺序。
 pub const MAP: &[Identity] = &[
@@ -148,6 +155,14 @@ pub const MAP: &[Identity] = &[
         })),
         ports: APOLLO_PORTS,
         calls: &[nats("事件发件箱转发、写吊销 KV")],
+        // 只读写 apollo.*；删账户经外键级联到别的 schema，级联以引用表属主的身份执行，不需要别的权限。
+        db: Some(Db {
+            schema: "apollo",
+            role: "apollo",
+            pool: 8,
+            statement_timeout_s: 15,
+            references: &[],
+        }),
     },
     Identity {
         id: "hephaestus",
@@ -182,6 +197,15 @@ pub const MAP: &[Identity] = &[
                 why: "Google Sheets：授权状态、连接、断开、读表格",
             },
         ],
+        // 只读写 hephaestus.*。statement_timeout 放宽到 60 秒：导入提交在一个事务里逐行写（最多约 1 万行），
+        // 同一所有者的其他写操作在咨询锁（pg_advisory_xact_lock）上等它，等待也算在语句里。
+        db: Some(Db {
+            schema: "hephaestus",
+            role: "hephaestus",
+            pool: 6,
+            statement_timeout_s: 60,
+            references: ACCOUNT_FK,
+        }),
     },
     Identity {
         id: "jquantum-api",
@@ -206,6 +230,15 @@ pub const MAP: &[Identity] = &[
                 why: "本地验签取公钥（apollo-guard，带缓存与限速）",
             },
         ],
+        // 只读写 jquantum.*（含吊销快照）；作业通知经本服务的事件发件箱请求，不写 hermes.outbox。
+        // 计算节点（`jus-server worker`）不在地图里：`mail_via_bus = false` 时它直接写 hermes.outbox，仍用 jus。
+        db: Some(Db {
+            schema: "jquantum",
+            role: "jquantum",
+            pool: 4,
+            statement_timeout_s: 15,
+            references: ACCOUNT_FK,
+        }),
     },
     Identity {
         id: "hermes-manager",
@@ -226,6 +259,14 @@ pub const MAP: &[Identity] = &[
                 why: "封好的信（jus_contracts::internal::SEALED_MAIL_ROUTE）：只拿到密文",
             },
         ],
+        // 只读写 hermes.*：收件人经 Apollo 的内部接口拿密文，不读 apollo.account。池的大小见 main.rs 的 MANAGER_POOL。
+        db: Some(Db {
+            schema: "hermes",
+            role: "hermes",
+            pool: 4,
+            statement_timeout_s: 15,
+            references: ACCOUNT_FK,
+        }),
     },
     Identity {
         id: "hermes-sender",
@@ -243,6 +284,7 @@ pub const MAP: &[Identity] = &[
             planned: false,
             why: "wss://…:443 经入口网关；Istio 看到的来源是网关",
         }],
+        db: None,
     },
     Identity {
         id: "jus-server",
@@ -253,6 +295,8 @@ pub const MAP: &[Identity] = &[
         bus: None,
         ports: APOLLO_PORTS,
         calls: &[nats("全部承载服务的总线往来")],
+        // 过渡期仍用共用角色 jus（迁移全部 schema）；jus 是每个属主的成员，权限不变，也是各服务的回滚路径。
+        db: None,
     },
     Identity {
         id: "nats",
@@ -267,6 +311,7 @@ pub const MAP: &[Identity] = &[
             port(NATS_MONITOR, "http", Exposure::Monitoring),
         ],
         calls: &[],
+        db: None,
     },
 ];
 

@@ -427,8 +427,12 @@ pub fn spawn(db: PgPool, bus: Bus) -> tokio::task::JoinHandle<()> {
 }
 
 /// 发信端每 30 秒发一次心跳；这里每 10 秒更新距上次心跳的秒数（从未收到时从启动算起）。
+/// 另有计数 `hermes_sender_heartbeats_total`：管理端重启会把秒数清零，告警用
+/// `increase(hermes_sender_heartbeats_total[5m]) == 0` 才不会被重启掩盖。
 async fn heartbeat(bus: Bus) {
     let gauge = metrics::gauge!("hermes_sender_last_seen_seconds");
+    let beats_total = metrics::counter!("hermes_sender_heartbeats_total");
+    beats_total.absolute(0);
     let mut last = Instant::now();
     let mut tick = tokio::time::interval(Duration::from_secs(10));
     loop {
@@ -443,7 +447,10 @@ async fn heartbeat(bus: Bus) {
         loop {
             tokio::select! {
                 beat = beats.next() => match beat {
-                    Some(_) => last = Instant::now(),
+                    Some(_) => {
+                        last = Instant::now();
+                        beats_total.increment(1);
+                    }
                     None => break,
                 },
                 _ = tick.tick() => gauge.set(last.elapsed().as_secs_f64()),

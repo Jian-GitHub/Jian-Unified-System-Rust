@@ -68,9 +68,14 @@ from = "noreply@example.com"
 # display_name = "Hermes"
 
 # [bus]                    # NATS JetStream；不配置时事件留在各上下文的发件箱里，配置好之后补发
+                           # 配置后本进程也承载 Hermes 控制面：声明拓扑、发信请求入账、记回报
 # url = "nats://nats.jus.svc:4222"
-# creds_file = "/etc/jus/nats.creds"
-# name = "jus-server"
+# nkey_file = "/etc/jus/nats.nkey"   # `hermes keygen-nkey` 写出的种子；公钥交给 `hermes nats-config`
+# name = "jus-server"                # 也是 NATS 用户名
+
+# [hermes_manager]         # 与 [bus] 一起配置时，邮件经总线交给家里的发信端，不再直连上面的 SMTP
+# seal_public_key = "…"    # `hermes keygen-seal` 打印的发信端公钥
+# max_age_hours = 72
 
 [telemetry]                # 可观测性；整节可省略：仍有 JSON 日志与本地指标端口
 otlp_endpoint = "http://otel-collector.observability:4318"   # 追踪发往 OpenTelemetry Collector；不写就不发
@@ -89,3 +94,4 @@ mpirun_args = ["--allow-run-as-root"]
 # compile_minutes = 10
 # run_hours = 24
 # reserved_mib = 2048
+# mail_via_bus = false    # true：通知经本服务的事件发件箱请求（需要 Hermes 管理端与 [bus]）

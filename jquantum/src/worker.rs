@@ -16,6 +16,9 @@ use serde::Deserialize;
 use sqlx::{PgPool, Row};
 use tokio::process::Command;
 
+/// 本服务的事件发件箱。
+const EVENTS: hermes::bus::Outbox = hermes::bus::Outbox::new("jquantum");
+
 /// 全局咨询锁：(8, 0) 表示“集群正在运行一个作业”。
 const CLUSTER_LOCK: (i32, i32) = (8, 0);
 
@@ -41,6 +44,10 @@ pub struct Config {
     /// 每个节点留给系统的内存。
     #[serde(default = "default_reserved_mib")]
     pub reserved_mib: u64,
+    /// true：通知邮件经本服务的事件发件箱请求（`mail.requested.v1`，Hermes 管理端入账）；
+    /// false（默认）：直接写 Hermes 的发件箱，即总线部署之前的行为。
+    #[serde(default)]
+    pub mail_via_bus: bool,
 }
 
 fn default_mpicxx() -> String {
@@ -79,7 +86,7 @@ impl Me {
 pub async fn run(db: PgPool, config: Config) -> anyhow::Result<()> {
     let me = Me::from_env();
     tokio::fs::create_dir_all(config.work_dir.join("jobs")).await?;
-    interrupted(&db, &me.name).await?;
+    interrupted(&db, &me.name, config.mail_via_bus).await?;
     tracing::info!(worker = %me.name, ip = %me.ip, "jquantum worker started");
 
     let heartbeat = {
@@ -141,7 +148,7 @@ fn mem_total(meminfo: &str) -> Option<u64> {
 }
 
 /// 本节点上次崩溃时正在跑的作业：标记为运行失败并通知主人。
-async fn interrupted(db: &PgPool, name: &str) -> sqlx::Result<()> {
+async fn interrupted(db: &PgPool, name: &str, via_bus: bool) -> sqlx::Result<()> {
     let rows = sqlx::query("SELECT id, owner_id FROM jquantum.job WHERE state = 1 AND worker = $1")
         .bind(name)
         .fetch_all(db)
@@ -155,6 +162,7 @@ async fn interrupted(db: &PgPool, name: &str) -> sqlx::Result<()> {
             db,
             &job,
             Outcome::Failed(JobState::RunningError, "the worker restarted during the run".into()),
+            via_bus,
         )
         .await?;
     }
@@ -214,11 +222,15 @@ async fn claim_and_run(db: &PgPool, config: &Config, me: &Me) -> anyhow::Result<
         owner: owner(&row),
     };
     if let Some(account) = job.owner {
-        hermes::mail::enqueue(
+        let body = format!("Your Quantum Computing Job (Job ID: {}) has started.", job.id);
+        let subject = "JQuantum Job is Processing";
+        notify(
             &mut tx,
+            config.mail_via_bus,
             account,
-            "JQuantum Job is Processing",
-            &[&format!("Your Quantum Computing Job (Job ID: {}) has started.", job.id)],
+            subject,
+            &[&body],
+            "jquantum.job.started",
         )
         .await?;
     }
@@ -235,7 +247,7 @@ async fn claim_and_run(db: &PgPool, config: &Config, me: &Me) -> anyhow::Result<
     if let Err(e) = tokio::fs::remove_dir_all(&dir).await {
         tracing::warn!(error = %e, job = %job.id, "could not remove job directory");
     }
-    finish(db, &job, outcome).await?;
+    finish(db, &job, outcome, config.mail_via_bus).await?;
     Ok(true)
 }
 
@@ -330,7 +342,7 @@ async fn step(mut cmd: Command, limit: Duration) -> Result<(), String> {
 }
 
 /// 写入结果并通知主人，在同一个事务里。
-async fn finish(db: &PgPool, job: &Job, outcome: Outcome) -> sqlx::Result<()> {
+async fn finish(db: &PgPool, job: &Job, outcome: Outcome, via_bus: bool) -> sqlx::Result<()> {
     let mut tx = db.begin().await?;
     let (subject, body) = match &outcome {
         Outcome::Done(result) => {
@@ -359,9 +371,26 @@ async fn finish(db: &PgPool, job: &Job, outcome: Outcome) -> sqlx::Result<()> {
             .into_iter()
             .filter(|p| !p.is_empty())
             .collect();
-        hermes::mail::enqueue(&mut tx, account, subject, &paragraphs).await?;
+        notify(&mut tx, via_bus, account, subject, &paragraphs, "jquantum.job.finished").await?;
     }
     tx.commit().await
+}
+
+/// 在调用方的事务里给作业主人发一封通知：经总线请求，或直接写 Hermes 的发件箱。
+async fn notify(
+    conn: &mut sqlx::PgConnection,
+    via_bus: bool,
+    account: AccountId,
+    subject: &str,
+    paragraphs: &[&str],
+    kind: &str,
+) -> sqlx::Result<()> {
+    if via_bus {
+        hermes::mail::request(conn, EVENTS, account, subject, paragraphs, kind).await?;
+        Ok(())
+    } else {
+        hermes::mail::enqueue(conn, account, subject, paragraphs).await
+    }
 }
 
 #[cfg(test)]
@@ -373,6 +402,52 @@ mod tests {
     fn reads_mem_total() {
         assert_eq!(mem_total("MemFree: 1 kB\nMemTotal:  2048 kB\n"), Some(2 * 1024 * 1024));
         assert_eq!(mem_total("nothing"), None);
+    }
+
+    /// 两条通知路径：默认直接写 Hermes 的发件箱；开关打开后写进本服务的事件发件箱（mail.requested.v1）。
+    #[tokio::test]
+    async fn notifications_follow_the_mail_switch() {
+        let _serial = flow::SERIAL.lock().await;
+        let Some((db, _apollo, account, _)) = flow::setup().await else {
+            return;
+        };
+        let mut tx = db.begin().await.unwrap();
+        notify(&mut tx, false, account, "direct", &["a"], "test").await.unwrap();
+        notify(&mut tx, true, account, "via bus", &["b"], "test.kind")
+            .await
+            .unwrap();
+        let direct: Vec<String> = sqlx::query_scalar("SELECT subject FROM hermes.outbox WHERE account_id = $1")
+            .bind(account.get() as i64)
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(direct, ["direct"]);
+        let (subject, payload): (String, serde_json::Value) =
+            sqlx::query_as("SELECT subject, payload FROM jquantum.event_outbox WHERE payload->>'account_id' = $1")
+                .bind(account.get().to_string())
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(subject, hermes::mail::REQUESTED);
+        assert_eq!(payload["subject"], "via bus");
+        assert_eq!(payload["paragraphs"], serde_json::json!(["b"]));
+        assert_eq!(payload["kind"], "test.kind");
+        // 业务回滚时两种通知都不存在。
+        tx.rollback().await.unwrap();
+        let left: i64 = sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM hermes.outbox WHERE account_id = $1)
+                  + (SELECT count(*) FROM jquantum.event_outbox WHERE payload->>'account_id' = $1::text)",
+        )
+        .bind(account.get() as i64)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(left, 0);
+        sqlx::query("DELETE FROM apollo.account WHERE id = $1")
+            .bind(account.get() as i64)
+            .execute(&db)
+            .await
+            .unwrap();
     }
 
     /// 用 shell 脚本冒充 mpicxx 与 mpirun：编译成功、运行时写出 result.json；再看编译失败的路径。
@@ -424,6 +499,7 @@ mod tests {
             compile_minutes: 1,
             run_hours: 1,
             reserved_mib: 0,
+            mail_via_bus: false,
         };
         let me = Me {
             name: format!("w-{}", account.get()),

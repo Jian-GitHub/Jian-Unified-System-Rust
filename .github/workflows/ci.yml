@@ -52,6 +52,12 @@ jobs:
       - name: test
         run: cargo test --workspace --locked
 
+      # Hermes 的管理端、发信端与二进制在特性之后，工作区默认不全编译；单独全开检查一遍。
+      - name: hermes (all features)
+        run: |
+          cargo clippy -p hermes --all-features --all-targets --locked
+          cargo test -p hermes --all-features --locked
+
       # spec/apollo.md「内核纯度规则」第 1 条：依赖白名单。
       - name: apollo-core dependency whitelist
         run: |

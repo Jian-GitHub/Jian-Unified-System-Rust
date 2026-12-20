@@ -48,6 +48,9 @@ argon2 = "0.5"
 bcrypt = "0.17"
 ml-kem = "0.2"
 aes-gcm = "0.10"
+# libsodium 兼容的 sealed box：Hermes 把收件地址封给家里的发信端。
+crypto_box = { version = "0.9", features = ["seal"] }
+nkeys = "0.4"
 ed25519-dalek = { version = "2", features = ["rand_core", "pkcs8"] }
 webauthn-rs = { version = "0.5", features = ["danger-allow-state-serialisation", "danger-credential-internals", "conditional-ui"] }
 maxminddb = "0.26"

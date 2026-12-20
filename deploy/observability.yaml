@@ -356,7 +356,15 @@ data:
             action: keep
       - job_name: self
         static_configs:
-          - targets: ["localhost:8428", "victoria-logs.observability:9428"]
+          - targets: ["localhost:8428", "victoria-logs.observability:9428", "vmalert.observability:8880"]
+      # 节点内存、磁盘、负载（node-exporter）。只保留告警和看板要用的指标，控制序列数。
+      - job_name: node
+        static_configs:
+          - targets: ["node-exporter.observability:9100"]
+        metric_relabel_configs:
+          - source_labels: [__name__]
+            regex: "node_(memory_(MemAvailable|MemTotal)_bytes|filesystem_(avail|size)_bytes|load(1|5|15)|cpu_seconds_total|pressure_(memory|cpu|io)_.*|boot_time_seconds)"
+            action: keep
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -588,3 +596,156 @@ metadata:
 spec:
   selector: { app: grafana }
   ports: [{ port: 3000, name: http }]
+---
+# ---------------------------------------------------------------------------
+# 告警：node-exporter 提供节点指标，vmalert 按规则评估，触发状态写回 VictoriaMetrics
+# （ALERTS 序列，Grafana 里可查）。告警通知暂不外发：JP 不发邮件，通知以后经 hermes
+# 交给家里的发信程序。整站或整机宕机由家里机器上的看门狗从外部探测并发邮件。
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: node-exporter
+  namespace: observability
+spec:
+  selector:
+    matchLabels: { app: node-exporter }
+  template:
+    metadata:
+      labels: { app: node-exporter }
+    spec:
+      hostPID: true
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, runAsUser: 65534 }
+      containers:
+        - name: node-exporter
+          image: prom/node-exporter:v1.9.1
+          args:
+            - --path.rootfs=/host
+            - --collector.disable-defaults
+            - --collector.meminfo
+            - --collector.filesystem
+            - --collector.loadavg
+            - --collector.cpu
+            - --collector.pressure
+            - --collector.stat
+            - --collector.filesystem.mount-points-exclude=^/(dev|proc|sys|run|var/lib/(kubelet|containerd)/.+)($|/)
+          ports: [{ containerPort: 9100, name: http }]
+          resources:
+            requests: { cpu: 10m, memory: 16Mi }
+            limits: { cpu: 200m, memory: 48Mi }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          volumeMounts:
+            - { name: root, mountPath: /host, readOnly: true, mountPropagation: HostToContainer }
+      volumes:
+        - name: root
+          hostPath: { path: / }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: node-exporter
+  namespace: observability
+spec:
+  selector: { app: node-exporter }
+  ports: [{ port: 9100, targetPort: http, name: http }]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vmalert-rules
+  namespace: observability
+data:
+  rules.yaml: |
+    groups:
+      - name: node
+        rules:
+          - alert: NodeMemoryLow
+            expr: node_memory_MemAvailable_bytes < 1.5 * 1024 * 1024 * 1024
+            for: 5m
+            labels: { severity: critical }
+            annotations: { summary: "JP 可用内存低于 1.5G（{{ $value | humanize1024 }}B）" }
+          - alert: NodeDiskLow
+            expr: node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"} < 0.15
+            for: 10m
+            labels: { severity: warning }
+            annotations: { summary: "JP 根分区剩余不到 15%" }
+          - alert: NodeCPUSaturated
+            expr: node_load5 > 3
+            for: 15m
+            labels: { severity: warning }
+            annotations: { summary: "JP 5 分钟负载 {{ $value }}（2 核）" }
+      - name: workloads
+        rules:
+          - alert: ContainerOOMKilled
+            expr: increase(container_oom_events_total[10m]) > 0
+            labels: { severity: warning }
+            annotations: { summary: "容器 OOM：{{ $labels.namespace }}/{{ $labels.pod }}" }
+          - alert: ScrapeTargetDown
+            expr: up == 0
+            for: 5m
+            labels: { severity: warning }
+            annotations: { summary: "抓取失败：{{ $labels.job }} {{ $labels.instance }}" }
+          - alert: JusServerRestarting
+            expr: resets(jus_uptime_seconds[30m]) > 2
+            labels: { severity: critical }
+            annotations: { summary: "jus-server 30 分钟内重启超过 2 次" }
+          - alert: JusServer5xx
+            expr: sum(rate(jus_http_requests_total{status="5xx"}[5m])) / clamp_min(sum(rate(jus_http_requests_total[5m])), 0.01) > 0.05
+            for: 5m
+            labels: { severity: critical }
+            annotations: { summary: "jus-server 5xx 比例超过 5%" }
+      - name: watchdog
+        rules:
+          # 永远触发：家里的看门狗以后据此判断告警链路本身是否活着。
+          - alert: Watchdog
+            expr: vector(1)
+            labels: { severity: none }
+            annotations: { summary: "告警链路心跳" }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vmalert
+  namespace: observability
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: vmalert }
+  template:
+    metadata:
+      labels: { app: vmalert }
+    spec:
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, runAsUser: 65534 }
+      containers:
+        - name: vmalert
+          image: victoriametrics/vmalert:v1.158.0
+          args:
+            - -rule=/etc/vmalert/rules.yaml
+            - -datasource.url=http://victoria-metrics.observability:8428
+            - -remoteWrite.url=http://victoria-metrics.observability:8428
+            - -remoteRead.url=http://victoria-metrics.observability:8428
+            - -notifier.blackhole
+            - -evaluationInterval=30s
+            - -loggerLevel=WARN
+          ports: [{ containerPort: 8880, name: http }]
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+          resources:
+            requests: { cpu: 10m, memory: 24Mi }
+            limits: { cpu: 200m, memory: 64Mi }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          volumeMounts:
+            - { name: rules, mountPath: /etc/vmalert }
+      volumes:
+        - name: rules
+          configMap: { name: vmalert-rules }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vmalert
+  namespace: observability
+spec:
+  selector: { app: vmalert }
+  ports: [{ port: 8880, targetPort: http, name: http }]

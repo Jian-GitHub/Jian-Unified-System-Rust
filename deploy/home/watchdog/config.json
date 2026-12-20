@@ -1,0 +1,10 @@
+{
+  "mail_from": "watchdog@jianunifiedsystem.com",
+  "smtp_host": "127.0.0.1",
+  "smtp_port": 2525,
+  "fails_before_alert": 3,
+  "checks": [
+    {"name": "Apollo 账号（account）", "url": "https://account.jianunifiedsystem.com/healthz"},
+    {"name": "Hephaestus", "url": "https://hephaestus.jianunifiedsystem.com/"}
+  ]
+}

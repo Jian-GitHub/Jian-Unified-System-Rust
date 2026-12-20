@@ -1,0 +1,85 @@
+# JQuantum 计算节点（MPI 集群）。不要在 JP 上应用：JP 只有 2 核、约 12G 内存，
+# 这里每个节点要 4 核 / 8Gi，两个副本会把生产节点挤垮（见 2026-12-19 事故）。
+# 拆分方案：以后计算节点放到家里的机器上，像发信程序一样主动拉取任务。
+#
+# 部署前创建 Secret（内容不进仓库）：
+#   ssh-keygen -t ed25519 -N '' -f id_ed25519
+#   kubectl -n jus create secret generic jquantum-ssh --from-file=id_ed25519 --from-file=id_ed25519.pub
+# jus.toml 的 [worker] 节：work_dir = "/jquantum/work"、include_dir = "/jquantum"、lib_dir = "/jquantum/lib"。
+# 作业目录必须被所有计算节点共享：每个 MPI 进程都要在同一路径读到程序与参数。
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: jquantum-work
+  namespace: jus
+spec:
+  accessModes: [ReadWriteMany]
+  resources:
+    requests: { storage: 20Gi }
+---
+# 计算节点：每个 Pod 心跳报告自己的核数与内存，拿到集群锁的那个负责编译并用 mpirun 调度全部节点。
+# 扩容只需改 replicas；新节点 30 秒内被算进集群容量与 hostfile。
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: jquantum-worker
+  namespace: jus
+spec:
+  serviceName: jquantum-worker
+  replicas: 2
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels: { app: jquantum-worker }
+  template:
+    metadata:
+      labels: { app: jquantum-worker }
+    spec:
+      containers:
+        - name: worker
+          image: ghcr.io/jian-github/jquantum-worker:latest
+          env:
+            - name: POD_NAME
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            - name: POD_IP
+              valueFrom: { fieldRef: { fieldPath: status.podIP } }
+          ports: [{ containerPort: 22, name: ssh }]
+          volumeMounts:
+            - { name: config, mountPath: /etc/jus/jus.toml, subPath: jus.toml, readOnly: true }
+            - { name: ssh, mountPath: /etc/jus/ssh, readOnly: true }
+            - { name: work, mountPath: /jquantum/work }
+          resources:
+            # 状态向量放在内存里：内存请求就是这个节点能贡献的模拟规模。
+            requests: { cpu: "4", memory: 8Gi }
+            limits: { memory: 8Gi }
+      volumes:
+        - name: config
+          secret: { secretName: jus-config }
+        - name: ssh
+          secret: { secretName: jquantum-ssh, defaultMode: 0400 }
+        - name: work
+          persistentVolumeClaim: { claimName: jquantum-work }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: jquantum-worker
+  namespace: jus
+spec:
+  clusterIP: None
+  selector: { app: jquantum-worker }
+  ports: [{ port: 22, name: ssh }]
+---
+# 计算节点之间只开放 SSH 与 MPI 的端口，外部流量只能到 jus-server。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: jquantum-worker-mesh
+  namespace: jus
+spec:
+  podSelector:
+    matchLabels: { app: jquantum-worker }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: { app: jquantum-worker }

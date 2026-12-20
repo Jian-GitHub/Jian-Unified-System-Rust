@@ -1,5 +1,7 @@
-# 构建 jus-server 的 arm64 镜像（JP 节点是 arm64），作为 GitHub Release 的附件发布：
-# 公开仓库的 Release 附件不需要任何凭据就能下载，部署机 `docker load` 之后再推到自己的镜像仓库。
+# 在 arm64 runner 上原生构建镜像（JP 节点是 arm64，不走 QEMU），推到 GHCR：
+#   ghcr.io/jian-github/<image>:<sha12> 和 :main（不打 latest）。部署按 digest 固定，digest 写在 job summary 里。
+# 同时保留 GitHub Release 附件（docker save 的 tarball）作兜底：GHCR 包公开之前 JP 可能拉不到，
+# 公开仓库的 Release 附件不需要凭据就能下载，部署机 `docker load` 即可。
 name: image
 
 on:
@@ -9,24 +11,87 @@ on:
     paths: ["**/*.rs", "**/Cargo.toml", "Cargo.lock", "migrations/**", "deploy/Dockerfile", ".github/workflows/image.yml"]
 
 permissions:
-  contents: write
+  contents: write   # 创建 Release
+  packages: write   # 推 GHCR
+
+env:
+  REGISTRY: ghcr.io/jian-github
 
 jobs:
-  arm64:
+  build:
     runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      # 每个服务一条。后面会加一步"受影响的服务"判断，只构建改动涉及的镜像。
+      matrix:
+        include:
+          - image: jus-server
+            dockerfile: deploy/Dockerfile
+            smoke: jus-server keygen   # 推送前的冒烟命令（覆盖 entrypoint 执行）
     steps:
       - uses: actions/checkout@v4
+
+      - name: tag
+        run: echo "TAG=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_ENV"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # 先构建并加载到本地 docker，用来冒烟和导出 tarball
       - name: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          load: true
+          tags: ${{ matrix.image }}:${{ env.TAG }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+
+      - name: smoke
         run: |
-          tag="$(git rev-parse --short=12 HEAD)"
-          echo "TAG=$tag" >> "$GITHUB_ENV"
-          docker build -f deploy/Dockerfile -t "jus-server:$tag" .
-          docker run --rm --entrypoint jus-server "jus-server:$tag" keygen > /dev/null
-          docker save "jus-server:$tag" | gzip -1 > "jus-server-$tag-arm64.tar.gz"
-          sha256sum "jus-server-$tag-arm64.tar.gz" > "jus-server-$tag-arm64.tar.gz.sha256"
+          set -- ${{ matrix.smoke }}
+          cmd="$1"; shift
+          docker run --rm --entrypoint "$cmd" "${{ matrix.image }}:$TAG" "$@" > /dev/null
+
+      # 冒烟通过才推送；层全部命中缓存，这一步只是打包上传
+      - name: push
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          push: true
+          provenance: false
+          tags: |
+            ${{ env.REGISTRY }}/${{ matrix.image }}:${{ env.TAG }}
+            ${{ env.REGISTRY }}/${{ matrix.image }}:main
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha,scope=${{ matrix.image }}
+
+      - name: summary
+        run: |
+          ref="$REGISTRY/${{ matrix.image }}@${{ steps.push.outputs.digest }}"
+          {
+            echo "### ${{ matrix.image }}"
+            echo "- tag: \`$REGISTRY/${{ matrix.image }}:$TAG\`"
+            echo "- digest（部署用这个）: \`$ref\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # 兜底：Release 附件。同一提交的所有镜像共用一个 Release（image-<sha12>），已存在就追加
       - name: release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "image-$TAG" "jus-server-$TAG-arm64.tar.gz" "jus-server-$TAG-arm64.tar.gz.sha256" \
-            --title "jus-server $TAG (arm64)" --notes "docker load -i jus-server-$TAG-arm64.tar.gz" --target "$GITHUB_SHA"
+          f="${{ matrix.image }}-$TAG-arm64.tar.gz"
+          docker save "${{ matrix.image }}:$TAG" | gzip -1 > "$f"
+          sha256sum "$f" > "$f.sha256"
+          gh release create "image-$TAG" --title "images $TAG (arm64)" --target "$GITHUB_SHA" \
+            --notes "docker load -i <image>-$TAG-arm64.tar.gz；GHCR: $REGISTRY/<image>:$TAG" 2>/dev/null || true
+          gh release upload "image-$TAG" "$f" "$f.sha256" --clobber

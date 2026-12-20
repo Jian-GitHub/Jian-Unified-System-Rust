@@ -20,7 +20,9 @@ metadata:
   namespace: jus
   labels: { app: jus-server }
 spec:
-  replicas: 1
+  # 2026-12-20 拆分完成后缩到 0：流量全部在 apollo / hephaestus / jquantum-api / hermes-manager。
+  # 留着 Deployment 与 jus.toml 作回滚：扩回 1，再把 harmoniacore 的 VS 与 apollo-internal 的 selector 指回 jus-server。
+  replicas: 0
   revisionHistoryLimit: 3
   strategy:
     type: RollingUpdate

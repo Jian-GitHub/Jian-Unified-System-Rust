@@ -712,14 +712,14 @@ data:
             labels: { severity: warning }
             annotations: { summary: "Hephaestus 连不上 Apollo 内部接口，正在用缓存的会话（读放行、写暂停）" }
       # 发信端失联（hermes_sender_heartbeats_total 自管理端启动累计，重启不清零含义；发信端上线前一直为 0）。
-      # 家里的发信端连上总线之前不启用，避免一直报警；上线后取消下面的注释。
-      # - name: mail-sender
-      #   rules:
-      #     - alert: MailSenderSilent
-      #       expr: sum(increase(hermes_sender_heartbeats_total[5m])) == 0
-      #       for: 15m
-      #       labels: { severity: critical }
-      #       annotations: { summary: "家里的发信端 15 分钟没有心跳：邮件会停在账本里" }
+      # 家里的发信端（2026-12-20 上线）。管理端整个没了（指标消失）也算没心跳：or vector(0)。
+      - name: mail-sender
+        rules:
+          - alert: MailSenderSilent
+            expr: (sum(increase(hermes_sender_heartbeats_total[5m])) or vector(0)) == 0
+            for: 15m
+            labels: { severity: critical }
+            annotations: { summary: "家里的发信端 15 分钟没有心跳：邮件会停在账本里" }
       - name: outbox
         rules:
           - alert: OutboxEventFailed

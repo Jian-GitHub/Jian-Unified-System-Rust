@@ -1,0 +1,14 @@
+# 家里的发信端：从 JP 的消息总线（经 Cloudflare 隧道的 WebSocket）拉信，交给本机 Postfix（127.0.0.1:2525）。
+[bus]
+url = "wss://bus.jianunifiedsystem.com:443"
+nkey_file = "$HOME/code/apps/hermes/nkey.seed"
+name = "hermes-sender"
+
+[sender]
+secret_key_file = "$HOME/code/apps/hermes/seal.key"
+sent_log = "$HOME/code/apps/hermes/sent.log"
+[sender.smtp]
+host = "127.0.0.1"
+port = 2525
+tls = false
+from = "noreply@jianunifiedsystem.com"

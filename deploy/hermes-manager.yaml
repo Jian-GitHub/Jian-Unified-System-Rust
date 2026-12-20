@@ -32,7 +32,7 @@ spec:
       securityContext: { runAsUser: 10002, runAsGroup: 10002, runAsNonRoot: true, fsGroup: 10002 }
       initContainers:
         - name: migrate
-          image: docker.io/library/hermes:fp-a9608f2c6647
+          image: docker.io/library/hermes:fp-ae791f43c6d3
           imagePullPolicy: IfNotPresent
           args: ["--role=manager", "--migrate-only"]
           resources:
@@ -42,7 +42,7 @@ spec:
           volumeMounts: [{ name: config, mountPath: /etc/hermes, readOnly: true }]
       containers:
         - name: hermes-manager
-          image: docker.io/library/hermes:fp-a9608f2c6647
+          image: docker.io/library/hermes:fp-ae791f43c6d3
           imagePullPolicy: IfNotPresent
           args: ["--role=manager"]
           ports: [{ containerPort: 9464, name: metrics }]

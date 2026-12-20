@@ -1,0 +1,67 @@
+# 家里发信端的裸二进制：家里机器是 x86_64、glibc 2.35（Ubuntu 22.04），用户不在 docker 组，
+# 所以除了镜像之外再出一个直接能跑的二进制。在 ubuntu-22.04 上构建，动态链接的 glibc 版本不会高于 2.35；
+# 构建后检查二进制要求的最高 GLIBC 版本，超过就失败。
+# 产物：Release hermes-sender-fp-<指纹>（同一指纹只构建一次）里的
+#   hermes-x86_64-linux-glibc2.35.tar.gz 与 .sha256。
+name: sender-binary
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["**/*.rs", "**/Cargo.toml", "Cargo.lock", "migrations/**", "tools/fingerprint.sh", ".github/workflows/sender-binary.yml"]
+
+permissions: {}
+
+concurrency:
+  group: sender-binary
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write   # 创建 Release
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: fingerprint
+        run: |
+          fp=$(bash tools/fingerprint.sh hermes-svc)
+          echo "FP=$fp" >> "$GITHUB_ENV"
+          if gh release view "hermes-sender-fp-$fp" >/dev/null 2>&1; then
+            echo "SKIP=true" >> "$GITHUB_ENV"
+            echo "hermes-sender-fp-$fp 已存在，复用" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: build
+        if: env.SKIP != 'true'
+        run: cargo build --release --locked -p hermes-svc --features cli
+
+      - name: glibc check
+        if: env.SKIP != 'true'
+        run: |
+          max=$(objdump -T target/release/hermes | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -1)
+          echo "最高 GLIBC 要求：$max"
+          if [ "$(printf '%s\n2.35\n' "$max" | sort -V | tail -1)" != "2.35" ]; then
+            echo "::error::需要 GLIBC $max，高于家里机器的 2.35"; exit 1
+          fi
+          target/release/hermes keygen-seal /tmp/smoke.key >/dev/null
+
+      - name: release
+        if: env.SKIP != 'true'
+        run: |
+          f=hermes-x86_64-linux-glibc2.35.tar.gz
+          tar -C target/release -czf "$f" hermes
+          sha256sum "$f" > "$f.sha256"
+          gh release create "hermes-sender-fp-$FP" --title "hermes sender fp-$FP" --target "$GITHUB_SHA" \
+            --notes "家里发信端的裸二进制（x86_64，glibc ≥ 2.35）。运行：hermes --role=sender --config hermes.toml" \
+            2>/dev/null || true
+          gh release upload "hermes-sender-fp-$FP" "$f" "$f.sha256" --clobber
+          echo "built hermes-sender-fp-$FP" >> "$GITHUB_STEP_SUMMARY"

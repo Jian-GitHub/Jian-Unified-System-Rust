@@ -1,0 +1,6 @@
+# 构建上下文不需要 git 历史与本地产物：否则每次提交都让 COPY . . 那层缓存失效
+.git
+target
+**/*.toml.local
+jus.toml
+secrets

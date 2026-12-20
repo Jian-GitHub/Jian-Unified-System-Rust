@@ -19,12 +19,16 @@ use time::OffsetDateTime;
 /// `[bus]` 配置段。不配置就不连 NATS，事件留在发件箱里，配置好之后补发。
 #[derive(Clone, Debug, Deserialize)]
 pub struct Config {
-    /// 例如 `nats://nats.jus.svc:4222`；多个地址用逗号分隔。
+    /// 例如 `nats://nats.jus.svc:4222`；多个地址用逗号分隔。开启 websockets 特性的构建（发信端）也认 `wss://`。
     pub url: String,
-    /// NATS 的 `.creds` 文件（JWT + NKey）。不写就匿名连接（只用于本机测试）。
+    /// NKey 种子文件（`SU…`），对应 `hermes nats-config` 生成的用户。
+    #[serde(default)]
+    pub nkey_file: Option<PathBuf>,
+    /// 或者 NATS 的 `.creds` 文件（JWT + NKey，运营者模式）。两者都不写就匿名连接（只用于本机测试）。
     #[serde(default)]
     pub creds_file: Option<PathBuf>,
-    /// 连接名，在 NATS 的监控里可见，通常是服务名。
+    /// 连接名，也是 `hermes nats-config` 里的用户名，例如 `jus-server`、`hermes-sender`。
+    /// 回复收件箱用 `_INBOX_<name>.>`：权限只放行自己的收件箱，别的用户看不到这条连接收到的回复。
     pub name: String,
 }
 
@@ -35,11 +39,24 @@ pub struct Bus {
 }
 
 /// 连接 NATS。连不上时不报错也不阻塞启动：客户端在后台重连，期间的发布失败，由调用方退避重试。
-/// 只有配置本身的错误（地址、creds 文件）才返回 Err。
+/// 只有配置本身的错误（地址、名字、密钥文件）才返回 Err。
 pub async fn connect(c: &Config) -> Result<Bus, async_nats::Error> {
+    if c.name.is_empty()
+        || !c
+            .name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!("bus name {:?} must be letters, digits, '-' or '_'", c.name).into());
+    }
     let mut options = async_nats::ConnectOptions::new()
         .name(&c.name)
+        .custom_inbox_prefix(inbox_prefix(&c.name))
         .retry_on_initial_connect();
+    if let Some(path) = &c.nkey_file {
+        let seed = std::fs::read_to_string(path)?;
+        options = options.nkey(seed.trim().to_owned());
+    }
     if let Some(path) = &c.creds_file {
         options = options.credentials_file(path).await?;
     }
@@ -47,6 +64,11 @@ pub async fn connect(c: &Config) -> Result<Bus, async_nats::Error> {
     Ok(Bus {
         js: jetstream::new(client),
     })
+}
+
+/// 一个用户的回复收件箱前缀。`hermes nats-config` 生成的权限与客户端连接用同一个函数。
+pub fn inbox_prefix(user: &str) -> String {
+    format!("_INBOX_{user}")
 }
 
 impl Bus {
@@ -58,8 +80,8 @@ impl Bus {
         Ok(ack.duplicate)
     }
 
-    #[cfg(test)]
-    fn jetstream(&self) -> &jetstream::Context {
+    /// 底层的 JetStream 上下文：管理端声明拓扑、两端拉取消费者时用。
+    pub fn jetstream(&self) -> &jetstream::Context {
         &self.js
     }
 }
@@ -474,6 +496,7 @@ mod tests {
         };
         let config = Config {
             url,
+            nkey_file: None,
             creds_file: None,
             name: "hermes-test".into(),
         };

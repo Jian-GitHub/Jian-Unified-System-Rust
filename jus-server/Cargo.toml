@@ -14,7 +14,7 @@ apollo.workspace = true
 jus-kernel.workspace = true
 hephaestus.workspace = true
 jquantum.workspace = true
-hermes.workspace = true
+hermes = { workspace = true, features = ["manager"] }
 anyhow.workspace = true
 axum.workspace = true
 serde.workspace = true

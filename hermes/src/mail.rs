@@ -3,6 +3,11 @@
 //! 每封信的结果各自记一次。暂时失败按指数退避重试，直到超过最长投递时间；永久失败立即放弃。
 //!
 //! 与 Go 版的区别：不再关闭 TLS 证书校验；称呼与正文都转义成 HTML；密码只来自配置，不写进代码。
+//!
+//! 两条投递路径，同一张账本（`hermes.outbox`）：
+//! - 直连：本进程查收件人、经 SMTP 发出（`spawn`）。没有配置管理端时用它，即今天的生产行为。
+//! - 总线：业务经自己的事件发件箱发 `mail.requested.v1`（`request`），管理端记账、封装收件地址后发
+//!   `mail.outbound.v1`，家里的发信端交给本机 Postfix 并回报 `mail.result.v1`（见 `manager`、`sender`）。
 
 use std::time::Duration;
 
@@ -10,23 +15,32 @@ use jus_kernel::AccountId;
 use lettre::message::{Mailbox, header::ContentType};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, PgPool, Row};
+use time::OffsetDateTime;
+
+use crate::bus::Outbox;
 
 #[derive(Clone, Deserialize)]
 pub struct Config {
     pub host: String,
     #[serde(default = "default_port")]
     pub port: u16,
-    pub username: String,
-    pub password: String,
+    /// 用户名与密码要么都写，要么都不写（本机 Postfix 中继不认证）。
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
     pub from: String,
     #[serde(default = "default_name")]
     pub display_name: String,
     /// false：465 端口直接 TLS；true：587 端口 STARTTLS。
     #[serde(default)]
     pub starttls: bool,
+    /// false：明文 SMTP，只用于本机中继（例如家里发信端旁的 Postfix，127.0.0.1:2525）。
+    #[serde(default = "default_tls")]
+    pub tls: bool,
     /// 从入箱算起，暂时失败最多重试多少小时后放弃。RFC 5321 §4.5.4.1 对一般邮件建议 4–5 天；
     /// 通知信过了三天已失去意义，默认 72。
     #[serde(default = "default_max_age_hours")]
@@ -36,6 +50,9 @@ pub struct Config {
 fn default_port() -> u16 {
     465
 }
+fn default_tls() -> bool {
+    true
+}
 fn default_name() -> String {
     "Hermes".into()
 }
@@ -44,7 +61,7 @@ fn default_max_age_hours() -> u64 {
 }
 
 /// 每轮最多处理的封数。
-const BATCH: usize = 20;
+pub(crate) const BATCH: usize = 20;
 /// 单封信从领取到记下结果的上限。租约（5 分钟）远长于它，所以租约不会在发信途中过期。
 const SEND_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -62,6 +79,83 @@ pub async fn enqueue(
         .execute(conn)
         .await?;
     Ok(())
+}
+
+/// 业务请求发信的主题。载荷是 `MailRequest`，信封 id 即请求 id，管理端按它幂等入账。
+pub const REQUESTED: &str = "mail.requested.v1";
+
+/// `mail.requested.v1` 的载荷。只有账户，没有地址：地址由管理端向 Apollo 查。
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MailRequest {
+    pub account_id: i64,
+    pub subject: String,
+    pub paragraphs: Vec<String>,
+    /// 信的种类，例如 `jquantum.job.started`，只用于统计与排障。
+    pub kind: String,
+}
+
+/// 经总线请求发一封信：写进调用方自己的事件发件箱，与业务改动同一事务；由该服务的转发循环发到总线。
+/// 不跨 schema 写 Hermes 的表，拆成独立服务后也成立。返回请求的消息 id。
+pub async fn request(
+    conn: &mut PgConnection,
+    outbox: Outbox,
+    account: AccountId,
+    subject: &str,
+    paragraphs: &[&str],
+    kind: &str,
+) -> sqlx::Result<String> {
+    let payload = MailRequest {
+        account_id: account.get() as i64,
+        subject: subject.to_owned(),
+        paragraphs: paragraphs.iter().map(|p| p.to_string()).collect(),
+        kind: kind.to_owned(),
+    };
+    let payload = serde_json::to_value(payload).expect("plain struct serializes");
+    outbox.enqueue(conn, REQUESTED, 1, &payload).await
+}
+
+/// `mail.outbound.v1`：管理端交给发信端的一封信。收件地址与正文只以封装（sealed box）的形式出现。
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Outbound {
+    /// 账本 id。发信端按它去重、回报。
+    pub id: i64,
+    /// 第几次交付（消息 id 的一部分）。
+    pub attempt: i32,
+    pub subject: String,
+    /// Base64：`Sealed` 的 JSON 对发信端公钥的 sealed box。
+    pub sealed: String,
+    /// 过了这个时间就不再发：账本已按超时记为失败。
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+}
+
+/// 封装的内容：只有发信端能打开。
+#[derive(Serialize, Deserialize)]
+pub struct Sealed {
+    pub to: String,
+    pub html: String,
+}
+
+/// `mail.result.v1`：发信端回报一封信的结局。原因里不含收件地址（发信端已抹去）。
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct MailResult {
+    pub id: i64,
+    pub attempt: i32,
+    /// `sent` 或 `failed`。暂时失败由发信端按退避重投，不回报。
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// `dead.mail.v1`：放弃投递的信，供运维查看与告警。不含收件地址与正文。
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DeadLetter {
+    pub id: i64,
+    pub attempt: i32,
+    pub subject: String,
+    pub reason: String,
+    /// `sender` 或 `manager`。
+    pub by: String,
 }
 
 fn escape(s: &str) -> String {
@@ -122,7 +216,7 @@ fn classify(e: lettre::transport::smtp::Error) -> SendError {
 }
 
 /// 一封信的结局。
-enum Outcome {
+pub(crate) enum Outcome {
     Sent,
     Failed(String),
     Retry(String),
@@ -131,7 +225,7 @@ enum Outcome {
 /// 领取一封到期的信：写上 5 分钟租约后立即提交（单条语句即一个短事务），行锁不会跨过发信。
 /// 同时把 next_attempt_at 推到租约末尾——上一版镜像只看 next_attempt_at，滚动发布期间也不会与本版重复领取。
 /// 进程在发信途中退出时，租约到期后这封信会被任一副本重新领取。
-async fn claim(db: &PgPool) -> sqlx::Result<Option<PgRow>> {
+pub(crate) async fn claim(db: &PgPool) -> sqlx::Result<Option<PgRow>> {
     sqlx::query(
         "UPDATE hermes.outbox SET lease_until = now() + interval '5 minutes',
            next_attempt_at = now() + interval '5 minutes'
@@ -139,7 +233,7 @@ async fn claim(db: &PgPool) -> sqlx::Result<Option<PgRow>> {
                      WHERE sent_at IS NULL AND failure IS NULL AND next_attempt_at <= now()
                        AND (lease_until IS NULL OR lease_until < now())
                      ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)
-         RETURNING id, account_id, subject, paragraphs",
+         RETURNING id, account_id, subject, paragraphs, attempts, created_at, handed_at",
     )
     .fetch_optional(db)
     .await
@@ -147,7 +241,7 @@ async fn claim(db: &PgPool) -> sqlx::Result<Option<PgRow>> {
 
 /// 记下一封信的结局并释放租约。暂时失败退避 min(2^attempts, 60) 分钟；超过最长投递时间就放弃。
 /// 返回这封信是否已有定论（发出或放弃）。
-async fn record(db: &PgPool, id: i64, outcome: &Outcome, max_age: Duration) -> sqlx::Result<bool> {
+pub(crate) async fn record(db: &PgPool, id: i64, outcome: &Outcome, max_age: Duration) -> sqlx::Result<bool> {
     let (sent, reason) = match outcome {
         Outcome::Sent => (true, None),
         Outcome::Failed(r) | Outcome::Retry(r) => (false, Some(r.as_str())),
@@ -217,18 +311,26 @@ where
             Outcome::Sent => tracing::info!(target: "activity", action = "hermes.email.send", id, "email sent"),
             Outcome::Failed(reason) | Outcome::Retry(reason) => {
                 let outcome = if done { "gave_up" } else { "retry" };
+                if done {
+                    metrics::counter!("hermes_mail_dead_total", "by" => "direct").increment(1);
+                }
                 tracing::warn!(target: "activity", action = "hermes.email.send", outcome, %reason, id, "email delivery failed");
             }
         }
     }
-    // 已发出或已放弃的信保留 30 天备查。
+    sweep(db).await?;
+    Ok(n)
+}
+
+/// 已发出或已放弃的信保留 30 天备查，之后删除。
+pub(crate) async fn sweep(db: &PgPool) -> sqlx::Result<()> {
     sqlx::query(
         "DELETE FROM hermes.outbox WHERE (sent_at IS NOT NULL OR failure IS NOT NULL)
            AND created_at < now() - interval '30 days'",
     )
     .execute(db)
     .await?;
-    Ok(n)
+    Ok(())
 }
 
 /// 积压：尚未发出也未放弃的封数，以及其中最老一封已等待的秒数（没有积压时为 0）。供指标与告警。
@@ -241,20 +343,31 @@ pub async fn backlog(db: &PgPool) -> sqlx::Result<(i64, f64)> {
     .await
 }
 
-fn transport(c: &Config) -> Result<AsyncSmtpTransport<Tokio1Executor>, lettre::transport::smtp::Error> {
-    let builder = if c.starttls {
+/// SMTP 连接。`tls = false` 只用于本机中继：不加密也不认证（地址仍在本机，不出网）。
+pub(crate) fn transport(c: &Config) -> Result<AsyncSmtpTransport<Tokio1Executor>, lettre::transport::smtp::Error> {
+    let mut builder = if !c.tls {
+        AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&c.host)
+    } else if c.starttls {
         AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&c.host)?
     } else {
         AsyncSmtpTransport::<Tokio1Executor>::relay(&c.host)?
     };
-    Ok(builder
-        .port(c.port)
-        .credentials(Credentials::new(c.username.clone(), c.password.clone()))
-        .timeout(Some(Duration::from_secs(20)))
-        .build())
+    if let (Some(user), Some(password)) = (&c.username, &c.password) {
+        builder = builder.credentials(Credentials::new(user.clone(), password.clone()));
+    }
+    Ok(builder.port(c.port).timeout(Some(Duration::from_secs(20))).build())
 }
 
-async fn send_one(mailer: &AsyncSmtpTransport<Tokio1Executor>, from: &Mailbox, l: Letter) -> Result<(), SendError> {
+/// 发件人：`显示名 <地址>`。
+pub(crate) fn sender_mailbox(c: &Config) -> Result<Mailbox, lettre::address::AddressError> {
+    format!("{} <{}>", c.display_name, c.from).parse()
+}
+
+pub(crate) async fn send_one(
+    mailer: &AsyncSmtpTransport<Tokio1Executor>,
+    from: &Mailbox,
+    l: Letter,
+) -> Result<(), SendError> {
     let to: Mailbox =
         l.to.parse()
             .map_err(|e| SendError::Permanent(format!("recipient: {e}")))?;
@@ -285,7 +398,7 @@ where
                 return;
             }
         };
-        let from: Mailbox = match format!("{} <{}>", config.display_name, config.from).parse() {
+        let from = match sender_mailbox(&config) {
             Ok(m) => m,
             Err(e) => {
                 tracing::error!(error = %e, "invalid sender address; email delivery is off");
@@ -414,6 +527,7 @@ mod tests {
         let Ok(url) = std::env::var("JUS_TEST_DATABASE_URL") else {
             return;
         };
+        let _serial = crate::TEST_DB.lock().await;
         let db = PgPool::connect(&url).await.unwrap();
         sqlx::migrate!("../migrations").run(&db).await.unwrap();
         // 别的测试留下的信先了结，免得被这里的回调领走。

@@ -31,8 +31,10 @@ struct Config {
     apollo: apollo::Config,
     /// 不配置就不挂载 Hephaestus。
     hephaestus: Option<hephaestus::Config>,
-    /// 不配置就不发邮件：信留在发件箱里，配置好之后补发。
+    /// 直连 SMTP 发信。不配置就不发邮件：信留在发件箱里，配置好之后补发。
     hermes: Option<hermes::mail::Config>,
+    /// 经总线投递（与 `[bus]` 一起配置才生效，此时不再直连 SMTP）：收件地址封给家里的发信端。
+    hermes_manager: Option<hermes::manager::Config>,
     /// NATS JetStream。不配置就不转发事件：事件留在各上下文的发件箱里，配置好之后补发。
     bus: Option<hermes::bus::Config>,
     /// 追踪、指标的去处；不写就只有日志与本地指标端口。
@@ -119,27 +121,7 @@ async fn main() -> anyhow::Result<()> {
         app = app.merge(hephaestus::Hephaestus::new(db.clone(), apollo.clone(), c)?.router());
     }
     app = app.merge(jquantum::JQuantum::new(db.clone(), apollo.clone()).router());
-    match config.hermes {
-        Some(c) => {
-            // 收件地址归 Apollo：Hermes 只拿到解密后的地址与称呼。
-            let apollo = apollo.clone();
-            let recipient = move |account| {
-                let apollo = apollo.clone();
-                async move {
-                    match apollo::account::notification_target(&apollo, account).await {
-                        Ok(target) => Ok(target.map(|(email, name)| hermes::mail::Recipient {
-                            email: email.expose().to_owned(),
-                            name,
-                        })),
-                        Err(e) => Err(format!("{e:?}")),
-                    }
-                }
-            };
-            drop(hermes::mail::spawn(db.clone(), recipient, c));
-        }
-        None => tracing::warn!("Hermes is not configured: notification emails stay in the outbox"),
-    }
-    match &config.bus {
+    let bus = match &config.bus {
         Some(c) => {
             let bus = hermes::bus::connect(c)
                 .await
@@ -151,8 +133,50 @@ async fn main() -> anyhow::Result<()> {
             ] {
                 drop(outbox.spawn(db.clone(), bus.clone()));
             }
+            // 控制面：声明拓扑、请求入账、记回报、数死信。入账的信由下面任一条投递路径发出。
+            drop(hermes::manager::spawn(db.clone(), bus.clone()));
+            Some(bus)
         }
-        None => tracing::info!("bus is not configured: events stay in the outboxes"),
+        None => {
+            tracing::info!("bus is not configured: events stay in the outboxes");
+            None
+        }
+    };
+    // 收件地址归 Apollo：Hermes 只拿到解密后的地址与称呼。
+    let recipient = {
+        let apollo = apollo.clone();
+        move |account| {
+            let apollo = apollo.clone();
+            async move {
+                match apollo::account::notification_target(&apollo, account).await {
+                    Ok(target) => Ok(target.map(|(email, name)| hermes::mail::Recipient {
+                        email: email.expose().to_owned(),
+                        name,
+                    })),
+                    Err(e) => Err(format!("{e:?}")),
+                }
+            }
+        }
+    };
+    match (bus, config.hermes_manager, config.hermes) {
+        (Some(bus), Some(m), _) => {
+            let key = m.key().map_err(anyhow::Error::msg)?;
+            drop(hermes::manager::spawn_dispatcher(
+                db.clone(),
+                bus,
+                recipient,
+                key,
+                m.max_age(),
+            ));
+            tracing::info!("email goes over the bus to the Hermes sender");
+        }
+        (_, manager, Some(c)) => {
+            if manager.is_some() {
+                tracing::warn!("[hermes_manager] needs [bus]; sending email directly over SMTP");
+            }
+            drop(hermes::mail::spawn(db.clone(), recipient, c));
+        }
+        (_, _, None) => tracing::warn!("Hermes is not configured: notification emails stay in the outbox"),
     }
     // observe 用 route_layer 才能读到匹配的路由模板（/v1/user/{id} 而不是具体 id），指标的基数因此有界。
     let app = app

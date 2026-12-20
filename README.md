@@ -42,11 +42,15 @@ hermes/             通信基座：每个服务都链接它；不依赖任何业
   db.rs             连接池（超时、application_name）与回滚安全的启动迁移
   http.rs           HTTP 外壳：错误与信封、请求体、活动审计、客户端 IP、恒定时间比较
   bus.rs            NATS JetStream 连接与发布（Nats-Msg-Id 去重）、各服务的事件发件箱与转发循环
-  mail.rs           通知邮件：事务内写发件箱，后台经 SMTP 投递；收件人由组合根注入
+  mail.rs           通知邮件：事务内写发件箱，后台经 SMTP 投递；收件人由组合根注入；经总线请求发信
+  topology.rs       总线拓扑即代码：stream、消费者、KV 桶，按服务生成的 NATS 权限（特性 manager）
+  manager.rs        管理端：请求入账、封装收件地址交给总线、记回报、数死信、看发信端心跳（特性 manager）
+  sender.rs         家里的发信端：拉信、打开封装、交给本机 Postfix、回报；已发日志去重（特性 sender）
+  main.rs           hermes 二进制：--role=manager|sender、nats-config、keygen-seal、keygen-nkey（特性 cli）
 jus-etl/            一次性迁移 Go 版 MySQL → PostgreSQL（默认演练并回滚，打印报告）
   apollo.rs         账户重放成凭证事件、Passkey 格式转换、联系方式加密
 migrations/         PostgreSQL 迁移（每个上下文一个 schema）
-deploy/             镜像（jus-server、JQuantum 计算节点）与 k8s 清单
+deploy/             镜像（jus-server、JQuantum 计算节点、Hermes 发信端）与 k8s 清单
 jus.example.toml    配置样例
 spec/apollo.md      Apollo 的全部不变量，一个文件写完
 ```
@@ -58,7 +62,9 @@ spec/apollo.md      Apollo 的全部不变量，一个文件写完
 - **日志**：stdout 上的 JSON，一个请求一行访问日志，含路由模板、状态、耗时、活动名与结果、账户。
 - **追踪**：OTLP/HTTP 发往 Collector，按 W3C `traceparent` 接上 Istio 网关的链路。
 - **指标**：`:9464/metrics`。`jus_http_requests_total`、`jus_http_request_duration_seconds`（RED）、
-  `jus_activity_total{action,outcome}`（业务活动）、`jus_db_pool_*`、`jus_uptime_seconds`。
+  `jus_activity_total{action,outcome}`（业务活动）、`jus_db_pool_*`、`jus_uptime_seconds`；
+  邮件：`hermes_outbox_pending`、`hermes_outbox_oldest_unsent_seconds`、`hermes_mail_dead_total{by}`、
+  `hermes_sender_last_seen_seconds`（家里发信端的心跳，经总线发信时）。
 
 部署在 `deploy/`：`observability.yaml` 是监测栈（Collector 尾部采样、Tempo 7 天、VictoriaMetrics 30 天、
 VictoriaLogs 14 天且不超过 4 GiB、Grafana 与 JUS 仪表盘），`istio.yaml` 是网关追踪与访问日志、

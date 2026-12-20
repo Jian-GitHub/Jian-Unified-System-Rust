@@ -1,0 +1,16 @@
+[package]
+name = "jus-contracts"
+description = "服务之间的线上契约：总线信封、主题与载荷。只有数据类型与常量，没有 I/O"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# 依赖白名单（CI 检查）：serde、serde_json、time。契约里不放任何 I/O、async 或数据库代码。
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true

@@ -1,0 +1,19 @@
+//! Hermes 的服务：管理端与家里的发信端。业务服务不链接这里，只链接基座 `hermes` 与契约 `jus-contracts`。
+//!
+//! - `manager`（特性 manager）：控制面。`topology` 声明拓扑与权限，`manager` 记账、封装收件地址、交给总线；
+//!   这一阶段寄宿在 jus-server 里（查收件人还要进程内的 Apollo）；
+//! - `sender`（特性 sender）：家里的发信端，从总线拉信交给本机 Postfix；
+//! - `cli`：二进制 `hermes --role=manager|sender`、`hermes nats-config`、`hermes keygen-seal`、`hermes keygen-nkey`。
+//!
+//! 账本（`hermes.outbox`）的领取、记账与 SMTP 投递在 `hermes::mail`，直连路径与这里共用一套。
+
+#[cfg(feature = "manager")]
+pub mod manager;
+#[cfg(feature = "sender")]
+pub mod sender;
+#[cfg(any(feature = "manager", feature = "sender"))]
+pub mod topology;
+
+/// 用 `hermes.outbox` 的测试依次执行：投递循环会领取库里所有到期的信，并行的测试会互相干扰。
+#[cfg(all(test, feature = "manager"))]
+pub(crate) static TEST_DB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

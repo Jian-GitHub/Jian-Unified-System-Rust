@@ -7,18 +7,19 @@
 //! 两条投递路径，同一张账本（`hermes.outbox`）：
 //! - 直连：本进程查收件人、经 SMTP 发出（`spawn`）。没有配置管理端时用它，即今天的生产行为。
 //! - 总线：业务经自己的事件发件箱发 `mail.requested.v1`（`request`），管理端记账、封装收件地址后发
-//!   `mail.outbound.v1`，家里的发信端交给本机 Postfix 并回报 `mail.result.v1`（见 `manager`、`sender`）。
+//!   `mail.outbound.v1`，家里的发信端交给本机 Postfix 并回报 `mail.result.v1`（见 hermes-svc 的 `manager`、`sender`）。
+//!   载荷与主题定义在 `jus_contracts::mail`；领取、记账、SMTP 投递两条路径共用这里的函数。
 
 use std::time::Duration;
 
+use jus_contracts::mail::{MailRequest, REQUESTED};
 use jus_kernel::AccountId;
 use lettre::message::{Mailbox, header::ContentType};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, PgPool, Row};
-use time::OffsetDateTime;
 
 use crate::bus::Outbox;
 
@@ -61,7 +62,7 @@ fn default_max_age_hours() -> u64 {
 }
 
 /// 每轮最多处理的封数。
-pub(crate) const BATCH: usize = 20;
+pub const BATCH: usize = 20;
 /// 单封信从领取到记下结果的上限。租约（5 分钟）远长于它，所以租约不会在发信途中过期。
 const SEND_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -79,19 +80,6 @@ pub async fn enqueue(
         .execute(conn)
         .await?;
     Ok(())
-}
-
-/// 业务请求发信的主题。载荷是 `MailRequest`，信封 id 即请求 id，管理端按它幂等入账。
-pub const REQUESTED: &str = "mail.requested.v1";
-
-/// `mail.requested.v1` 的载荷。只有账户，没有地址：地址由管理端向 Apollo 查。
-#[derive(Debug, Serialize, Deserialize)]
-pub struct MailRequest {
-    pub account_id: i64,
-    pub subject: String,
-    pub paragraphs: Vec<String>,
-    /// 信的种类，例如 `jquantum.job.started`，只用于统计与排障。
-    pub kind: String,
 }
 
 /// 经总线请求发一封信：写进调用方自己的事件发件箱，与业务改动同一事务；由该服务的转发循环发到总线。
@@ -112,50 +100,6 @@ pub async fn request(
     };
     let payload = serde_json::to_value(payload).expect("plain struct serializes");
     outbox.enqueue(conn, REQUESTED, 1, &payload).await
-}
-
-/// `mail.outbound.v1`：管理端交给发信端的一封信。收件地址与正文只以封装（sealed box）的形式出现。
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Outbound {
-    /// 账本 id。发信端按它去重、回报。
-    pub id: i64,
-    /// 第几次交付（消息 id 的一部分）。
-    pub attempt: i32,
-    pub subject: String,
-    /// Base64：`Sealed` 的 JSON 对发信端公钥的 sealed box。
-    pub sealed: String,
-    /// 过了这个时间就不再发：账本已按超时记为失败。
-    #[serde(with = "time::serde::rfc3339")]
-    pub expires_at: OffsetDateTime,
-}
-
-/// 封装的内容：只有发信端能打开。
-#[derive(Serialize, Deserialize)]
-pub struct Sealed {
-    pub to: String,
-    pub html: String,
-}
-
-/// `mail.result.v1`：发信端回报一封信的结局。原因里不含收件地址（发信端已抹去）。
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-pub struct MailResult {
-    pub id: i64,
-    pub attempt: i32,
-    /// `sent` 或 `failed`。暂时失败由发信端按退避重投，不回报。
-    pub outcome: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-}
-
-/// `dead.mail.v1`：放弃投递的信，供运维查看与告警。不含收件地址与正文。
-#[derive(Debug, Serialize, Deserialize)]
-pub struct DeadLetter {
-    pub id: i64,
-    pub attempt: i32,
-    pub subject: String,
-    pub reason: String,
-    /// `sender` 或 `manager`。
-    pub by: String,
 }
 
 fn escape(s: &str) -> String {
@@ -215,8 +159,8 @@ fn classify(e: lettre::transport::smtp::Error) -> SendError {
     }
 }
 
-/// 一封信的结局。
-pub(crate) enum Outcome {
+/// 一封信的结局。直连路径与 hermes-svc 的管理端都用它记账（`record`）。
+pub enum Outcome {
     Sent,
     Failed(String),
     Retry(String),
@@ -225,7 +169,7 @@ pub(crate) enum Outcome {
 /// 领取一封到期的信：写上 5 分钟租约后立即提交（单条语句即一个短事务），行锁不会跨过发信。
 /// 同时把 next_attempt_at 推到租约末尾——上一版镜像只看 next_attempt_at，滚动发布期间也不会与本版重复领取。
 /// 进程在发信途中退出时，租约到期后这封信会被任一副本重新领取。
-pub(crate) async fn claim(db: &PgPool) -> sqlx::Result<Option<PgRow>> {
+pub async fn claim(db: &PgPool) -> sqlx::Result<Option<PgRow>> {
     sqlx::query(
         "UPDATE hermes.outbox SET lease_until = now() + interval '5 minutes',
            next_attempt_at = now() + interval '5 minutes'
@@ -241,7 +185,7 @@ pub(crate) async fn claim(db: &PgPool) -> sqlx::Result<Option<PgRow>> {
 
 /// 记下一封信的结局并释放租约。暂时失败退避 min(2^attempts, 60) 分钟；超过最长投递时间就放弃。
 /// 返回这封信是否已有定论（发出或放弃）。
-pub(crate) async fn record(db: &PgPool, id: i64, outcome: &Outcome, max_age: Duration) -> sqlx::Result<bool> {
+pub async fn record(db: &PgPool, id: i64, outcome: &Outcome, max_age: Duration) -> sqlx::Result<bool> {
     let (sent, reason) = match outcome {
         Outcome::Sent => (true, None),
         Outcome::Failed(r) | Outcome::Retry(r) => (false, Some(r.as_str())),
@@ -323,7 +267,7 @@ where
 }
 
 /// 已发出或已放弃的信保留 30 天备查，之后删除。
-pub(crate) async fn sweep(db: &PgPool) -> sqlx::Result<()> {
+pub async fn sweep(db: &PgPool) -> sqlx::Result<()> {
     sqlx::query(
         "DELETE FROM hermes.outbox WHERE (sent_at IS NOT NULL OR failure IS NOT NULL)
            AND created_at < now() - interval '30 days'",
@@ -344,7 +288,7 @@ pub async fn backlog(db: &PgPool) -> sqlx::Result<(i64, f64)> {
 }
 
 /// SMTP 连接。`tls = false` 只用于本机中继：不加密也不认证（地址仍在本机，不出网）。
-pub(crate) fn transport(c: &Config) -> Result<AsyncSmtpTransport<Tokio1Executor>, lettre::transport::smtp::Error> {
+pub fn transport(c: &Config) -> Result<AsyncSmtpTransport<Tokio1Executor>, lettre::transport::smtp::Error> {
     let mut builder = if !c.tls {
         AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&c.host)
     } else if c.starttls {
@@ -359,15 +303,12 @@ pub(crate) fn transport(c: &Config) -> Result<AsyncSmtpTransport<Tokio1Executor>
 }
 
 /// 发件人：`显示名 <地址>`。
-pub(crate) fn sender_mailbox(c: &Config) -> Result<Mailbox, lettre::address::AddressError> {
+pub fn sender_mailbox(c: &Config) -> Result<Mailbox, lettre::address::AddressError> {
     format!("{} <{}>", c.display_name, c.from).parse()
 }
 
-pub(crate) async fn send_one(
-    mailer: &AsyncSmtpTransport<Tokio1Executor>,
-    from: &Mailbox,
-    l: Letter,
-) -> Result<(), SendError> {
+/// 经 SMTP 发出一封信。直连路径与家里的发信端共用。
+pub async fn send_one(mailer: &AsyncSmtpTransport<Tokio1Executor>, from: &Mailbox, l: Letter) -> Result<(), SendError> {
     let to: Mailbox =
         l.to.parse()
             .map_err(|e| SendError::Permanent(format!("recipient: {e}")))?;
@@ -527,7 +468,6 @@ mod tests {
         let Ok(url) = std::env::var("JUS_TEST_DATABASE_URL") else {
             return;
         };
-        let _serial = crate::TEST_DB.lock().await;
         let db = PgPool::connect(&url).await.unwrap();
         sqlx::migrate!("../migrations").run(&db).await.unwrap();
         // 别的测试留下的信先了结，免得被这里的回调领走。

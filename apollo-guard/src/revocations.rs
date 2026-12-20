@@ -6,62 +6,13 @@ use std::time::{Duration, Instant};
 
 use async_nats::jetstream;
 use futures_util::StreamExt;
-use serde_json::{Value, json};
+use jus_contracts::revocation::{AUTH_VERSIONS, REVOKED_GRANTS, Update};
 use sqlx::{AssertSqlSafe, PgPool};
 
 use super::{GrantPrincipal, LEEWAY, VerifyError, now_secs};
 
 /// 吊销快照超过这个时长没有同步，敏感操作即拒绝。
 pub const MAX_STALENESS: Duration = Duration::from_secs(30);
-pub const AUTH_VERSIONS: &str = "auth_versions";
-pub const REVOKED_GRANTS: &str = "revoked_grants";
-
-/// 一条吊销信息，也是 KV 里的一个键。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Update {
-    /// 账户的认证版本前进到 `version`：在更早版本下签发的令牌全部失效。
-    AuthVersion { account: u64, version: u64 },
-    /// 授权被吊销；`expires_at`（Unix 秒）之后令牌自然失效，这条记录也可以丢掉。
-    GrantRevoked { grant: u64, account: u64, expires_at: i64 },
-}
-
-impl Update {
-    /// 发布主题：`$KV.<bucket>.<key>`。发到这里的消息就是 KV 条目的新值。
-    pub fn subject(&self) -> String {
-        match self {
-            Self::AuthVersion { account, .. } => format!("$KV.{AUTH_VERSIONS}.{account}"),
-            Self::GrantRevoked { grant, .. } => format!("$KV.{REVOKED_GRANTS}.{grant}"),
-        }
-    }
-
-    pub fn payload(&self) -> Value {
-        match self {
-            Self::AuthVersion { version, .. } => json!({ "version": version }),
-            Self::GrantRevoked {
-                account, expires_at, ..
-            } => json!({ "account": account, "expires_at": expires_at }),
-        }
-    }
-
-    /// 从 KV 条目还原。值通常是 Hermes 的事件信封（取 `payload`），也接受直接写入的载荷（运维手工吊销）。
-    pub fn from_entry(bucket: &str, key: &str, value: &[u8]) -> Option<Self> {
-        let v: Value = serde_json::from_slice(value).ok()?;
-        let p = v.get("payload").unwrap_or(&v);
-        let key: u64 = key.parse().ok()?;
-        match bucket {
-            AUTH_VERSIONS => Some(Self::AuthVersion {
-                account: key,
-                version: p["version"].as_u64()?,
-            }),
-            REVOKED_GRANTS => Some(Self::GrantRevoked {
-                grant: key,
-                account: p["account"].as_u64()?,
-                expires_at: p["expires_at"].as_i64()?,
-            }),
-            _ => None,
-        }
-    }
-}
 
 /// 本地吊销快照。合并只取每个键的最大值（单调）：重复、乱序、旧快照都不会让被吊销的令牌复活。
 #[derive(Default)]
@@ -312,7 +263,7 @@ impl SnapshotTable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::verify::tests::NOW;
+    use crate::tests::NOW;
     use apollo_core::values::Scope;
     use jus_kernel::AccountId;
 
@@ -360,33 +311,6 @@ mod tests {
     }
 
     #[test]
-    fn updates_round_trip_through_kv_entries() {
-        let updates = [
-            Update::AuthVersion { account: 7, version: 4 },
-            Update::GrantRevoked {
-                grant: 9,
-                account: 7,
-                expires_at: NOW,
-            },
-        ];
-        for u in updates {
-            let subject = u.subject();
-            let (bucket, key) = subject.strip_prefix("$KV.").unwrap().split_once('.').unwrap();
-            let envelope = json!({ "id": "apollo.1", "type": subject, "version": 1, "payload": u.payload() });
-            assert_eq!(
-                Update::from_entry(bucket, key, envelope.to_string().as_bytes()),
-                Some(u)
-            );
-            assert_eq!(
-                Update::from_entry(bucket, key, u.payload().to_string().as_bytes()),
-                Some(u)
-            );
-        }
-        assert_eq!(Update::from_entry(AUTH_VERSIONS, "x", b"{\"version\":1}"), None);
-        assert_eq!(Update::from_entry("other", "7", b"{\"version\":1}"), None);
-    }
-
-    #[test]
     #[should_panic(expected = "schema must be an identifier")]
     fn snapshot_schema_is_an_identifier() {
         SnapshotTable::new("x; DROP TABLE y");
@@ -398,7 +322,7 @@ mod tests {
             return;
         };
         let db = PgPool::connect(&url).await.unwrap();
-        hermes::db::migrate(&db, sqlx::migrate!("../migrations")).await.unwrap();
+        sqlx::migrate!("../migrations").run(&db).await.unwrap();
         const TABLE: SnapshotTable = SnapshotTable::new("jquantum");
         sqlx::query("DELETE FROM jquantum.revocation_snapshot")
             .execute(&db)

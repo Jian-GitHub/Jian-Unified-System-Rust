@@ -26,9 +26,11 @@ use lettre::{AsyncSmtpTransport, Tokio1Executor};
 use serde::Deserialize;
 use time::OffsetDateTime;
 
-use crate::bus::Bus;
-use crate::mail::{self, DeadLetter, Letter, MailResult, Outbound, Sealed, SendError};
-use crate::topology::{BACKOFF, DEAD_MAIL, HEARTBEAT, MAIL_OUTBOUND, MAX_DELIVER, RESULT, SENDER};
+use hermes::bus::Bus;
+use hermes::mail::{self, Letter, SendError};
+use jus_contracts::mail::{DEAD_MAIL, DeadLetter, HEARTBEAT, MailResult, Outbound, RESULT, Sealed};
+
+use crate::topology::{BACKOFF, MAIL_OUTBOUND, MAX_DELIVER, SENDER};
 
 /// `[sender]` 配置段。
 #[derive(Clone, Deserialize)]
@@ -300,7 +302,9 @@ impl Sender {
     }
 }
 
+// 假 SMTP 等工具只有端到端测试用（要管理端）；只开 sender 特性时不算死代码。
 #[cfg(test)]
+#[cfg_attr(not(feature = "manager"), allow(dead_code, unused_imports))]
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
@@ -411,7 +415,7 @@ mod tests {
         };
         let _serial = crate::TEST_DB.lock().await;
         let db = sqlx::PgPool::connect(&db_url).await.unwrap();
-        crate::db::migrate(&db, sqlx::migrate!("../migrations")).await.unwrap();
+        hermes::db::migrate(&db, sqlx::migrate!("../migrations")).await.unwrap();
         sqlx::query("UPDATE hermes.outbox SET failure = 'test reset' WHERE sent_at IS NULL AND failure IS NULL")
             .execute(&db)
             .await
@@ -420,7 +424,7 @@ mod tests {
             .execute(&db)
             .await
             .unwrap();
-        let bus = crate::bus::connect(&crate::bus::Config {
+        let bus = hermes::bus::connect(&hermes::bus::Config {
             url: nats_url,
             nkey_file: None,
             creds_file: None,
@@ -466,7 +470,7 @@ mod tests {
         };
 
         // 业务在自己的事务里请求发信，转发循环发到总线。
-        const JQ: crate::bus::Outbox = crate::bus::Outbox::new("jquantum");
+        const JQ: hermes::bus::Outbox = hermes::bus::Outbox::new("jquantum");
         let mut requests = Vec::new();
         for (i, a) in accounts.iter().enumerate() {
             let mut tx = db.begin().await.unwrap();
@@ -570,7 +574,7 @@ mod tests {
             expires_at: OffsetDateTime::now_utc() + Duration::from_secs(3600),
         };
         let body = serde_json::to_vec(&duplicate).unwrap();
-        bus.publish(crate::topology::OUTBOUND, &format!("dup.{ok_id}"), body)
+        bus.publish(jus_contracts::mail::OUTBOUND, &format!("dup.{ok_id}"), body)
             .await
             .unwrap();
         let sender_task = tokio::spawn(Sender::new(bus.clone(), &config).unwrap().run());

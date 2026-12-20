@@ -3,7 +3,7 @@
 //! 每个功能一个文件，用例与路由写在一起，从上到下一次读完：
 //! `account`（注册、登录、资料）、`passkey`、`oauth`、`grant`（子系统令牌）、`sso`（浏览器 SSO 与 Sheets）。
 //! 共用的部分：`http`（登录态；错误与信封在 `hermes::http`）、`store`（事件流、资料、握手）、`crypto`。
-//! `verify` 是给其他服务链接的验签基座：只有公钥，不依赖这里的其他模块。
+//! 验签基座在 `apollo-guard`（只有公钥，其他服务链接它）；Apollo 签发与自己验签也用它的 `KeySet` 与令牌格式。
 //!
 //! 同一进程里的其他上下文（Hephaestus、JQuantum）直接调用 [`Apollo`] 的公开方法，不走网络。
 
@@ -15,7 +15,6 @@ pub mod oauth;
 pub mod passkey;
 pub mod sso;
 pub mod store;
-pub mod verify;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -97,7 +96,7 @@ fn default_grant_days() -> u64 {
     90
 }
 fn default_issuer() -> String {
-    verify::DEFAULT_ISSUER.into()
+    apollo_guard::DEFAULT_ISSUER.into()
 }
 
 pub struct Apollo {

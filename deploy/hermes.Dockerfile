@@ -6,7 +6,7 @@
 FROM rust:1.94-bookworm AS build
 WORKDIR /src
 COPY . .
-RUN cargo build --release --locked -p hermes --features cli
+RUN cargo build --release --locked -p hermes-svc --features cli
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \

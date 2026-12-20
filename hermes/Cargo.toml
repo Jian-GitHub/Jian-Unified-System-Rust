@@ -1,6 +1,6 @@
 [package]
 name = "hermes"
-description = "Hermes：通信基座（数据库、HTTP 外壳、消息总线与事件发件箱）与通知邮件；管理端与发信端"
+description = "Hermes：通信基座（数据库、HTTP 外壳、消息总线与事件发件箱）与通知邮件的发件箱；每个服务都链接它"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,19 +9,11 @@ publish.workspace = true
 [lints]
 workspace = true
 
-# 别的服务只链接基座（默认无特性）；管理端与发信端的代码只在开了对应特性时编译。
-[features]
-manager = ["dep:crypto_box", "dep:base64", "dep:futures-util", "async-nats/kv"]
-sender = ["dep:crypto_box", "dep:base64", "dep:futures-util", "async-nats/websockets"]
-cli = ["manager", "sender", "dep:anyhow", "dep:toml", "dep:tracing-subscriber", "dep:nkeys"]
-
-[[bin]]
-name = "hermes"
-required-features = ["cli"]
-
+# 基座只被依赖：不依赖任何业务上下文、apollo-guard 或 hermes-svc（CI 检查）。管理端与发信端在 hermes-svc。
 [dependencies]
 jus-kernel.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+jus-contracts.workspace = true
+tokio.workspace = true
 axum.workspace = true
 sqlx.workspace = true
 serde.workspace = true
@@ -31,13 +23,3 @@ tracing.workspace = true
 metrics.workspace = true
 lettre.workspace = true
 async-nats.workspace = true
-crypto_box = { workspace = true, optional = true }
-base64 = { workspace = true, optional = true }
-anyhow = { workspace = true, optional = true }
-toml = { workspace = true, optional = true }
-tracing-subscriber = { workspace = true, optional = true }
-nkeys = { workspace = true, optional = true }
-futures-util = { version = "0.3", default-features = false, optional = true }
-
-[dev-dependencies]
-toml.workspace = true

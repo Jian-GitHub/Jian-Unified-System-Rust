@@ -11,6 +11,8 @@ Jian Unified System 的 Rust 实现：一个模块化单体，每个限界上下
 ```
 Cargo.toml          workspace：统一 lints 与依赖版本
 jus-kernel/         跨上下文的最小共享：AccountId、Timestamp（一个文件；纯，与 *-core 同受 CI 纯度检查）
+jus-contracts/      服务之间的线上契约：总线信封、events.<服务>.… 主题、吊销 KV、发信的请求/交付/回报/死信
+                    （一个文件；只有数据类型与常量，依赖只许 serde、serde_json、time，CI 检查）
 jus-server/         组合根：读配置、装配所有上下文、启动
   telemetry.rs      可观测性：JSON 日志、OTLP 追踪、Prometheus 指标、活动审计
 apollo-core/        Apollo 纯内核：无 async、无 I/O、无 unsafe
@@ -19,6 +21,9 @@ apollo-core/        Apollo 纯内核：无 async、无 I/O、无 unsafe
   ceremony.rs       挑战会话的类型状态（INV-03）
   grant.rs          子系统令牌（INV-05、06）
   account.rs        账户资料与联系方式
+apollo-guard/       本地验签：每个业务服务链接它；只依赖 apollo-core、jus-kernel、jus-contracts，不依赖 apollo 与 hermes（CI 检查）
+  lib.rs            令牌格式、KeySet（唯一的验签路径，Apollo 自己也用）、Verifier（JWKS 拉取与缓存）
+  revocations.rs    吊销快照：跟随 NATS KV、单调合并、存进服务自己的 schema
 apollo/             Apollo 外壳：每个功能一个文件，用例与路由写在一起
   account.rs        注册、登录、资料、联系方式、改密、删号
   passkey.rs        Passkey 注册、登录、绑定
@@ -38,11 +43,12 @@ jquantum-core/      JQuantum 纯内核：电路结构校验、QuEST C++ 生成�
 jquantum/           JQuantum 外壳
   lib.rs            提交、取结果、集群信息（Python 客户端的接口）
   worker.rs         计算节点：心跳、取作业、mpicxx 编译、mpirun 执行
-hermes/             通信基座：每个服务都链接它；不依赖任何业务上下文（CI 检查）
+hermes/             通信基座：每个服务都链接它；不依赖任何业务上下文、apollo-guard 与 hermes-svc（CI 检查）
   db.rs             连接池（超时、application_name）与回滚安全的启动迁移
   http.rs           HTTP 外壳：错误与信封、请求体、活动审计、客户端 IP、恒定时间比较
   bus.rs            NATS JetStream 连接与发布（Nats-Msg-Id 去重）、各服务的事件发件箱与转发循环
   mail.rs           通知邮件：事务内写发件箱，后台经 SMTP 投递；收件人由组合根注入；经总线请求发信
+hermes-svc/         Hermes 的服务：管理端与家里的发信端，二进制 hermes；业务服务不链接它
   topology.rs       总线拓扑即代码：stream、消费者、KV 桶，按服务生成的 NATS 权限（特性 manager）
   manager.rs        管理端：请求入账、封装收件地址交给总线、记回报、数死信、看发信端心跳（特性 manager）
   sender.rs         家里的发信端：拉信、打开封装、交给本机 Postfix、回报；已发日志去重（特性 sender）

@@ -52,11 +52,11 @@ jobs:
       - name: test
         run: cargo test --workspace --locked
 
-      # Hermes 的管理端、发信端与二进制在特性之后，工作区默认不全编译；单独全开检查一遍。
-      - name: hermes (all features)
+      # Hermes 的管理端、发信端与二进制（hermes-svc）在特性之后，工作区默认不全编译；单独全开检查一遍。
+      - name: hermes-svc (all features)
         run: |
-          cargo clippy -p hermes --all-features --all-targets --locked
-          cargo test -p hermes --all-features --locked
+          cargo clippy -p hermes-svc --all-features --all-targets --locked
+          cargo test -p hermes-svc --all-features --locked
 
       # spec/apollo.md「内核纯度规则」第 1 条：依赖白名单。
       - name: apollo-core dependency whitelist
@@ -83,21 +83,37 @@ jobs:
           echo "jquantum-core depends on: $deps"
           [ "$deps" = "serde serde_json " ] || { echo "::error::jquantum-core dependencies changed"; exit 1; }
 
-      # Hermes 是各服务共用的通信基座，只能被依赖，不能反过来依赖任何业务上下文（否则拆分后每个服务都会连带编进别人）。
+      - name: jus-contracts dependency whitelist
+        run: |
+          deps=$(cargo tree -p jus-contracts -e normal --depth 1 --prefix none --locked \
+            | tail -n +2 | awk '{print $1}' | sort -u | tr '\n' ' ')
+          echo "jus-contracts depends on: $deps"
+          [ "$deps" = "serde serde_json time " ] || { echo "::error::jus-contracts must stay pure data (serde, serde_json, time)"; exit 1; }
+
+      # Hermes 是各服务共用的通信基座，只能被依赖，不能反过来依赖任何业务上下文、验签基座或 Hermes 自己的服务
+      # （否则拆分后每个服务都会连带编进别人）。
       - name: hermes depends on no business context
         run: |
           deps=$(cargo tree -p hermes -e normal --prefix none --locked | awk '{print $1}' | sort -u)
-          if bad=$(echo "$deps" | grep -xE 'apollo(-core)?|hephaestus(-core)?|jquantum(-core)?'); then
+          if bad=$(echo "$deps" | grep -xE 'apollo(-core|-guard)?|hephaestus(-core)?|jquantum(-core)?|hermes-svc'); then
             echo "::error::hermes must not depend on business contexts, found: $bad"; exit 1
           fi
 
-      # spec/apollo.md「内核纯度规则」第 2 条：无 async、无 I/O、不读时钟。所有 *-core 与 jus-kernel 同样适用。
+      # 验签基座链接进每个业务服务：只能用 apollo-core、jus-kernel、jus-contracts，不能连带编进 Apollo 服务端或 Hermes。
+      - name: apollo-guard depends on no service
+        run: |
+          deps=$(cargo tree -p apollo-guard -e normal --prefix none --locked | awk '{print $1}' | sort -u)
+          if bad=$(echo "$deps" | grep -xE 'apollo|hermes(-svc)?|hephaestus(-core)?|jquantum(-core)?'); then
+            echo "::error::apollo-guard must not depend on services, found: $bad"; exit 1
+          fi
+
+      # spec/apollo.md「内核纯度规则」第 2 条：无 async、无 I/O、不读时钟。所有 *-core、jus-kernel 与 jus-contracts 同样适用。
       - name: kernel purity
         run: |
           # 注释行（// 与 //!）不算。
-          if grep -rnE '\basync\b|\bunsafe\b|std::(fs|net|process|thread)|SystemTime|Instant' jus-kernel/src apollo-core/src hephaestus-core/src jquantum-core/src \
+          if grep -rnE '\basync\b|\bunsafe\b|std::(fs|net|process|thread)|SystemTime|Instant' jus-kernel/src jus-contracts/src apollo-core/src hephaestus-core/src jquantum-core/src \
             | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//'; then
-            echo "::error::kernel crates must stay pure (see spec/apollo.md)"; exit 1
+            echo "::error::kernel and contract crates must stay pure (see spec/apollo.md)"; exit 1
           fi
 
       # 代码组织原则：超过 800 行就该按概念拆分（只警告，不阻断）。

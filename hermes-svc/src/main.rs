@@ -26,7 +26,7 @@ struct Config {
     /// 管理端需要；发信端不连数据库。
     database_url: Option<String>,
     bus: hermes::bus::Config,
-    sender: Option<hermes::sender::Config>,
+    sender: Option<hermes_svc::sender::Config>,
 }
 
 #[tokio::main]
@@ -42,7 +42,10 @@ async fn main() -> anyhow::Result<()> {
             let path = arg(1, "hermes nats-config <users.toml>")?;
             let text = std::fs::read_to_string(&path).with_context(|| format!("read {path}"))?;
             let users = toml::from_str(&text).with_context(|| format!("parse {path}"))?;
-            print!("{}", hermes::topology::nats_config(&users).map_err(anyhow::Error::msg)?);
+            print!(
+                "{}",
+                hermes_svc::topology::nats_config(&users).map_err(anyhow::Error::msg)?
+            );
             Ok(())
         }
         Some("keygen-seal") => {
@@ -90,7 +93,7 @@ async fn run(args: &[String]) -> anyhow::Result<()> {
         } else if a == "--config" {
             path = it.next().context("--config needs a path")?.clone();
         } else {
-            bail!("unknown argument {a:?}; see the usage at the top of hermes/src/main.rs");
+            bail!("unknown argument {a:?}; see the usage at the top of hermes-svc/src/main.rs");
         }
     }
     let text = std::fs::read_to_string(&path).with_context(|| format!("read {path}"))?;
@@ -101,7 +104,7 @@ async fn run(args: &[String]) -> anyhow::Result<()> {
     match role.as_deref() {
         Some("sender") => {
             let c = config.sender.context("[sender] is required for --role=sender")?;
-            let sender = hermes::sender::Sender::new(bus, &c).map_err(|e| anyhow::anyhow!("sender: {e}"))?;
+            let sender = hermes_svc::sender::Sender::new(bus, &c).map_err(|e| anyhow::anyhow!("sender: {e}"))?;
             tracing::info!(relay = %c.smtp.host, port = c.smtp.port, "hermes sender started");
             tokio::select! {
                 _ = sender.run() => {}
@@ -116,7 +119,7 @@ async fn run(args: &[String]) -> anyhow::Result<()> {
                 .await
                 .context("connect to PostgreSQL")?;
             tracing::warn!("standalone manager: recipient lookup is not available here, so it does not hand mail over");
-            let task = hermes::manager::spawn(db, bus);
+            let task = hermes_svc::manager::spawn(db, bus);
             tracing::info!("hermes manager started");
             tokio::select! {
                 _ = task => bail!("manager stopped"),

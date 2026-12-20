@@ -2,7 +2,7 @@
 //!
 //! 令牌是 EdDSA 签名的 JWT，子系统可以只拿 JWKS 公钥离线验签；
 //! 需要实时吊销语义时，同进程的上下文调用 [`check`]，它同时核对吊销、到期、认证版本与权限。
-//! 拆成独立服务后，其他服务用 `crate::verify` 本地验签；吊销与认证版本的前进在同一事务里写进事件发件箱，
+//! 拆成独立服务后，其他服务用 `apollo_guard` 本地验签；吊销与认证版本的前进在同一事务里写进事件发件箱，
 //! 经 NATS KV（`auth_versions`、`revoked_grants`）送达它们（`publish_revocations` 打开时）。
 
 use std::sync::Arc;
@@ -25,9 +25,9 @@ use crate::account::date_json;
 use crate::http::{Session, invalid};
 use crate::passkey::PageReq;
 use crate::store::{self, from_time, to_time};
-use crate::verify::Update;
 use hermes::bus::Outbox;
 use hermes::http::{AppError, AppResult, Body, Data, activity, done};
+use jus_contracts::revocation::Update;
 
 const EVENTS: Outbox = Outbox::new("apollo");
 
@@ -326,10 +326,11 @@ pub async fn check(apollo: &Apollo, token: &str, required: Scope) -> AppResult<A
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::verify::{self, AUTH_VERSIONS, GrantPrincipal, REVOKED_GRANTS, Revocations, Verifier};
     use crate::{Config, flow};
     use apollo_core::credential::CredentialCommand;
+    use apollo_guard::{self as verify, GrantPrincipal, Revocations, Verifier};
     use async_nats::jetstream;
+    use jus_contracts::revocation::{AUTH_VERSIONS, REVOKED_GRANTS};
 
     /// Apollo 签发的授权，其他服务只凭 HTTP 提供的 JWKS 就能本地验签；吊销与认证版本的前进
     /// 经发件箱送达 [`Revocations`]。配置了 `JUS_TEST_NATS_URL` 时走真实链路：发件箱 → 转发 → KV → 监听。
@@ -399,8 +400,8 @@ mod tests {
                             Some(bus) => bus.relay_publish(&subject, &id, body).await.map_err(|e| e.to_string()),
                             None => {
                                 // 没有 NATS：按监听者读 KV 条目的方式直接合并。
-                                let (bucket, key) = subject.strip_prefix("$KV.").unwrap().split_once('.').unwrap();
-                                revocations.apply(verify::Update::from_entry(bucket, key, &body).unwrap());
+                                let (bucket, key) = jus_contracts::kv_target(&subject).unwrap();
+                                revocations.apply(Update::from_entry(bucket, key, &body).unwrap());
                                 Ok(false)
                             }
                         }

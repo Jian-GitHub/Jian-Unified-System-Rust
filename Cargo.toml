@@ -1,6 +1,20 @@
 [workspace]
 resolver = "3"
-members = ["jus-kernel", "jus-server", "apollo-core", "apollo", "hephaestus-core", "hephaestus", "jquantum-core", "jquantum", "hermes", "jus-etl"]
+members = [
+    "jus-kernel",
+    "jus-contracts",
+    "jus-server",
+    "apollo-core",
+    "apollo-guard",
+    "apollo",
+    "hephaestus-core",
+    "hephaestus",
+    "jquantum-core",
+    "jquantum",
+    "hermes",
+    "hermes-svc",
+    "jus-etl",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,13 +25,16 @@ publish = false
 [workspace.dependencies]
 anyhow = "1"
 jus-kernel = { path = "jus-kernel" }
+jus-contracts = { path = "jus-contracts" }
 apollo-core = { path = "apollo-core" }
+apollo-guard = { path = "apollo-guard" }
 apollo = { path = "apollo" }
 hephaestus-core = { path = "hephaestus-core" }
 hephaestus = { path = "hephaestus" }
 jquantum-core = { path = "jquantum-core" }
 jquantum = { path = "jquantum" }
 hermes = { path = "hermes" }
+hermes-svc = { path = "hermes-svc" }
 lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "tokio1-rustls", "aws-lc-rs", "webpki-roots", "hostname", "pool"] }
 async-nats = { version = "0.53", default-features = false, features = ["jetstream", "kv", "nkeys", "aws-lc-rs"] }
 futures-util = "0.3"

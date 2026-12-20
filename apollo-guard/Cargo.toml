@@ -1,0 +1,32 @@
+[package]
+name = "apollo-guard"
+description = "本地验签：只凭 Apollo 公布的公钥校验子系统令牌，跟随吊销快照；每个业务服务都链接它"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# 不依赖 apollo（服务端）与 hermes（CI 检查）：业务服务只为验签链接这里，不连带编进 Apollo 或 Hermes。
+[dependencies]
+apollo-core.workspace = true
+jus-kernel.workspace = true
+jus-contracts.workspace = true
+tokio.workspace = true
+sqlx.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+reqwest.workspace = true
+base64.workspace = true
+sha2.workspace = true
+ed25519-dalek.workspace = true
+thiserror.workspace = true
+metrics.workspace = true
+async-nats.workspace = true
+futures-util.workspace = true
+
+[dev-dependencies]
+axum.workspace = true

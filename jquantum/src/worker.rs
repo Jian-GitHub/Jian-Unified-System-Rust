@@ -428,7 +428,7 @@ mod tests {
                 .fetch_one(&mut *tx)
                 .await
                 .unwrap();
-        assert_eq!(subject, hermes::mail::REQUESTED);
+        assert_eq!(subject, jus_contracts::mail::REQUESTED);
         assert_eq!(payload["subject"], "via bus");
         assert_eq!(payload["paragraphs"], serde_json::json!(["b"]));
         assert_eq!(payload["kind"], "test.kind");

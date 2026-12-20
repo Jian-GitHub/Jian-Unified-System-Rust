@@ -1,0 +1,45 @@
+[package]
+name = "hermes-svc"
+description = "Hermes 的服务：管理端（拓扑、记账、封装收件地址）与家里的发信端，二进制 hermes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# 管理端与发信端的代码只在开了对应特性时编译：发信端的镜像不带管理端，反之亦然。
+[features]
+manager = ["dep:crypto_box", "dep:base64", "dep:futures-util", "async-nats/kv"]
+sender = ["dep:crypto_box", "dep:base64", "dep:futures-util", "async-nats/websockets"]
+cli = ["manager", "sender", "dep:anyhow", "dep:toml", "dep:tracing-subscriber", "dep:nkeys"]
+
+[[bin]]
+name = "hermes"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[dependencies]
+hermes.workspace = true
+jus-contracts.workspace = true
+jus-kernel.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+tracing.workspace = true
+metrics.workspace = true
+lettre.workspace = true
+async-nats.workspace = true
+sqlx.workspace = true
+crypto_box = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
+anyhow = { workspace = true, optional = true }
+toml = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, optional = true }
+nkeys = { workspace = true, optional = true }
+futures-util = { version = "0.3", default-features = false, optional = true }
+
+[dev-dependencies]
+toml.workspace = true

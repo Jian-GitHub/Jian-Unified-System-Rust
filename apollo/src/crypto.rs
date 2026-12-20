@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use crate::verify::{self, Audience, GrantClaims, KeySet};
+use apollo_guard::{self as verify, Audience, GrantClaims, KeySet};
 
 type DecapsulationKey = <MlKem768 as KemCore>::DecapsulationKey;
 type EncapsulationKey = <MlKem768 as KemCore>::EncapsulationKey;

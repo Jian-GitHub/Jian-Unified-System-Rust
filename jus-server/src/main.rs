@@ -34,7 +34,7 @@ struct Config {
     /// 直连 SMTP 发信。不配置就不发邮件：信留在发件箱里，配置好之后补发。
     hermes: Option<hermes::mail::Config>,
     /// 经总线投递（与 `[bus]` 一起配置才生效，此时不再直连 SMTP）：收件地址封给家里的发信端。
-    hermes_manager: Option<hermes::manager::Config>,
+    hermes_manager: Option<hermes_svc::manager::Config>,
     /// NATS JetStream。不配置就不转发事件：事件留在各上下文的发件箱里，配置好之后补发。
     bus: Option<hermes::bus::Config>,
     /// 追踪、指标的去处；不写就只有日志与本地指标端口。
@@ -139,7 +139,7 @@ async fn main() -> anyhow::Result<()> {
                 drop(outbox.spawn(db.clone(), bus.clone()));
             }
             // 控制面：声明拓扑、请求入账、记回报、数死信。入账的信由下面任一条投递路径发出。
-            drop(hermes::manager::spawn(db.clone(), bus.clone()));
+            drop(hermes_svc::manager::spawn(db.clone(), bus.clone()));
             Some(bus)
         }
         None => {
@@ -166,7 +166,7 @@ async fn main() -> anyhow::Result<()> {
     match (bus, config.hermes_manager, config.hermes) {
         (Some(bus), Some(m), _) => {
             let key = m.key().map_err(anyhow::Error::msg)?;
-            drop(hermes::manager::spawn_dispatcher(
+            drop(hermes_svc::manager::spawn_dispatcher(
                 db.clone(),
                 bus,
                 recipient,

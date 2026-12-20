@@ -1,7 +1,8 @@
-//! 本地验签：其他服务链接这个模块，只凭 Apollo 公布的公钥（JWKS）校验子系统令牌，不回调 Apollo。
+//! 本地验签：每个业务服务链接这个 crate，只凭 Apollo 公布的公钥（JWKS）校验子系统令牌，不回调 Apollo。
 //!
-//! 只验不签：这里没有私钥，不连 Apollo 的数据库，除 `apollo_core::values::Scope` 与 `jus_kernel::AccountId`
-//! 外不依赖 Apollo 的任何模块。令牌格式（[`GrantClaims`]）与吊销的 KV 主题也定义在这里，Apollo 签发、发布时用同一份。
+//! 只验不签：这里没有私钥，不连 Apollo 的数据库，不依赖 `apollo`（服务端）与 `hermes`（CI 检查），
+//! 只用 `apollo_core::values::Scope`、`jus_kernel::AccountId` 与 `jus_contracts::revocation`。
+//! 令牌格式（[`GrantClaims`]）也定义在这里，Apollo 签发时用同一份；Apollo 自己验签同样走 [`KeySet`]。
 //!
 //! 一个请求的完整校验分两步：
 //! 1. [`Verifier::verify_grant`]：算法、签名（按 kid 选公钥）、类型、签发者、受众、时间（60 秒容差）、权限；
@@ -13,7 +14,7 @@
 
 mod revocations;
 
-pub use revocations::{AUTH_VERSIONS, MAX_STALENESS, REVOKED_GRANTS, Revocations, SnapshotTable, Update, watch};
+pub use revocations::{MAX_STALENESS, Revocations, SnapshotTable, watch};
 
 use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};

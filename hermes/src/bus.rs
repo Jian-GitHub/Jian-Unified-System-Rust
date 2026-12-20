@@ -5,13 +5,14 @@
 //! 因此事件“至少一次”送达：业务回滚则事件不存在；发出后、记账前进程退出，重启后会再发一次，
 //! 由消息 id（`Nats-Msg-Id` = "<schema>.<id>"）在 JetStream 的去重窗口内识别为重复。消费者仍须幂等。
 //!
-//! 这里不声明 stream 与 consumer：拓扑由 Hermes 管理端统一声明。
+//! 这里不声明 stream 与 consumer：拓扑由 Hermes 管理端统一声明。信封（`Envelope`）是契约，在 `jus_contracts`。
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use async_nats::jetstream::{self, context::PublishError, message::PublishMessage};
-use serde::{Deserialize, Serialize};
+use jus_contracts::{Envelope, kv_target};
+use serde::Deserialize;
 use serde_json::Value;
 use sqlx::{AssertSqlSafe, PgConnection, PgPool};
 use time::OffsetDateTime;
@@ -139,34 +140,12 @@ impl Bus {
     }
 }
 
-/// `$KV.<bucket>.<key>` → (bucket, key)。
-fn kv_target(subject: &str) -> Option<(&str, &str)> {
-    subject.strip_prefix("$KV.")?.split_once('.')
-}
-
 /// 新值 `ours` 是否不比现值 `theirs` 新：都有整数 `version` 时比大小，否则看是否完全相同。
 fn not_newer(ours: &Value, theirs: &Value) -> bool {
     match (ours["version"].as_i64(), theirs["version"].as_i64()) {
         (Some(o), Some(t)) => o <= t,
         _ => ours == theirs,
     }
-}
-
-/// 总线上每条事件的信封。消费者按 `type` 与 `version` 解释 `payload`，按 `id` 去重。
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Envelope {
-    /// 全局唯一："<schema>.<发件箱 id>"，同时是 `Nats-Msg-Id`。
-    pub id: String,
-    /// 事件类型，即发布时的主题，例如 `apollo.account.deleted`。
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub version: i32,
-    /// 业务事务提交的时间（入箱时间），不是发布时间。
-    #[serde(with = "time::serde::rfc3339")]
-    pub occurred_at: OffsetDateTime,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trace_id: Option<String>,
-    pub payload: Value,
 }
 
 /// 一个服务的事件发件箱：`<schema>.event_outbox`。用 `const` 声明，schema 在编译期校验。

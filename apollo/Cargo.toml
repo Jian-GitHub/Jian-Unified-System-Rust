@@ -11,7 +11,9 @@ workspace = true
 
 [dependencies]
 apollo-core.workspace = true
+apollo-guard.workspace = true
 jus-kernel.workspace = true
+jus-contracts.workspace = true
 hermes.workspace = true
 tokio.workspace = true
 axum.workspace = true
@@ -35,10 +37,8 @@ webauthn-rs.workspace = true
 maxminddb.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
-metrics.workspace = true
-async-nats.workspace = true
-futures-util.workspace = true
 
 [dev-dependencies]
+async-nats.workspace = true
 tower.workspace = true
 http-body-util.workspace = true

@@ -27,5 +27,6 @@ zip.workspace = true
 anyhow.workspace = true
 
 [dev-dependencies]
+jus-contracts.workspace = true
 tower.workspace = true
 http-body-util.workspace = true

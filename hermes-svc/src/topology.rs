@@ -3,15 +3,14 @@
 //! 管理端启动时 `reconcile` 一遍（幂等：不存在就建，存在就按声明更新）；`hermes nats-config` 从同一份声明
 //! 生成 nats-server 的用户与权限片段。限额都刻意定得小：NATS 跑在 2 核节点上，max_mem 64M、max_file 1G。
 //!
-//! 主题：
-//! - `mail.requested.v1`  业务 → 管理端：给某个账户发什么（经业务自己的事件发件箱转发）；
-//! - `mail.outbound.v1`   管理端 → 发信端：封装好收件地址的一封信；
-//! - `mail.result.v1`     发信端 → 管理端：发出或放弃；
-//! - `dead.mail.v1`       放弃投递的信（不含地址与正文）；
-//! - `events.<服务>.…`    业务事件；
-//! - `hermes.sender.heartbeat.v1`  发信端心跳（核心 NATS，不入 stream）。
+//! 主题与载荷是服务之间的契约，定义在 `jus_contracts`（`mail`、`events`、`revocation`）；这里只决定
+//! 它们落在哪个 stream、由哪个消费者读、哪个用户能发能收。
 
 use std::time::Duration;
+
+use jus_contracts::mail::{HEARTBEAT, OUTBOUND, REQUESTED, RESULT};
+use jus_contracts::revocation::BUCKETS;
+use jus_contracts::{events, kv_subject};
 
 /// 请求与结果：limits 保留 7 天，可回放、可审计。没有收件地址。
 pub const MAIL: &str = "MAIL";
@@ -22,20 +21,14 @@ pub const MAIL_OUTBOUND: &str = "MAIL_OUTBOUND";
 pub const EVENTS: &str = "EVENTS";
 pub const DEAD: &str = "DEAD";
 
-pub const OUTBOUND: &str = "mail.outbound.v1";
-pub const RESULT: &str = "mail.result.v1";
-pub const DEAD_MAIL: &str = "dead.mail.v1";
-pub const HEARTBEAT: &str = "hermes.sender.heartbeat.v1";
-
 pub const MANAGER_REQUESTS: &str = "hermes-manager-requests";
 pub const MANAGER_RESULTS: &str = "hermes-manager-results";
 pub const MANAGER_DEAD: &str = "hermes-manager-dead";
 pub const SENDER: &str = "hermes-sender";
 
-/// KV 桶，都只由 Apollo 写：令牌版本、已吊销的授权、验签公钥。
-/// 吊销状态的两个 KV。JWKS 不放 KV：公钥由 apollo 的 HTTPS 端点发布，验签方自己拉取缓存，
-/// 这样总线（及其管理端）出事也伪造不了令牌，管理端也不持有任何签名材料。
-pub const BUCKETS: [&str; 2] = ["auth_versions", "revoked_grants"];
+// KV 桶只有吊销状态的两个（`jus_contracts::revocation::BUCKETS`），都只由 Apollo 写。JWKS 不放 KV：
+// 公钥由 apollo 的 HTTPS 端点发布，验签方自己拉取缓存，这样总线（及其管理端）出事也伪造不了令牌，
+// 管理端也不持有任何签名材料。
 
 /// 发信端的重投间隔：没有确认（进程退出、卡住）时按它重投，暂时失败时发信端也按它延后（nak）。
 /// NATS 让 ack_wait 等于第一档，所以单封发信（含 SMTP 超时）必须远短于 1 分钟。
@@ -48,7 +41,9 @@ pub const BACKOFF: [Duration; 4] = [
 /// 最多投递次数：1+5+15 分钟后每小时一次，约两天，与账本的 72 小时截止相当。到了就放弃并进死信。
 pub const MAX_DELIVER: i64 = 50;
 
+#[cfg(feature = "manager")]
 const MIB: i64 = 1024 * 1024;
+#[cfg(feature = "manager")]
 const DAY: Duration = Duration::from_secs(24 * 3600);
 
 #[cfg(feature = "manager")]
@@ -60,8 +55,6 @@ mod declare {
     use async_nats::jetstream::consumer::{DeliverPolicy, pull};
     use async_nats::jetstream::stream::{Config, DiscardPolicy, RetentionPolicy, StorageType};
     use async_nats::jetstream::{self, kv};
-
-    const REQUESTED: &str = crate::mail::REQUESTED;
 
     fn stream(name: &str, subjects: &[&str], retention: RetentionPolicy, max_age: Duration, max_bytes: i64) -> Config {
         Config {
@@ -94,7 +87,7 @@ mod declare {
         vec![
             stream(MAIL, &[REQUESTED, RESULT], RetentionPolicy::Limits, 7 * DAY, 256 * MIB),
             outbound,
-            stream(EVENTS, &["events.>"], RetentionPolicy::Limits, 7 * DAY, 256 * MIB),
+            stream(EVENTS, &[events::ALL], RetentionPolicy::Limits, 7 * DAY, 256 * MIB),
             stream(DEAD, &["dead.>"], RetentionPolicy::Limits, 30 * DAY, 64 * MIB),
         ]
     }
@@ -180,7 +173,7 @@ pub struct Permissions {
 
 /// 业务服务：发自己的事件与发信请求，读 KV（本地验签要吊销快照；JWKS 走 apollo 的 HTTPS）。
 fn service(user: &'static str) -> Permissions {
-    let mut publish = vec![format!("events.{user}.>"), crate::mail::REQUESTED.to_owned()];
+    let mut publish = vec![events::of(user), REQUESTED.to_owned()];
     for b in BUCKETS {
         // 读 KV：桶信息、直接读取、监听（有序消费者及其流控回复）。
         publish.extend([
@@ -193,7 +186,7 @@ fn service(user: &'static str) -> Permissions {
         ]);
     }
     if user == "apollo" {
-        publish.extend(BUCKETS.iter().map(|b| format!("$KV.{b}.>")));
+        publish.extend(BUCKETS.iter().map(|b| kv_subject(b, ">")));
     }
     Permissions {
         user,
@@ -265,7 +258,8 @@ pub fn permissions() -> Vec<Permissions> {
     }
     let mut all: Vec<_> = parts.into_iter().chain([sender(), monolith]).collect();
     for p in &mut all {
-        p.subscribe.insert(0, format!("{}.>", crate::bus::inbox_prefix(p.user)));
+        p.subscribe
+            .insert(0, format!("{}.>", hermes::bus::inbox_prefix(p.user)));
     }
     all
 }
@@ -304,7 +298,7 @@ pub fn nats_config(input: &NatsUsers) -> Result<String, String> {
         ));
     }
     Ok(format!(
-        "# 由 `hermes nats-config` 生成：NATS 用户与权限。不要手改：改 hermes/src/topology.rs 后重新生成。\n\
+        "# 由 `hermes nats-config` 生成：NATS 用户与权限。不要手改：改 hermes-svc/src/topology.rs 后重新生成。\n\
          # 服务器另需：jetstream {{ store_dir: \"/data\", max_memory_store: 64MB, max_file_store: 1GB }}\n\
          # 家里的发信端经 WebSocket 连入时另需：websocket {{ port: 8080, no_tls: true }}（TLS 在入口终结）。\n\
          accounts {{\n  JUS {{\n    jetstream: enabled\n    users: [\n{users}    ]\n  }}\n}}\n"

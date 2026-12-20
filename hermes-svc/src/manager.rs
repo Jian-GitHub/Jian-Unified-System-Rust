@@ -21,9 +21,12 @@ use serde::Deserialize;
 use sqlx::{PgPool, Row};
 use time::OffsetDateTime;
 
-use crate::bus::{Bus, Envelope};
-use crate::mail::{self, DeadLetter, Lookup, MailRequest, MailResult, Outbound, Outcome, Sealed};
-use crate::topology::{self, DEAD, HEARTBEAT, MAIL, MANAGER_DEAD, MANAGER_REQUESTS, MANAGER_RESULTS};
+use hermes::bus::Bus;
+use hermes::mail::{self, Lookup, Outcome};
+use jus_contracts::Envelope;
+use jus_contracts::mail::{DEAD_MAIL, DeadLetter, HEARTBEAT, MailRequest, MailResult, OUTBOUND, Outbound, Sealed};
+
+use crate::topology::{self, DEAD, MAIL, MANAGER_DEAD, MANAGER_REQUESTS, MANAGER_RESULTS};
 
 /// `[hermes_manager]` 配置段。
 #[derive(Clone, Deserialize)]
@@ -206,7 +209,7 @@ where
                         };
                         let body = serde_json::to_vec(&outbound).expect("plain struct serializes");
                         let msg_id = format!("hermes.mail.{id}.{attempt}");
-                        match tokio::time::timeout(PUBLISH_TIMEOUT, publish(topology::OUTBOUND, msg_id, body)).await {
+                        match tokio::time::timeout(PUBLISH_TIMEOUT, publish(OUTBOUND, msg_id, body)).await {
                             Ok(Ok(_)) => {
                                 handed_over(db, id, deadline).await?;
                                 tracing::info!(target: "activity", action = "hermes.email.handoff", id, "email handed to the sender");
@@ -235,7 +238,7 @@ where
                 by: "manager".into(),
             };
             let body = serde_json::to_vec(&dead).expect("plain struct serializes");
-            if let Err(e) = publish(topology::DEAD_MAIL, format!("hermes.dead.{id}.{attempt}"), body).await {
+            if let Err(e) = publish(DEAD_MAIL, format!("hermes.dead.{id}.{attempt}"), body).await {
                 tracing::warn!(id, error = %e, "dead letter not published");
             }
         }
@@ -387,8 +390,8 @@ where
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::mail::Recipient;
     use crypto_box::SecretKey;
+    use hermes::mail::Recipient;
     use std::sync::Mutex;
 
     pub(crate) fn keypair() -> (SecretKey, PublicKey) {
@@ -449,7 +452,7 @@ pub(crate) mod tests {
         };
         serde_json::to_vec(&Envelope {
             id: id.into(),
-            kind: mail::REQUESTED.into(),
+            kind: jus_contracts::mail::REQUESTED.into(),
             version: 1,
             occurred_at: OffsetDateTime::now_utc(),
             trace_id: None,
@@ -478,7 +481,7 @@ pub(crate) mod tests {
         };
         let _serial = crate::TEST_DB.lock().await;
         let db = PgPool::connect(&url).await.unwrap();
-        crate::db::migrate(&db, sqlx::migrate!("../migrations")).await.unwrap();
+        hermes::db::migrate(&db, sqlx::migrate!("../migrations")).await.unwrap();
         sqlx::query("UPDATE hermes.outbox SET failure = 'test reset' WHERE sent_at IS NULL AND failure IS NULL")
             .execute(&db)
             .await
@@ -521,7 +524,7 @@ pub(crate) mod tests {
         assert_eq!(dispatch(&db, directory, &key, max_age, publish).await.unwrap(), 1);
         assert_eq!(state(&db, &a).await, (1, true, false, None, 1));
         let (subject, msg_id, body) = published.lock().unwrap().pop().unwrap();
-        assert_eq!(subject, topology::OUTBOUND);
+        assert_eq!(subject, OUTBOUND);
         let outbound: Outbound = serde_json::from_slice(&body).unwrap();
         assert_eq!(msg_id, format!("hermes.mail.{}.0", outbound.id));
         assert!(!String::from_utf8_lossy(&body).contains("jian@"), "总线上没有明文地址");
@@ -576,7 +579,7 @@ pub(crate) mod tests {
         let (_, _, sent, failure, _) = state(&db, &b).await;
         assert!(!sent && failure.unwrap().contains("deadline"));
         let (subject, _, body) = published.lock().unwrap().pop().unwrap();
-        assert_eq!(subject, topology::DEAD_MAIL);
+        assert_eq!(subject, DEAD_MAIL);
         assert_eq!(serde_json::from_slice::<DeadLetter>(&body).unwrap().by, "manager");
 
         // 没有通知邮箱：放弃，但不进死信。

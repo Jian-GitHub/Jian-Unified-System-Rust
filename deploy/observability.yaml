@@ -705,6 +705,22 @@ data:
             expr: sum(increase(jus_activity_total{action="hermes.email.send",outcome="gave_up"}[1h])) > 0
             labels: { severity: critical }
             annotations: { summary: "过去 1 小时有邮件重试耗尽、放弃投递" }
+      - name: outbox
+        rules:
+          - alert: OutboxEventFailed
+            expr: max by (schema) (outbox_failed) > 0
+            for: 1m
+            labels: { severity: critical }
+            annotations: { summary: "{{ $labels.schema }} 有事件永远发不出（apollo 即吊销未广播）" }
+          - alert: OutboxFailuresRising
+            expr: sum by (schema, reason) (increase(outbox_failed_total[15m])) > 0
+            labels: { severity: warning }
+            annotations: { summary: "{{ $labels.schema }} 15 分钟内有事件被标记为永久失败：{{ $labels.reason }}" }
+          - alert: OutboxStalled
+            expr: max by (schema) (outbox_oldest_unpublished_seconds) > 600
+            for: 5m
+            labels: { severity: critical }
+            annotations: { summary: "{{ $labels.schema }} 最老未发布事件已超过 10 分钟" }
       - name: watchdog
         rules:
           # 永远触发：家里的看门狗以后据此判断告警链路本身是否活着。

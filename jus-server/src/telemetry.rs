@@ -147,6 +147,14 @@ pub async fn serve_metrics(listen: SocketAddr, handle: PrometheusHandle, db: sql
             metrics::gauge!("jus_db_pool_connections").set(db.size() as f64);
             metrics::gauge!("jus_db_pool_idle").set(db.num_idle() as f64);
             metrics::gauge!("jus_uptime_seconds").set(started.elapsed().as_secs_f64());
+            // 发件箱积压：最老一封未发出的信等了多久。SMTP 故障、认证失效或 Hermes 未配置时它会一直涨。
+            match hermes::backlog(&db).await {
+                Ok((pending, oldest)) => {
+                    metrics::gauge!("hermes_outbox_pending").set(pending as f64);
+                    metrics::gauge!("hermes_outbox_oldest_unsent_seconds").set(oldest);
+                }
+                Err(e) => tracing::warn!(error = %e, "email outbox backlog unavailable"),
+            }
             tokio::time::sleep(Duration::from_secs(15)).await;
         }
     });

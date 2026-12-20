@@ -1,5 +1,6 @@
 //! Hermes：通知邮件。业务只把“给某个账户发什么”写进发件箱（与业务改动同一事务），
-//! 投递循环在后台取出到期的信，向 Apollo 解密收件地址，经 SMTP 发出；失败按指数退避重试。
+//! 投递循环在后台逐封领取到期的信（短事务写租约后立即提交），在事务之外向 Apollo 解密收件地址、经 SMTP 发出，
+//! 每封信的结果各自记一次。暂时失败按指数退避重试，直到超过最长投递时间；永久失败立即放弃。
 //!
 //! 与 Go 版的区别：不再关闭 TLS 证书校验；称呼与正文都转义成 HTML；密码只来自配置，不写进代码。
 
@@ -12,6 +13,7 @@ use lettre::message::{Mailbox, header::ContentType};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use serde::Deserialize;
+use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, PgPool, Row};
 
 #[derive(Clone, Deserialize)]
@@ -27,6 +29,10 @@ pub struct Config {
     /// false：465 端口直接 TLS；true：587 端口 STARTTLS。
     #[serde(default)]
     pub starttls: bool,
+    /// 从入箱算起，暂时失败最多重试多少小时后放弃。RFC 5321 §4.5.4.1 对一般邮件建议 4–5 天；
+    /// 通知信过了三天已失去意义，默认 72。
+    #[serde(default = "default_max_age_hours")]
+    pub max_age_hours: u64,
 }
 
 fn default_port() -> u16 {
@@ -35,8 +41,14 @@ fn default_port() -> u16 {
 fn default_name() -> String {
     "Hermes".into()
 }
+fn default_max_age_hours() -> u64 {
+    72
+}
 
-const MAX_ATTEMPTS: i32 = 8;
+/// 每轮最多处理的封数。
+const BATCH: usize = 20;
+/// 单封信从领取到记下结果的上限。租约（5 分钟）远长于它，所以租约不会在发信途中过期。
+const SEND_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// 把一封信放进发件箱。在调用方的事务里执行，业务回滚时信也不会发出。
 pub async fn enqueue(
@@ -78,67 +90,129 @@ pub struct Letter {
     pub html: String,
 }
 
-/// 投递一轮：取出到期的信，逐封交给 `send`。返回本轮处理的封数。
-pub async fn deliver<F>(db: &PgPool, apollo: &Apollo, send: impl Fn(Letter) -> F) -> sqlx::Result<usize>
-where
-    F: Future<Output = Result<(), String>>,
-{
-    let mut tx = db.begin().await?;
-    let due = sqlx::query(
-        "SELECT id, account_id, subject, paragraphs, attempts FROM hermes.outbox
-         WHERE sent_at IS NULL AND failure IS NULL AND next_attempt_at <= now()
-         ORDER BY id LIMIT 20 FOR UPDATE SKIP LOCKED",
+/// 发信失败的两类。
+#[derive(Debug)]
+pub enum SendError {
+    /// 稍后再试：4xx、连不上、TLS、超时、认证失败，以及查不到收件人时的数据库故障。
+    Transient(String),
+    /// 不再重试：收件地址无效，或服务器对这封信给出 5xx。
+    Permanent(String),
+}
+
+/// 哪些 SMTP 回复码说明“这封信本身”发不出去。5xx 才是永久失败，但两类除外：
+/// 50x（命令语法）与 53x（认证，RFC 4954）是我们这边配置或协议的问题，对每封信都一样，
+/// 当成永久失败会把整箱信一起丢掉，所以按暂时失败重试，由积压指标告警。
+fn permanent(code: Option<u16>) -> bool {
+    matches!(code, Some(510..=529 | 540..=599))
+}
+
+fn classify(e: lettre::transport::smtp::Error) -> SendError {
+    if permanent(e.status().map(u16::from)) {
+        SendError::Permanent(e.to_string())
+    } else {
+        SendError::Transient(e.to_string())
+    }
+}
+
+/// 一封信的结局。
+enum Outcome {
+    Sent,
+    Failed(String),
+    Retry(String),
+}
+
+/// 领取一封到期的信：写上 5 分钟租约后立即提交（单条语句即一个短事务），行锁不会跨过发信。
+/// 同时把 next_attempt_at 推到租约末尾——上一版镜像只看 next_attempt_at，滚动发布期间也不会与本版重复领取。
+/// 进程在发信途中退出时，租约到期后这封信会被任一副本重新领取。
+async fn claim(db: &PgPool) -> sqlx::Result<Option<PgRow>> {
+    sqlx::query(
+        "UPDATE hermes.outbox SET lease_until = now() + interval '5 minutes',
+           next_attempt_at = now() + interval '5 minutes'
+         WHERE id = (SELECT id FROM hermes.outbox
+                     WHERE sent_at IS NULL AND failure IS NULL AND next_attempt_at <= now()
+                       AND (lease_until IS NULL OR lease_until < now())
+                     ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)
+         RETURNING id, account_id, subject, paragraphs",
     )
-    .fetch_all(&mut *tx)
-    .await?;
-    for row in &due {
+    .fetch_optional(db)
+    .await
+}
+
+/// 记下一封信的结局并释放租约。暂时失败退避 min(2^attempts, 60) 分钟；超过最长投递时间就放弃。
+/// 返回这封信是否已有定论（发出或放弃）。
+async fn record(db: &PgPool, id: i64, outcome: &Outcome, max_age: Duration) -> sqlx::Result<bool> {
+    let (sent, reason) = match outcome {
+        Outcome::Sent => (true, None),
+        Outcome::Failed(r) | Outcome::Retry(r) => (false, Some(r.as_str())),
+    };
+    let give_up_now = matches!(outcome, Outcome::Failed(_));
+    sqlx::query_scalar(
+        "UPDATE hermes.outbox SET attempts = attempts + 1, lease_until = NULL,
+           sent_at = CASE WHEN $2 THEN now() END,
+           next_attempt_at = now() + make_interval(mins => LEAST(1 << LEAST(attempts, 6), 60)),
+           failure = CASE WHEN NOT $2 AND ($3 OR created_at < now() - make_interval(secs => $5)) THEN $4 END
+         WHERE id = $1
+         RETURNING sent_at IS NOT NULL OR failure IS NOT NULL",
+    )
+    .bind(id)
+    .bind(sent)
+    .bind(give_up_now)
+    .bind(reason)
+    .bind(max_age.as_secs_f64())
+    .fetch_optional(db)
+    .await
+    .map(|done| done.unwrap_or(true))
+}
+
+/// 投递一轮：逐封领取到期的信交给 `send`，每封的结局各自提交，后面的信出错不会让前面已发出的信重发。
+/// 返回本轮领取的封数。
+pub async fn deliver<F>(
+    db: &PgPool,
+    apollo: &Apollo,
+    max_age: Duration,
+    send: impl Fn(Letter) -> F,
+) -> sqlx::Result<usize>
+where
+    F: Future<Output = Result<(), SendError>>,
+{
+    let mut n = 0;
+    while n < BATCH {
+        let Some(row) = claim(db).await? else {
+            break;
+        };
+        n += 1;
         let id: i64 = row.get("id");
-        let attempts: i32 = row.get("attempts");
-        let account = AccountId::new(row.get::<i64, _>("account_id") as u64);
-        let target = match account {
-            Some(a) => apollo::account::notification_target(apollo, a).await.ok().flatten(),
-            None => None,
+        let outcome = match AccountId::new(row.get::<i64, _>("account_id") as u64) {
+            None => Outcome::Failed("no notification email".into()),
+            // 查询出错（数据库抖动等）只是暂时的；只有确实没有通知邮箱才放弃。
+            Some(a) => match apollo::account::notification_target(apollo, a).await {
+                Err(e) => Outcome::Retry(format!("recipient lookup: {e:?}")),
+                Ok(None) => Outcome::Failed("no notification email".into()),
+                Ok(Some((email, name))) => {
+                    let paragraphs: Vec<String> = serde_json::from_value(row.get("paragraphs")).unwrap_or_default();
+                    let letter = Letter {
+                        to: email.expose().to_owned(),
+                        subject: row.get("subject"),
+                        html: render(&name, &paragraphs),
+                    };
+                    match tokio::time::timeout(SEND_TIMEOUT, send(letter)).await {
+                        Ok(Ok(())) => Outcome::Sent,
+                        Ok(Err(SendError::Permanent(r))) => Outcome::Failed(r),
+                        Ok(Err(SendError::Transient(r))) => Outcome::Retry(r),
+                        Err(_) => Outcome::Retry("send timed out".into()),
+                    }
+                }
+            },
         };
-        let Some((email, name)) = target else {
-            sqlx::query("UPDATE hermes.outbox SET failure = 'no notification email' WHERE id = $1")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
-            continue;
-        };
-        let paragraphs: Vec<String> = serde_json::from_value(row.get("paragraphs")).unwrap_or_default();
-        let letter = Letter {
-            to: email.expose().to_owned(),
-            subject: row.get("subject"),
-            html: render(&name, &paragraphs),
-        };
-        match send(letter).await {
-            Ok(()) => {
-                sqlx::query("UPDATE hermes.outbox SET sent_at = now(), attempts = attempts + 1 WHERE id = $1")
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await?;
-                tracing::info!(target: "activity", action = "hermes.email.send", id, "email sent");
-            }
-            Err(reason) => {
-                let give_up = attempts + 1 >= MAX_ATTEMPTS;
-                let outcome = if give_up { "gave_up" } else { "retry" };
+        let done = record(db, id, &outcome, max_age).await?;
+        match &outcome {
+            Outcome::Sent => tracing::info!(target: "activity", action = "hermes.email.send", id, "email sent"),
+            Outcome::Failed(reason) | Outcome::Retry(reason) => {
+                let outcome = if done { "gave_up" } else { "retry" };
                 tracing::warn!(target: "activity", action = "hermes.email.send", outcome, %reason, id, "email delivery failed");
-                sqlx::query(
-                    "UPDATE hermes.outbox SET attempts = attempts + 1,
-                       next_attempt_at = now() + make_interval(mins => (1 << LEAST(attempts, 10))::int),
-                       failure = CASE WHEN $2 THEN $3 END
-                     WHERE id = $1",
-                )
-                .bind(id)
-                .bind(give_up)
-                .bind(reason)
-                .execute(&mut *tx)
-                .await?;
             }
         }
     }
-    tx.commit().await?;
     // 已发出或已放弃的信保留 30 天备查。
     sqlx::query(
         "DELETE FROM hermes.outbox WHERE (sent_at IS NOT NULL OR failure IS NOT NULL)
@@ -146,7 +220,17 @@ where
     )
     .execute(db)
     .await?;
-    Ok(due.len())
+    Ok(n)
+}
+
+/// 积压：尚未发出也未放弃的封数，以及其中最老一封已等待的秒数（没有积压时为 0）。供指标与告警。
+pub async fn backlog(db: &PgPool) -> sqlx::Result<(i64, f64)> {
+    sqlx::query_as(
+        "SELECT count(*), COALESCE(EXTRACT(EPOCH FROM now() - min(created_at)), 0)::float8
+         FROM hermes.outbox WHERE sent_at IS NULL AND failure IS NULL",
+    )
+    .fetch_one(db)
+    .await
 }
 
 fn transport(c: &Config) -> Result<AsyncSmtpTransport<Tokio1Executor>, lettre::transport::smtp::Error> {
@@ -162,16 +246,18 @@ fn transport(c: &Config) -> Result<AsyncSmtpTransport<Tokio1Executor>, lettre::t
         .build())
 }
 
-async fn send_one(mailer: &AsyncSmtpTransport<Tokio1Executor>, from: &Mailbox, l: Letter) -> Result<(), String> {
-    let to: Mailbox = l.to.parse().map_err(|e| format!("recipient: {e}"))?;
+async fn send_one(mailer: &AsyncSmtpTransport<Tokio1Executor>, from: &Mailbox, l: Letter) -> Result<(), SendError> {
+    let to: Mailbox =
+        l.to.parse()
+            .map_err(|e| SendError::Permanent(format!("recipient: {e}")))?;
     let message = Message::builder()
         .from(from.clone())
         .to(to)
         .subject(l.subject)
         .header(ContentType::TEXT_HTML)
         .body(l.html)
-        .map_err(|e| e.to_string())?;
-    mailer.send(message).await.map(|_| ()).map_err(|e| e.to_string())
+        .map_err(|e| SendError::Permanent(e.to_string()))?;
+    mailer.send(message).await.map(|_| ()).map_err(classify)
 }
 
 /// 在后台持续投递。没有配置 SMTP 时信留在发件箱里，配置好之后再发。
@@ -191,10 +277,11 @@ pub fn spawn(db: PgPool, apollo: Arc<Apollo>, config: Config) -> tokio::task::Jo
                 return;
             }
         };
+        let max_age = Duration::from_secs(config.max_age_hours * 3600);
         let (mailer, from) = (&mailer, &from);
         let send = move |l| send_one(mailer, from, l);
         loop {
-            match deliver(&db, &apollo, send).await {
+            match deliver(&db, &apollo, max_age, send).await {
                 Ok(n) if n > 0 => continue,
                 Ok(_) => {}
                 Err(e) => tracing::error!(error = %e, "email outbox unavailable"),
@@ -217,64 +304,248 @@ mod tests {
         );
     }
 
+    #[test]
+    fn only_message_specific_5xx_is_permanent() {
+        for code in [550, 551, 552, 553, 554, 521, 556, 541] {
+            assert!(permanent(Some(code)), "{code}");
+        }
+        // 4xx 与连接、TLS、超时（无回复码）都是暂时的；认证（53x）与命令语法（50x）是配置问题，也重试。
+        for code in [
+            None,
+            Some(421),
+            Some(450),
+            Some(451),
+            Some(452),
+            Some(500),
+            Some(502),
+            Some(530),
+            Some(535),
+        ] {
+            assert!(!permanent(code), "{code:?}");
+        }
+    }
+
+    const DAY: Duration = Duration::from_secs(72 * 3600);
+
+    /// 一个账户（可选通知邮箱）。
+    async fn account(db: &PgPool, apollo: &Apollo, email: Option<&str>) -> i64 {
+        let id: i64 = sqlx::query_scalar("SELECT nextval('apollo.account_id')")
+            .fetch_one(db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO apollo.account (id, language, notification_email, given_name) VALUES ($1, 'en', $2, 'Jian')",
+        )
+        .bind(id)
+        .bind(email.map(|e| apollo::account::seal_for_tests(apollo, e)))
+        .execute(db)
+        .await
+        .unwrap();
+        id
+    }
+
+    async fn put(db: &PgPool, account: i64, subject: &str) -> i64 {
+        let mut conn = db.acquire().await.unwrap();
+        enqueue(&mut conn, AccountId::new(account as u64).unwrap(), subject, &["body"])
+            .await
+            .unwrap();
+        sqlx::query_scalar("SELECT max(id) FROM hermes.outbox")
+            .fetch_one(db)
+            .await
+            .unwrap()
+    }
+
+    /// (attempts, 已发出, 放弃原因, 仍持有租约, 推迟到将来)
+    async fn state(db: &PgPool, id: i64) -> (i32, bool, Option<String>, bool, bool) {
+        sqlx::query_as(
+            "SELECT attempts, sent_at IS NOT NULL, failure, lease_until IS NOT NULL, next_attempt_at > now()
+             FROM hermes.outbox WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(db)
+        .await
+        .unwrap()
+    }
+
+    async fn make_due(db: &PgPool, id: i64) {
+        sqlx::query("UPDATE hermes.outbox SET next_attempt_at = now(), lease_until = NULL WHERE id = $1")
+            .bind(id)
+            .execute(db)
+            .await
+            .unwrap();
+    }
+
+    /// 记下收到的主题，按主题决定结果。
+    fn recorder(
+        seen: &std::sync::Mutex<Vec<String>>,
+        result: impl Fn(&str) -> Result<(), SendError>,
+    ) -> impl Fn(Letter) -> std::future::Ready<Result<(), SendError>> {
+        move |l: Letter| {
+            seen.lock().unwrap().push(l.subject.clone());
+            std::future::ready(result(&l.subject))
+        }
+    }
+
+    /// 各场景共用一个库、依次执行：deliver 会领取库里所有到期的信，并行的测试会互相干扰。
     #[tokio::test]
-    async fn outbox_retries_then_delivers() {
+    async fn outbox_delivery() {
         let Ok(url) = std::env::var("JUS_TEST_DATABASE_URL") else {
             return;
         };
         let db = PgPool::connect(&url).await.unwrap();
         sqlx::migrate!("../migrations").run(&db).await.unwrap();
-        let apollo = Apollo::new(db.clone(), apollo::Config::ephemeral("https://id.test")).unwrap();
-        // 一个有通知邮箱的账户
-        let id: i64 = sqlx::query_scalar("SELECT nextval('apollo.account_id')")
-            .fetch_one(&db)
-            .await
-            .unwrap();
-        let account = AccountId::new(id as u64).unwrap();
-        let sealed = apollo::account::seal_for_tests(&apollo, "jian@example.com");
-        sqlx::query(
-            "INSERT INTO apollo.account (id, language, notification_email, given_name) VALUES ($1, 'en', $2, 'Jian')",
-        )
-        .bind(id)
-        .bind(sealed)
-        .execute(&db)
-        .await
-        .unwrap();
-        let mut conn = db.acquire().await.unwrap();
-        enqueue(&mut conn, account, "Job finished", &["Your job is done."])
-            .await
-            .unwrap();
-
-        deliver(&db, &apollo, |_| async { Err::<(), _>("smtp down".to_string()) })
-            .await
-            .unwrap();
-        let (attempts, due_later): (i32, bool) =
-            sqlx::query_as("SELECT attempts, next_attempt_at > now() FROM hermes.outbox WHERE account_id = $1")
-                .bind(id)
-                .fetch_one(&db)
-                .await
-                .unwrap();
-        assert_eq!((attempts, due_later), (1, true), "失败后退避");
-
-        sqlx::query("UPDATE hermes.outbox SET next_attempt_at = now() WHERE account_id = $1")
-            .bind(id)
+        // 别的测试留下的信先了结，免得被这里的回调领走。
+        sqlx::query("UPDATE hermes.outbox SET failure = 'test reset' WHERE sent_at IS NULL AND failure IS NULL")
             .execute(&db)
             .await
             .unwrap();
+        let apollo = Apollo::new(db.clone(), apollo::Config::ephemeral("https://id.test")).unwrap();
+        let jian = account(&db, &apollo, Some("jian@example.com")).await;
         let seen = std::sync::Mutex::new(Vec::new());
-        deliver(&db, &apollo, |l| {
-            seen.lock().unwrap().push((l.to, l.html));
+        let ok = |_: &str| Ok(());
+
+        // 暂时失败：退避重试，释放租约；之后发出，收件人与称呼正确。
+        let a = put(&db, jian, "transient").await;
+        let n = deliver(&db, &apollo, DAY, |_| async {
+            Err(SendError::Transient("421 busy".into()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(state(&db, a).await, (1, false, None, false, true), "失败后退避");
+        make_due(&db, a).await;
+        let html = std::sync::Mutex::new(String::new());
+        deliver(&db, &apollo, DAY, |l| {
+            assert_eq!(l.to, "jian@example.com");
+            *html.lock().unwrap() = l.html;
             async { Ok(()) }
         })
         .await
         .unwrap();
-        let seen = seen.into_inner().unwrap();
-        assert!(
-            seen.iter()
-                .any(|(to, html)| to == "jian@example.com" && html.contains("Hello Jian!"))
+        assert!(html.lock().unwrap().contains("Hello Jian!"));
+        assert_eq!(state(&db, a).await, (2, true, None, false, true));
+
+        // 永久失败：立即放弃。
+        let b = put(&db, jian, "permanent").await;
+        deliver(&db, &apollo, DAY, |_| async {
+            Err(SendError::Permanent("550 no such user".into()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(state(&db, b).await.2.as_deref(), Some("550 no such user"));
+
+        // 查收件人时数据库出错：重试，而不是当成“没有通知邮箱”。
+        let c = put(&db, jian, "lookup error").await;
+        let broken = PgPool::connect(&url).await.unwrap();
+        broken.close().await;
+        let broken = Apollo::new(broken, apollo::Config::ephemeral("https://id.test")).unwrap();
+        deliver(&db, &broken, DAY, recorder(&seen, ok)).await.unwrap();
+        let (attempts, sent, failure, _, later) = state(&db, c).await;
+        assert_eq!(
+            (attempts, sent, failure, later),
+            (1, false, None, true),
+            "查询出错只是暂时的"
         );
-        sqlx::query("DELETE FROM apollo.account WHERE id = $1")
-            .bind(id)
+        assert!(seen.lock().unwrap().is_empty());
+        // 确实没有通知邮箱：放弃。
+        let nobody = account(&db, &apollo, None).await;
+        let d = put(&db, nobody, "no email").await;
+        deliver(&db, &apollo, DAY, recorder(&seen, ok)).await.unwrap();
+        assert_eq!(state(&db, d).await.2.as_deref(), Some("no notification email"));
+        make_due(&db, c).await;
+        deliver(&db, &apollo, DAY, recorder(&seen, ok)).await.unwrap();
+        assert!(state(&db, c).await.1);
+        seen.lock().unwrap().clear();
+
+        // 第二封信记录结果时出错：第一封已单独提交为已发出，不会再发。发信期间不持有行锁，
+        // 所以发信回调里可以给表加约束（需要表级排它锁）。
+        let first = put(&db, jian, "first").await;
+        let second = put(&db, jian, "second").await;
+        let err = deliver(&db, &apollo, DAY, |l| {
+            seen.lock().unwrap().push(l.subject.clone());
+            let db = db.clone();
+            async move {
+                if l.subject == "second" {
+                    sqlx::query("ALTER TABLE hermes.outbox ADD CONSTRAINT test_break CHECK (attempts = 0) NOT VALID")
+                        .execute(&db)
+                        .await
+                        .unwrap();
+                }
+                Ok(())
+            }
+        })
+        .await;
+        assert!(err.is_err());
+        sqlx::query("ALTER TABLE hermes.outbox DROP CONSTRAINT test_break")
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(state(&db, first).await.1, "第一封已记为发出");
+        let (_, sent, _, leased, _) = state(&db, second).await;
+        assert!(!sent && leased, "第二封仍在租约中");
+        // 租约到期前没人能再领它；到期后任一副本都能领取，第一封不会重发。
+        deliver(&db, &apollo, DAY, recorder(&seen, ok)).await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), ["first", "second"]);
+        sqlx::query(
+            "UPDATE hermes.outbox SET lease_until = now() - interval '1 second', next_attempt_at = now() WHERE id = $1",
+        )
+        .bind(second)
+        .execute(&db)
+        .await
+        .unwrap();
+        deliver(&db, &apollo, DAY, recorder(&seen, ok)).await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), ["first", "second", "second"]);
+        assert!(state(&db, second).await.1);
+        seen.lock().unwrap().clear();
+
+        // 超过最长投递时间后，暂时失败也放弃。
+        let old = put(&db, jian, "old").await;
+        sqlx::query("UPDATE hermes.outbox SET created_at = now() - interval '73 hours' WHERE id = $1")
+            .bind(old)
+            .execute(&db)
+            .await
+            .unwrap();
+        deliver(&db, &apollo, DAY, |_| async {
+            Err(SendError::Transient("421 busy".into()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(state(&db, old).await.2.as_deref(), Some("421 busy"));
+
+        // 两个副本同时投递：每封信只发一次。
+        let ids = [
+            put(&db, jian, "x1").await,
+            put(&db, jian, "x2").await,
+            put(&db, jian, "x3").await,
+        ];
+        let (r1, r2) = tokio::join!(
+            deliver(&db, &apollo, DAY, recorder(&seen, ok)),
+            deliver(&db, &apollo, DAY, recorder(&seen, ok))
+        );
+        assert_eq!(r1.unwrap() + r2.unwrap(), 3);
+        let mut subjects = seen.lock().unwrap().clone();
+        subjects.sort();
+        assert_eq!(subjects, ["x1", "x2", "x3"]);
+        for id in ids {
+            assert!(state(&db, id).await.1);
+        }
+
+        // 积压指标：只剩一封未到期的信。
+        let late = put(&db, jian, "late").await;
+        sqlx::query(
+            "UPDATE hermes.outbox SET created_at = now() - interval '10 minutes',
+               next_attempt_at = now() + interval '1 hour' WHERE id = $1",
+        )
+        .bind(late)
+        .execute(&db)
+        .await
+        .unwrap();
+        let (pending, oldest) = backlog(&db).await.unwrap();
+        assert_eq!(pending, 1);
+        assert!((599.0..700.0).contains(&oldest), "{oldest}");
+
+        sqlx::query("DELETE FROM apollo.account WHERE id = ANY($1)")
+            .bind([jian, nobody])
             .execute(&db)
             .await
             .unwrap();

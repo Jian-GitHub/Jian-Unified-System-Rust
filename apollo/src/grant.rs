@@ -396,7 +396,7 @@ mod tests {
                     let (bus, revocations) = (bus.clone(), revocations.clone());
                     async move {
                         match bus {
-                            Some(bus) => bus.publish(&subject, &id, body).await.map_err(|e| e.to_string()),
+                            Some(bus) => bus.relay_publish(&subject, &id, body).await.map_err(|e| e.to_string()),
                             None => {
                                 // 没有 NATS：按监听者读 KV 条目的方式直接合并。
                                 let (bucket, key) = subject.strip_prefix("$KV.").unwrap().split_once('.').unwrap();
@@ -462,24 +462,25 @@ mod tests {
             .unwrap();
     }
 
-    /// 连上测试用 NATS，确保两个 KV 桶存在（正式环境由 Hermes 管理端声明）。
+    /// 连上测试用 NATS，重建两个空的 KV 桶（正式环境由 Hermes 管理端声明）。
     async fn nats(url: &str) -> (hermes::bus::Bus, jetstream::Context) {
         let config = hermes::bus::Config {
             url: url.into(),
+            nkey_file: None,
             creds_file: None,
             name: "apollo-test".into(),
         };
         let bus = hermes::bus::connect(&config).await.unwrap();
         let js = jetstream::new(async_nats::connect(url).await.unwrap());
+        // 每次重建：测试数据库每次从 1 编号，上一轮留下的吊销会冒名顶替这一轮的账号与授权。
         for bucket in [AUTH_VERSIONS, REVOKED_GRANTS] {
-            if js.get_key_value(bucket).await.is_err() {
-                let kv = jetstream::kv::Config {
-                    bucket: bucket.into(),
-                    history: 1,
-                    ..Default::default()
-                };
-                js.create_key_value(kv).await.unwrap();
-            }
+            let _ = js.delete_key_value(bucket).await;
+            let kv = jetstream::kv::Config {
+                bucket: bucket.into(),
+                history: 1,
+                ..Default::default()
+            };
+            js.create_key_value(kv).await.unwrap();
         }
         (bus, js)
     }

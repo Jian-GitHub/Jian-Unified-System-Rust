@@ -80,9 +80,75 @@ impl Bus {
         Ok(ack.duplicate)
     }
 
+    /// 发件箱转发用的发布：`$KV.<bucket>.<key>` 主题走 `put_monotonic`，其余走 `publish`。
+    pub async fn relay_publish(
+        &self,
+        subject: &str,
+        msg_id: &str,
+        payload: Vec<u8>,
+    ) -> Result<bool, async_nats::Error> {
+        match kv_target(subject) {
+            Some((bucket, key)) => Ok(!self.put_monotonic(bucket, key, payload).await?),
+            None => Ok(self.publish(subject, msg_id, payload).await?),
+        }
+    }
+
+    /// 只增不减地写 KV（返回是否写入）。新旧两个值的 `payload.version` 都是整数时，现值不小于新值就不写；
+    /// 没有版本号的值（例如吊销的授权，写一次就不再变）与现值相同就不写。其余情况按修订号做 CAS 写入，冲突就重读再比。
+    ///
+    /// 为什么不直接 put：KV 每个键只留最后一个值，多副本转发会乱序，旧值可能盖掉新值，
+    /// 新启动、没有本地快照的订阅者就会读到被“撤销”的吊销。比较的是业务上的版本号而不是发件箱序号：
+    /// 数据库从备份恢复后序号会倒退，按序号比较会把之后的新吊销全部当成过时丢掉。
+    pub async fn put_monotonic(&self, bucket: &str, key: &str, payload: Vec<u8>) -> Result<bool, async_nats::Error> {
+        let ours: Envelope = serde_json::from_slice(&payload)?;
+        let store = self.js.get_key_value(bucket).await?;
+        let mut last: async_nats::Error = "KV compare-and-set kept conflicting".into();
+        for _ in 0..8 {
+            let written = match store.entry(key).await? {
+                None => store
+                    .create(key, payload.clone().into())
+                    .await
+                    .map(drop)
+                    .map_err(Into::into),
+                Some(e) => {
+                    // 删除标记（Delete/Purge）不算值：照常覆盖。
+                    let theirs = (e.operation == jetstream::kv::Operation::Put)
+                        .then(|| serde_json::from_slice::<Envelope>(&e.value).ok())
+                        .flatten();
+                    if theirs.is_some_and(|t| not_newer(&ours.payload, &t.payload)) {
+                        return Ok(false);
+                    }
+                    store
+                        .update(key, payload.clone().into(), e.revision)
+                        .await
+                        .map(drop)
+                        .map_err(Into::into)
+                }
+            };
+            match written {
+                Ok(()) => return Ok(true),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
     /// 底层的 JetStream 上下文：管理端声明拓扑、两端拉取消费者时用。
     pub fn jetstream(&self) -> &jetstream::Context {
         &self.js
+    }
+}
+
+/// `$KV.<bucket>.<key>` → (bucket, key)。
+fn kv_target(subject: &str) -> Option<(&str, &str)> {
+    subject.strip_prefix("$KV.")?.split_once('.')
+}
+
+/// 新值 `ours` 是否不比现值 `theirs` 新：都有整数 `version` 时比大小，否则看是否完全相同。
+fn not_newer(ours: &Value, theirs: &Value) -> bool {
+    match (ours["version"].as_i64(), theirs["version"].as_i64()) {
+        (Some(o), Some(t)) => o <= t,
+        _ => ours == theirs,
     }
 }
 
@@ -259,12 +325,12 @@ impl Outbox {
     }
 
     /// 在后台持续转发到 `bus`。空闲时每秒查一次；出错按 1 秒起、翻倍、最多 60 秒退避。
-    /// 同时维护指标 `outbox_oldest_unpublished_seconds{schema}`，并每小时清理已发布超过 7 天的事件。
+    /// 同时维护指标 `outbox_oldest_unpublished_seconds{schema}`，并每小时清理已发布超过 14 天的事件（长于 EVENTS 流的 7 天，留出重放与对账的余量）。
     pub fn spawn(self, db: PgPool, bus: Bus) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let publish = |subject: String, id: String, body: Vec<u8>| {
                 let bus = bus.clone();
-                async move { bus.publish(&subject, &id, body).await }
+                async move { bus.relay_publish(&subject, &id, body).await }
             };
             let gauge = metrics::gauge!("outbox_oldest_unpublished_seconds", "schema" => self.schema);
             let mut backoff = Duration::from_secs(1);
@@ -291,7 +357,7 @@ impl Outbox {
                 }
                 if swept.elapsed() > Duration::from_secs(3600) {
                     swept = Instant::now();
-                    let sweep = "DELETE FROM {s}.event_outbox WHERE published_at < now() - interval '7 days'";
+                    let sweep = "DELETE FROM {s}.event_outbox WHERE published_at < now() - interval '14 days'";
                     if let Err(e) = sqlx::query(self.sql(sweep)).execute(&db).await {
                         tracing::warn!(schema = self.schema, error = %e, "event outbox cleanup failed");
                     }
@@ -524,5 +590,96 @@ mod tests {
         assert_eq!(info.info().await.unwrap().state.messages, 2);
         assert!(bus.publish("nobody.listens", "hermes.44", b"x".to_vec()).await.is_err());
         bus.jetstream().delete_stream("HERMES_TEST").await.unwrap();
+    }
+
+    /// KV 只增不减：多副本转发乱序时，序号小的旧值不能盖掉已写入的新值；删除标记之后照常写入。
+    #[tokio::test]
+    async fn kv_writes_never_go_backwards() {
+        assert_eq!(kv_target("$KV.auth_versions.42"), Some(("auth_versions", "42")));
+        assert_eq!(kv_target("events.apollo.x"), None);
+        assert!(not_newer(
+            &serde_json::json!({"version": 2}),
+            &serde_json::json!({"version": 3})
+        ));
+        assert!(!not_newer(
+            &serde_json::json!({"version": 4}),
+            &serde_json::json!({"version": 3})
+        ));
+        assert!(not_newer(&serde_json::json!({"a": 1}), &serde_json::json!({"a": 1})));
+        let Ok(url) = std::env::var("JUS_TEST_NATS_URL") else {
+            return;
+        };
+        let config = Config {
+            url,
+            nkey_file: None,
+            creds_file: None,
+            name: "hermes-test".into(),
+        };
+        let bus = connect(&config).await.unwrap();
+        let js = bus.jetstream();
+        let _ = js.delete_key_value("hermes_test_kv").await;
+        let store = js
+            .create_key_value(jetstream::kv::Config {
+                bucket: "hermes_test_kv".into(),
+                history: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let envelope = |id: &str, v: i64| {
+            serde_json::to_vec(&Envelope {
+                id: id.into(),
+                kind: "$KV.hermes_test_kv.7".into(),
+                version: 1,
+                occurred_at: OffsetDateTime::UNIX_EPOCH,
+                trace_id: None,
+                payload: serde_json::json!({ "version": v }),
+            })
+            .unwrap()
+        };
+        let value = |store: jetstream::kv::Store| async move {
+            let raw = store.get("7").await.unwrap().unwrap();
+            serde_json::from_slice::<Envelope>(&raw).unwrap().payload["version"].as_i64()
+        };
+        let subject = "$KV.hermes_test_kv.7";
+        assert!(
+            !bus.relay_publish(subject, "apollo.11", envelope("apollo.11", 3))
+                .await
+                .unwrap()
+        );
+        // 乱序到达的旧值（版本 2）被当作重复丢弃，现值不变。
+        assert!(
+            bus.relay_publish(subject, "apollo.10", envelope("apollo.10", 2))
+                .await
+                .unwrap()
+        );
+        assert_eq!(value(store.clone()).await, Some(3));
+        // 同一条重发也是重复。
+        assert!(
+            bus.relay_publish(subject, "apollo.11", envelope("apollo.11", 3))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !bus.relay_publish(subject, "apollo.12", envelope("apollo.12", 4))
+                .await
+                .unwrap()
+        );
+        assert_eq!(value(store.clone()).await, Some(4));
+        // 删除标记不算值：之后的写入照常生效。
+        store.delete("7").await.unwrap();
+        assert!(
+            !bus.relay_publish(subject, "apollo.5", envelope("apollo.5", 9))
+                .await
+                .unwrap()
+        );
+        assert_eq!(value(store.clone()).await, Some(9));
+        // 普通主题仍走 JetStream 发布（没有 stream 承接则失败）。
+        assert!(
+            bus.relay_publish("nobody.listens", "hermes.1", b"x".to_vec())
+                .await
+                .is_err()
+        );
+        js.delete_key_value("hermes_test_kv").await.unwrap();
     }
 }

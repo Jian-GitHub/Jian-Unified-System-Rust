@@ -33,7 +33,9 @@ pub const MANAGER_DEAD: &str = "hermes-manager-dead";
 pub const SENDER: &str = "hermes-sender";
 
 /// KV 桶，都只由 Apollo 写：令牌版本、已吊销的授权、验签公钥。
-pub const BUCKETS: [&str; 3] = ["auth_versions", "revoked_grants", "jwks"];
+/// 吊销状态的两个 KV。JWKS 不放 KV：公钥由 apollo 的 HTTPS 端点发布，验签方自己拉取缓存，
+/// 这样总线（及其管理端）出事也伪造不了令牌，管理端也不持有任何签名材料。
+pub const BUCKETS: [&str; 2] = ["auth_versions", "revoked_grants"];
 
 /// 发信端的重投间隔：没有确认（进程退出、卡住）时按它重投，暂时失败时发信端也按它延后（nak）。
 /// NATS 让 ack_wait 等于第一档，所以单封发信（含 SMTP 超时）必须远短于 1 分钟。
@@ -108,9 +110,9 @@ mod declare {
         };
         vec![
             bucket(BUCKETS[0], Duration::ZERO, 16 * MIB),
-            // 吊销记录只需活过令牌的最长寿命。
-            bucket(BUCKETS[1], 7 * DAY, 16 * MIB),
-            bucket(BUCKETS[2], Duration::ZERO, MIB),
+            // 吊销记录只需活过令牌的最长寿命。grant_days 生产是 7、配置上限可到 90，取 100 天留余量；
+            // 过期由订阅方按记录里的 expires_at 自己清理，这里只是兜底回收。
+            bucket(BUCKETS[1], 100 * DAY, 16 * MIB),
         ]
     }
 
@@ -176,7 +178,7 @@ pub struct Permissions {
     pub subscribe: Vec<String>,
 }
 
-/// 业务服务：发自己的事件与发信请求，读 KV（本地验签要 JWKS 与吊销快照）。
+/// 业务服务：发自己的事件与发信请求，读 KV（本地验签要吊销快照；JWKS 走 apollo 的 HTTPS）。
 fn service(user: &'static str) -> Permissions {
     let mut publish = vec![format!("events.{user}.>"), crate::mail::REQUESTED.to_owned()];
     for b in BUCKETS {

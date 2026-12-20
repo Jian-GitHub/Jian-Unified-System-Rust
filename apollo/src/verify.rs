@@ -32,6 +32,8 @@ pub const DEFAULT_ISSUER: &str = "https://account.jianunifiedsystem.com";
 pub(crate) const LEEWAY: i64 = 60;
 /// 遇到未知 kid 时重新拉取 JWKS 的最小间隔。
 const REFETCH_EVERY: Duration = Duration::from_secs(30);
+/// 定时重拉公钥集的间隔。
+const REFRESH_EVERY: Duration = Duration::from_secs(600);
 
 pub(crate) fn now_secs() -> i64 {
     SystemTime::now()
@@ -266,7 +268,7 @@ impl Verifier {
         }
     }
 
-    /// 直接给定公钥集（测试；以后从 NATS KV `jwks` 读到的也走这里）。
+    /// 直接给定公钥集（测试，或离线环境用随镜像下发的静态 JWKS）。
     pub fn set_jwks(&self, jwks: &Value) {
         *self.keys.write().expect("keys lock") = KeySet::from_jwks(jwks);
     }
@@ -285,6 +287,20 @@ impl Verifier {
         }
         *self.keys.write().expect("keys lock") = keys;
         Ok(true)
+    }
+
+    /// 后台每 10 分钟重拉一次公钥集（启动时先拉一次）。只靠“遇到未知 kid 才拉”的话，
+    /// apollo 撤下的密钥在本服务重启前会一直被接受；定时重拉把这个窗口限制在 10 分钟。
+    pub fn spawn_refresh(self: std::sync::Arc<Self>) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(REFRESH_EVERY);
+            loop {
+                tick.tick().await;
+                if let Err(e) = self.refresh().await {
+                    tracing::warn!(error = %e, "periodic apollo JWKS refresh failed; keeping the cached set");
+                }
+            }
+        })
     }
 
     /// 遇到未知 kid：距上次拉取不足 30 秒就不拉（防止伪造 kid 的请求把 Apollo 打满）。返回是否拉到了新的公钥集。

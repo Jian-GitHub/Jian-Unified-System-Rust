@@ -25,10 +25,23 @@ jobs:
       JUS_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/jus
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # 迁移规则要和基准提交比较
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+
+      # README「迁移规则」：已有迁移不可改、不可删；新迁移只做扩展，收缩要写 `-- contract: <理由>`。
+      - name: migrations are expand-only and immutable
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          base=${PR_BASE:-$PUSH_BEFORE}
+          # 新分支首次推送时 before 是全零，或者该提交已不存在（强推）：退回 HEAD^。
+          if [ -z "$base" ] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then base=HEAD^; fi
+          tools/check-migrations.sh "$base"
 
       - name: fmt
         run: cargo fmt --all --check

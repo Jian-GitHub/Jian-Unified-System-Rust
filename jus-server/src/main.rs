@@ -90,10 +90,7 @@ async fn main() -> anyhow::Result<()> {
         .connect(&config.database_url)
         .await
         .context("connect to PostgreSQL")?;
-    sqlx::migrate!("../migrations")
-        .run(&db)
-        .await
-        .context("run migrations")?;
+    migrate(&db).await.context("run migrations")?;
 
     let apollo = apollo::Apollo::new(db.clone(), config.apollo)?;
     if command.as_deref() == Some("token") {
@@ -196,6 +193,18 @@ fn keygen() {
     println!("cookie = \"{}\"", random());
 }
 
+/// 启动时的迁移。
+///
+/// 回滚安全：新版本加了迁移之后，`kubectl rollout undo` 回到的旧镜像不认识库里那条更新的迁移。
+/// sqlx 默认对此报 VersionMissing，旧版本会崩溃重启，回滚就失效了。所以这里忽略「已应用但本二进制不认识」的迁移；
+/// 本二进制认识但未应用的照常应用，已应用迁移的校验和不符照常报错。
+/// 这依赖迁移只做扩展（见 README「迁移规则」，CI 检查）：新迁移不破坏旧代码读写的结构。
+async fn migrate(db: &sqlx::PgPool) -> Result<(), sqlx::migrate::MigrateError> {
+    let mut migrator = sqlx::migrate!("../migrations");
+    migrator.set_ignore_missing(true);
+    migrator.run(db).await
+}
+
 /// 随机令牌本身就是 32 字节的 URL 安全 Base64；盲索引密钥要标准 Base64，这里转一下。
 fn base64_of(token: String) -> String {
     use apollo::crypto::reencode_standard;
@@ -212,5 +221,72 @@ mod tests {
         assert!(config.hephaestus.is_some() && config.hermes.is_some());
         let worker: super::WorkerConfig = toml::from_str(text).expect("the worker reads the same file");
         assert_eq!(worker.worker.mpirun_args, ["--allow-run-as-root"]);
+    }
+
+    /// 回滚演练：旧二进制面对多了一条「未来」迁移的库，照常启动；校验和被改则拒绝启动。
+    /// 在独立的临时库里跑，不污染其他测试共用的库。需要 `JUS_TEST_DATABASE_URL`；没有就跳过。
+    #[tokio::test]
+    async fn startup_migration_survives_rollback() {
+        use sqlx::Connection;
+        use sqlx::migrate::MigrateError;
+        use sqlx::postgres::{PgConnectOptions, PgConnection};
+        use std::str::FromStr;
+
+        let Ok(url) = std::env::var("JUS_TEST_DATABASE_URL") else {
+            return;
+        };
+        let admin = sqlx::PgPool::connect(&url).await.unwrap();
+        let reset = "DROP DATABASE IF EXISTS jus_rollback_test WITH (FORCE)";
+        sqlx::query(reset).execute(&admin).await.unwrap();
+        sqlx::query("CREATE DATABASE jus_rollback_test")
+            .execute(&admin)
+            .await
+            .unwrap();
+        let options = PgConnectOptions::from_str(&url).unwrap().database("jus_rollback_test");
+        let db = sqlx::PgPool::connect_with(options.clone()).await.unwrap();
+
+        // 库停在第一条迁移，另有一条本二进制不认识的未来迁移（新版本写入后又回滚）。
+        let embedded = sqlx::migrate!("../migrations");
+        let versions: Vec<i64> = embedded.iter().map(|m| m.version).collect();
+        embedded.run_to(versions[0], &db).await.unwrap();
+        sqlx::query(
+            "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+             VALUES (99991231000001, 'future', true, '\\x00', 0)",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+
+        // sqlx 默认行为正是要修的问题。它报错时不释放会话级迁移锁，所以用一条单独的连接，用完关掉。
+        let mut conn = PgConnection::connect_with(&options).await.unwrap();
+        let plain = sqlx::migrate!("../migrations").run(&mut conn).await;
+        conn.close().await.unwrap();
+        assert!(
+            matches!(plain, Err(MigrateError::VersionMissing(99991231000001))),
+            "{plain:?}"
+        );
+        // 启动路径：忽略未来迁移，补上较旧的未应用迁移；重复启动也无事。
+        super::migrate(&db).await.unwrap();
+        super::migrate(&db).await.unwrap();
+        let applied: Vec<i64> = sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&db)
+            .await
+            .unwrap();
+        assert_eq!(applied, [versions, vec![99991231000001]].concat());
+
+        // 已应用迁移被改过（校验和不符）仍然拒绝启动。
+        sqlx::query("UPDATE _sqlx_migrations SET checksum = '\\x00' WHERE version = $1")
+            .bind(applied[0])
+            .execute(&db)
+            .await
+            .unwrap();
+        let tampered = super::migrate(&db).await;
+        assert!(
+            matches!(tampered, Err(MigrateError::VersionMismatch(v)) if v == applied[0]),
+            "{tampered:?}"
+        );
+
+        db.close().await;
+        sqlx::query(reset).execute(&admin).await.unwrap();
     }
 }

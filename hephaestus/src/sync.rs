@@ -12,7 +12,7 @@ use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, patch, post};
 use hephaestus_core::entry::{self, FIELDS, Facts};
-use hephaestus_core::sheet::{self, Existing, MAX_COLS, MAX_ROWS, Mapping, Plan};
+use hephaestus_core::sheet::{self, Existing, MAX_COLS, MAX_ROWS, Mapping};
 use hephaestus_core::{Day, Error, parse_id, text};
 use hermes::http::{AppError, activity};
 use jus_contracts::internal::SheetsReply;
@@ -433,30 +433,25 @@ async fn existing(conn: &mut PgConnection, owner: AccountId, s: &Sheet) -> HResu
     Ok((out, rows.into_iter().map(|r| (r.id, r)).collect()))
 }
 
-async fn compute(
-    h: &Hephaestus,
-    ctx: &Ctx,
-    conn: &mut PgConnection,
-    s: &Sheet,
-    today: Day,
-) -> HResult<(Plan, HashMap<i64, Row>)> {
-    let rows = read_rows(h, ctx, &s.spreadsheet, &s.tab).await?;
-    let (parsed, problems) = sheet::parse(&rows, &s.mapping.0, today);
-    let (existing, by_id) = existing(conn, ctx.owner, s).await?;
-    Ok((sheet::plan(parsed, problems, &existing), by_id))
-}
-
 async fn preview(
     State(h): State<Arc<Hephaestus>>,
     ctx: Ctx,
     Path(id): Path<String>,
     Params(q): Params<TodayReq>,
-) -> HResult<Out<Plan>> {
+) -> HResult<Out<Value>> {
     let id = parse_id(&id)?;
     let today = q.day()?;
     let mut conn = h.db.acquire().await?;
     let s = sheet(&mut conn, ctx.owner, id).await?;
-    Ok(Out(compute(&h, &ctx, &mut conn, &s, today).await?.0))
+    let rows = read_rows(&h, &ctx, &s.spreadsheet, &s.tab).await?;
+    let (parsed, problems) = sheet::parse(&rows, &s.mapping.0, today);
+    let (existing, _) = existing(&mut conn, ctx.owner, &s).await?;
+    let plan = sheet::plan(parsed, problems, &existing);
+    // 保存的金额列不合先估后核的规则：一并给出改好的映射，所有者一键改用后再预览
+    let advice = s.mapping.0.advise(&rows);
+    let mut out = serde_json::to_value(&plan).map_err(HError::unavailable)?;
+    out["advice"] = json!(advice);
+    Ok(Out(out))
 }
 
 #[derive(Deserialize, Default)]
@@ -537,6 +532,8 @@ async fn apply(
                 overrides.entry(d.field.clone()).or_insert_with(|| d.before.clone());
             }
         }
+        // 与表格现在写的一样的修改已不是修改（例如改对映射后，表格读出的工资正好是当初手工改成的数）
+        overrides.retain(|f, v| entry::field(&u.facts, f) != *v);
         sqlx::query(
             "UPDATE hephaestus.entry SET sheet_id = $3, row_key = $4, missing = FALSE WHERE owner_id = $1 AND id = $2",
         )

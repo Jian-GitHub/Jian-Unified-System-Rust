@@ -156,6 +156,24 @@ impl Mapping {
         self.columns.get(target).map_or(&[], Vec::as_slice)
     }
 
+    /// 先估后核的表，保存的金额列却不是这个规则（例如早先把核对后的报销也算进了工资）：给出改好的映射。
+    /// 只动金额列（工资、报销及其后备列），其它照旧；没有要改的返回 `None`。
+    pub fn advise(&self, rows: &[Vec<String>]) -> Option<Self> {
+        let g = Self::guess(rows);
+        if g.fallback.is_empty() {
+            return None;
+        }
+        let mut m = self.clone();
+        for t in ["pay", "expense"] {
+            match g.columns.get(t) {
+                Some(c) => m.columns.insert(t.into(), c.clone()),
+                None => m.columns.remove(t),
+            };
+        }
+        m.fallback = g.fallback;
+        (m != *self).then_some(m)
+    }
+
     /// 按表头名字猜一份映射，给所有者确认。只是起点：表头常常名不副实，界面上同时给出样例值。
     pub fn guess(rows: &[Vec<String>]) -> Self {
         let mut m = Self::default();
@@ -791,6 +809,27 @@ mod tests {
     fn install_mapping() -> Mapping {
         // 先估后核：Cost 是自己先填的费用，领导核对后填 Net Wage（报销）与 Payment Status（工资）；猜测已认得这种表
         Mapping::guess(&install_sheet()).checked().unwrap()
+    }
+
+    #[test]
+    fn advises_when_saved_money_columns_break_estimate_then_confirm() {
+        let sheet = install_sheet();
+        let good = install_mapping();
+        assert_eq!(good.advise(&sheet), None);
+        // 早先保存的映射：工资把 Net Wage（核对后的报销）也加了进去，报销用的是自己估的 Cost
+        let mut old = good.clone();
+        old.columns.insert("pay".into(), vec![7, 8]);
+        old.columns.insert("expense".into(), vec![6]);
+        old.fallback.clear();
+        old.job_label = "kept".into();
+        let fixed = old.advise(&sheet).unwrap();
+        assert_eq!(fixed.cols("pay"), [8]);
+        assert_eq!(fixed.cols("expense"), [7]);
+        assert_eq!(fixed.fallback.get("expense"), Some(&vec![6]));
+        assert_eq!(fixed.job_label, "kept");
+        // 不是先估后核的表：不给建议
+        let plain = rows(&[&["Date", "Customer", "Pay"], &["1/8/2026", "A", "30"]]);
+        assert_eq!(Mapping::guess(&plain).advise(&plain), None);
     }
 
     #[test]

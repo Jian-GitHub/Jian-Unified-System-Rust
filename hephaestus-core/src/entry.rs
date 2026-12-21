@@ -217,6 +217,8 @@ pub struct Rule {
     pub included: i64,
     /// 不足按这么多算。
     pub min: i64,
+    /// 最多按这么多算（0 = 不封顶）。例如其它现场工作“最少 1 小时、最多 2 小时”。
+    pub max: i64,
     /// 这条规则的来历（“对方确认”“按几个月的实付观察”），只给人看。
     pub note: String,
 }
@@ -236,8 +238,11 @@ impl RateCard {
             if r.flat.is_none() && r.hourly.is_none() {
                 return Err(Error::invalid("each rule needs a flat or hourly amount"));
             }
-            if !(0..=24 * 60).contains(&r.included) || !(0..=24 * 60).contains(&r.min) {
+            if [r.included, r.min, r.max].iter().any(|m| !(0..=24 * 60).contains(m)) {
                 return Err(Error::invalid("rule minutes must be 0..24 hours"));
+            }
+            if r.max > 0 && r.max < r.min {
+                return Err(Error::invalid("a rule's maximum hours must not be below its minimum"));
             }
             if r.jobs.len() > 50 {
                 return Err(Error::invalid("a rule matches at most 50 job types"));
@@ -259,7 +264,8 @@ impl RateCard {
         Ok(self)
     }
 
-    /// 匹配类型且已生效的规则里取生效日最晚的一条（并列取靠前的），算出每人的报酬。
+    /// 匹配类型且已生效的规则里取生效日最晚的一条；同一天生效时，点名了类型的规则优先于“任何类型”的兜底规则，
+    /// 再并列取靠前的。算出每人的报酬（多人一起做时平分）。
     pub fn estimate(&self, f: &Facts) -> Option<i64> {
         let job = fold(&f.job);
         let mut best: Option<&Rule> = None;
@@ -268,12 +274,14 @@ impl RateCard {
             if !matches || r.since.is_some_and(|s| s > f.date) {
                 continue;
             }
-            if best.is_none_or(|b| r.since > b.since) {
+            let rank = |x: &Rule| (x.since, !x.jobs.is_empty());
+            if best.is_none_or(|b| rank(r) > rank(b)) {
                 best = Some(r);
             }
         }
         let r = best?;
         let minutes = f.minutes.max(r.min);
+        let minutes = if r.max > 0 { minutes.min(r.max) } else { minutes };
         let extra = (minutes - r.included).max(0);
         // 分 × 分钟 ÷ 60，四舍五入；i128 防止大额乘法溢出
         let hourly = r.hourly.map_or(0, |h| ((h as i128 * extra as i128 + 30) / 60) as i64);
@@ -456,6 +464,42 @@ pub(crate) mod tests {
         let mut f = facts("2026-10-01", "big install", 0);
         f.team = 3;
         assert_eq!(c.estimate(&f), Some(3_333));
+        // 兜底规则写在前面也不抢点名的规则；其它现场工作最少 1 小时、最多 2 小时
+        let c2 = RateCard {
+            rules: vec![
+                Rule {
+                    hourly: Some(3_000),
+                    min: 60,
+                    max: 120,
+                    ..Rule::default()
+                },
+                Rule {
+                    jobs: vec!["pos installation".into()],
+                    flat: Some(16_000),
+                    hourly: Some(3_000),
+                    included: 300,
+                    ..Rule::default()
+                },
+            ],
+        }
+        .checked()
+        .unwrap();
+        assert_eq!(c2.estimate(&facts("2026-11-02", "POS Installation", 120)), Some(16_000));
+        assert_eq!(c2.estimate(&facts("2026-11-02", "pos installation", 390)), Some(20_500));
+        assert_eq!(c2.estimate(&facts("2026-11-02", "printer repair", 30)), Some(3_000));
+        assert_eq!(c2.estimate(&facts("2026-11-02", "printer repair", 240)), Some(6_000));
+        assert!(
+            RateCard {
+                rules: vec![Rule {
+                    hourly: Some(1),
+                    min: 120,
+                    max: 60,
+                    ..Rule::default()
+                }]
+            }
+            .checked()
+            .is_err()
+        );
         // 只有时薪、没有时长、也没有下限：估不出
         let hourly_only = RateCard {
             rules: vec![Rule {

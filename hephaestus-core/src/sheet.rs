@@ -13,6 +13,7 @@
 //!   核对前用自己填的 Cost；工资核对前空着，按费率卡估算。
 //! - 没写日期的行（例如公司内部活）：归到它所在的块（空行或小计行隔开的一段）里最近一行的日期，
 //!   预览里标出“日期是推断的”。
+//! - 小计是准数（核对后的实际税前工资）：与各行报酬之和不同时，差额记成一条“小计差额”。
 //! - 同一个工作表按不同条件连两次（例如奖励表的“演示”和“签单”两组列），各成一张来源表。
 
 use std::collections::{BTreeMap, HashMap};
@@ -181,6 +182,17 @@ impl Mapping {
                     continue;
                 }
                 cols.push(i);
+            }
+        }
+        // 先估后核：同时有自己填的 Cost 与核对后的 Net Wage 时，Net Wage 是核对后的报销，Cost 只在它空着时用
+        if let Some(header) = rows.get(best).filter(|_| hits > 0) {
+            let find = |w: &str| header.iter().position(|c| fold(c).contains(w));
+            if let (Some(cost), Some(net)) = (find("cost"), find("net wage")) {
+                m.columns.insert("expense".into(), vec![net]);
+                m.fallback.insert("expense".into(), vec![cost]);
+                if let Some(pay) = m.columns.get_mut("pay") {
+                    pay.retain(|c| *c != net);
+                }
             }
         }
         // 表头里没有日期：找样例里大多数格子都像日期的那一列（个人页常常只给部分列写表头）
@@ -431,7 +443,101 @@ pub fn parse(rows: &[Vec<String>], m: &Mapping, today: Day) -> (Vec<Parsed>, Vec
             Err(e) => problems.push(fail(e.message)),
         }
     }
+    if !undated && m.filters.is_empty() {
+        subtotals(rows, m, &separator, &mut out, &mut problems);
+    }
     (out, problems)
+}
+
+/// 条目标题：小计比各行之和多出来的部分。
+pub const SUBTOTAL_TITLE: &str = "小计差额";
+
+/// 小计是准数（领导核对后的实际税前工资）。只有金额、没有日期标题类型的行叫金额行；金额为 0 的是空占位，不算。
+/// 报酬列有金额、且上一个金额行之后有工作的金额行是小计，管的就是这些行；它与这些行报酬之和不同时，
+/// 差额记成一条“小计差额”（日期取这些行里最晚的一天）。小计少于各行之和记不成条目，报为问题请所有者核对。
+/// 紧跟在小计后面的金额行是合计（工资 + 报销），只给人看，忽略。多人共用的表（有条件）不看小计。
+fn subtotals(
+    rows: &[Vec<String>],
+    m: &Mapping,
+    separator: &dyn Fn(usize) -> bool,
+    out: &mut Vec<Parsed>,
+    problems: &mut Vec<Problem>,
+) {
+    let amount = |cells: &Vec<String>, cols: &[usize]| -> Option<i64> {
+        let mut total = None;
+        for c in cols {
+            if let Ok(Some(v)) = parse_amount(cells.get(*c).map_or("", |s| s.trim())) {
+                total = Some(total.unwrap_or(0) + v);
+            }
+        }
+        total.filter(|v| *v != 0)
+    };
+    let money_cols: Vec<usize> = ["pay", "expense"]
+        .iter()
+        .flat_map(|t| m.cols(t).iter().chain(m.fallback.get(*t).into_iter().flatten()))
+        .copied()
+        .collect();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut extra = Vec::new();
+    let mut start = m.header_row; // 上一个金额行之后的第一行（0 起）
+    for (i, cells) in rows.iter().enumerate().skip(m.header_row) {
+        if !separator(i) || amount(cells, &money_cols).is_none() {
+            continue;
+        }
+        let first = start;
+        let block: Vec<&Parsed> = out.iter().filter(|p| p.row > first && p.row <= i).collect();
+        start = i + 1;
+        let (Some(total), Some(last)) = (amount(cells, m.cols("pay")), block.iter().map(|p| p.facts.date).max()) else {
+            continue;
+        };
+        let sum: i64 = block.iter().filter_map(|p| p.facts.pay).sum();
+        if total == sum {
+            continue;
+        }
+        // 块里有读不懂的行：差额多半就是那几行，先让所有者改好，免得改好后算两遍
+        if problems.iter().any(|p| p.row > first && p.row <= i) {
+            problems.push(Problem {
+                row: i + 1,
+                label: SUBTOTAL_TITLE.into(),
+                message: format!(
+                    "subtotal {} differs from the rows above ({}); fix the rows that could not be read first",
+                    cents(total),
+                    cents(sum)
+                ),
+            });
+            continue;
+        }
+        if total < sum {
+            problems.push(Problem {
+                row: i + 1,
+                label: SUBTOTAL_TITLE.into(),
+                message: format!(
+                    "subtotal {} is less than the rows above ({}); check the rows",
+                    cents(total),
+                    cents(sum)
+                ),
+            });
+            continue;
+        }
+        let stem = format!("{last}|{}|", fold(SUBTOTAL_TITLE));
+        let n = seen.entry(stem.clone()).or_insert(0);
+        *n += 1;
+        extra.push(Parsed {
+            row: i + 1,
+            key: format!("{stem}|{n}"),
+            facts: Facts {
+                title: SUBTOTAL_TITLE.into(),
+                pay: Some(total - sum),
+                ..Facts::new(last)
+            },
+            date_guessed: false,
+        });
+    }
+    out.extend(extra);
+}
+
+fn cents(v: i64) -> String {
+    format!("{}.{:02}", v / 100, v % 100)
 }
 
 /// 行键去掉序号的部分。迁移 SQL 用同样的规则给 v1 的记录算键（见 migrations/hephaestus）。
@@ -683,12 +789,8 @@ mod tests {
     }
 
     fn install_mapping() -> Mapping {
-        let mut m = Mapping::guess(&install_sheet());
-        // 先估后核：Cost 是自己先填的费用，领导核对后填 Net Wage（报销）与 Payment Status（工资）
-        m.columns.insert("pay".into(), vec![8]);
-        m.columns.insert("expense".into(), vec![7]);
-        m.fallback.insert("expense".into(), vec![6]);
-        m.checked().unwrap()
+        // 先估后核：Cost 是自己先填的费用，领导核对后填 Net Wage（报销）与 Payment Status（工资）；猜测已认得这种表
+        Mapping::guess(&install_sheet()).checked().unwrap()
     }
 
     #[test]
@@ -702,6 +804,9 @@ mod tests {
         assert_eq!(m.columns["detail"], vec![3]);
         assert_eq!(m.columns["duration"], vec![4]);
         assert_eq!(m.columns["expense_note"], vec![5]);
+        assert_eq!(m.columns["pay"], vec![8]);
+        assert_eq!(m.columns["expense"], vec![7]);
+        assert_eq!(m.fallback["expense"], vec![6]);
     }
 
     #[test]
@@ -762,6 +867,32 @@ mod tests {
     }
 
     #[test]
+    fn subtotal_is_the_real_pay() {
+        let m = install_mapping();
+        let row = |s: &Vec<Vec<String>>| s.iter().position(|r| r.get(8).is_some_and(|c| c == "$110.00")).unwrap();
+        // 小计与各行相符：不多不少
+        let (parsed, problems) = parse(&install_sheet(), &m, today());
+        assert!(parsed.iter().all(|p| p.facts.title != SUBTOTAL_TITLE));
+        assert!(problems.iter().all(|p| p.label != SUBTOTAL_TITLE));
+        // 小计更多：差额记成一条，日期取块里最晚的一天；后面的合计行忽略
+        let mut sheet = install_sheet();
+        let i = row(&sheet);
+        sheet[i][8] = "$125.50".into();
+        sheet.insert(i + 1, rows(&[&["", "", "", "", "", "", "", "", "$154.00"]]).remove(0));
+        let (parsed, _) = parse(&sheet, &m, today());
+        let adj: Vec<_> = parsed.iter().filter(|p| p.facts.title == SUBTOTAL_TITLE).collect();
+        assert_eq!(adj.len(), 1);
+        assert_eq!(adj[0].facts.pay, Some(1_550));
+        assert_eq!(adj[0].facts.date.to_string(), "2026-08-05");
+        assert_eq!(adj[0].key, "2026-08-05|小计差额||1");
+        // 小计更少：报为问题，不记
+        sheet[i][8] = "$100".into();
+        let (parsed, problems) = parse(&sheet, &m, today());
+        assert!(parsed.iter().all(|p| p.facts.title != SUBTOTAL_TITLE));
+        assert!(problems.iter().any(|p| p.label == SUBTOTAL_TITLE && p.row == i + 1));
+    }
+
+    #[test]
     fn multi_column_targets_join_and_sum() {
         // 扫街表的形状：第一行是说明，停车费与油费相加，时间段与店数连成明细
         let sheet = rows(&[
@@ -817,9 +948,20 @@ mod tests {
         ] {
             m.columns.insert(k.into(), v);
         }
-        let (parsed, problems) = parse(&sheet, &m.checked().unwrap(), today());
+        let m = m.checked().unwrap();
+        let (parsed, problems) = parse(&sheet, &m, today());
         assert!(problems.is_empty());
         assert_eq!(parsed.len(), 2);
+        // 0 是空占位，不是小计；后面的小计管它前面所有行
+        let mut more = sheet.clone();
+        more.insert(
+            3,
+            rows(&[&["", "", "", "", "", "", "", "", "8", "47.90", "11.9"]]).remove(0),
+        );
+        more.insert(4, rows(&[&["", "", "", "", "", "", "", "", "", "", "67.70"]]).remove(0));
+        let (p2, problems) = parse(&more, &m, today());
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(p2.len(), 2);
         let f = &parsed[0].facts;
         assert_eq!(f.detail, "3:00 PM-5:00 PM · 13 Stores · 14 km");
         assert_eq!((f.minutes, f.pay, f.expense), (120, Some(4_790), Some(1_990)));

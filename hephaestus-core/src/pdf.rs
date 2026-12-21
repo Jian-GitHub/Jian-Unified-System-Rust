@@ -1,4 +1,4 @@
-//! 发票 PDF：A4，PDF 自带的 Helvetica（不嵌入字体），逐点复刻所有者一直在用的发票版式。
+//! 发票 PDF：A4，PDF 自带的 Helvetica（不嵌入字体），逐点复刻所有者给的样张（青绿细节的版式）。
 //!
 //! 不用任何 PDF 库：一张发票只有文字和细线，手写的 PDF 不到 4 KB，字节完全由快照决定
 //! （创建时间取开票日，文件 ID 取内容哈希），同一张发票任何时候重新生成都一模一样。
@@ -7,18 +7,22 @@
 use sha2::{Digest, Sha256};
 
 use crate::grouped_money;
-use crate::invoice::{Doc, Kind};
+use crate::invoice::Doc;
 
 const PAGE_W: f64 = 595.2756;
 const PAGE_H: f64 = 841.8898;
 const LEFT: f64 = 68.0;
 const RIGHT: f64 = PAGE_W - 68.0;
-/// 正文最低的基线；再往下是页脚。
-const BOTTOM: f64 = 120.0;
+/// 正文最低处；再往下是页脚（细线 45，文字 27）。
+const BOTTOM: f64 = 70.0;
+/// 第二栏（BILL TO）的左边。
+const COL2: f64 = 338.0;
 
-const INK: &str = ".086275 .094118 .109804";
-const MUTED: &str = ".290196 .317647 .356863";
-const RULE: &str = ".831373 .847059 .866667";
+const INK: &str = ".094118 .133333 .172549";
+const MUTED: &str = ".4 .443137 .490196";
+/// 青绿色：抬头下的粗线、FROM / BILL TO / 条款的小标题、合计下的线。
+const ACCENT: &str = ".101961 .466667 .45098";
+const RULE: &str = ".835294 .858824 .878431";
 const VOID_RED: &str = ".701961 .101961 .101961";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -166,152 +170,138 @@ impl Page {
     }
 
     fn rule(&mut self, y: f64, weight: f64) {
+        self.line(LEFT, RIGHT, y, weight, RULE);
+    }
+
+    fn line(&mut self, from: f64, to: f64, y: f64, weight: f64, color: &str) {
         self.ops
-            .extend(format!("{RULE} RG\n{weight} w\nn {LEFT} {y} m {RIGHT} {y} l S\n").as_bytes());
+            .extend(format!("{color} RG\n{weight} w\nn {from} {y} m {to} {y} l S\n").as_bytes());
     }
 }
 
+/// 名字太长时逐级缩小字号（最小 9.5），还放不下才折行。
+fn fit(s: &str, size: f64, max: f64) -> (f64, Vec<String>) {
+    let mut size = size;
+    while size > 9.5 && width(s, Font::Bold, size) > max {
+        size -= 0.5;
+    }
+    (size, wrap(s, Font::Bold, size, max))
+}
+
 /// 渲染一张发票。`void` 时在编号下方印上 VOID。
+///
+/// 版式照所有者给的样张（reportlab 生成）逐点复刻：抬头 INVOICE + 编号、青绿粗线；三列日期；FROM / BILL TO；
+/// 明细每行上下细线、金额加粗右对齐；大号合计下一段青绿线；条款；页脚。
 pub fn render(doc: &Doc, void: bool) -> Vec<u8> {
     let mut pages: Vec<Page> = vec![Page::default()];
     let p = pages.last_mut().expect("one page");
 
     // 抬头：左边 INVOICE，右边编号
-    p.text(LEFT, 743.0, "INVOICE", Font::Bold, 38.0, INK);
-    p.right(765.0, "INVOICE NUMBER", Font::Bold, 9.0, MUTED);
-    p.right(744.0, &doc.number, Font::Bold, 15.0, INK);
+    p.text(LEFT, 750.0, "INVOICE", Font::Bold, 30.0, INK);
+    p.right(772.0, "INVOICE NUMBER", Font::Bold, 7.5, MUTED);
+    p.right(750.0, &doc.number, Font::Bold, 11.5, INK);
     if void {
-        p.right(724.0, "VOID", Font::Bold, 15.0, VOID_RED);
+        p.right(733.0, "VOID", Font::Bold, 11.5, VOID_RED);
     }
-    p.rule(718.0, 0.65);
+    p.line(LEFT, RIGHT, 718.0, 1.4, ACCENT);
 
     // 三列日期
     for (x, label, value) in [
         (LEFT, "ISSUE DATE", doc.issue_date.long()),
-        (220.0, "DUE DATE", doc.due_date.long()),
-        (365.0, "SERVICE PERIOD", doc.period_from.span(doc.period_to)),
+        (226.0, "DUE DATE", doc.due_date.long()),
+        (384.0, "SERVICE PERIOD", doc.period_from.span(doc.period_to)),
     ] {
-        p.text(x, 681.0, label, Font::Bold, 9.0, MUTED);
-        p.text(x, 660.0, &value, Font::Regular, 12.0, INK);
+        p.text(x, 681.0, label, Font::Bold, 7.2, MUTED);
+        p.text(x, 659.0, &value, Font::Regular, 10.5, INK);
     }
 
-    // FROM / BILL TO：两栏各自往下排，表头放在较低的那一栏下方
-    let mut lowest: f64 = 580.0;
-    for (x, label, party) in [(LEFT, "FROM", &doc.from), (320.0, "BILL TO", &doc.bill_to)] {
-        p.text(x, 604.0, label, Font::Bold, 9.0, MUTED);
-        let mut y = 580.0;
-        for line in wrap(&party.name, Font::Bold, 12.0, 200.0) {
-            p.text(x, y, &line, Font::Bold, 12.0, INK);
-            lowest = lowest.min(y);
-            y -= 15.0;
+    // FROM / BILL TO：两栏各自往下排，明细表放在较低的那一栏下方
+    let mut lowest: f64 = 568.0;
+    for (x, label, party, max) in [
+        (LEFT, "FROM", &doc.from, COL2 - LEFT - 20.0),
+        (COL2, "BILL TO", &doc.bill_to, RIGHT - COL2),
+    ] {
+        p.text(x, 592.0, label, Font::Bold, 7.5, ACCENT);
+        let mut y = 568.0;
+        let (size, names) = fit(&party.name, 11.5, max);
+        for (i, line) in names.iter().enumerate() {
+            if i > 0 {
+                y -= size + 3.0;
+            }
+            p.text(x, y, line, Font::Bold, size, INK);
         }
-        y -= 1.0; // 名字之后第一行地址比名字低 16 点
+        lowest = lowest.min(y);
+        y -= 22.0; // 名字到第一行地址
         for line in party.address.lines().filter(|l| !l.trim().is_empty()) {
-            for part in wrap(line.trim(), Font::Regular, 11.0, 200.0) {
-                p.text(x, y, &part, Font::Regular, 11.0, INK);
+            for part in wrap(line.trim(), Font::Regular, 9.5, max) {
+                p.text(x, y, &part, Font::Regular, 9.5, MUTED);
                 lowest = lowest.min(y);
-                y -= 16.0;
+                y -= 18.0;
             }
         }
     }
 
-    // 明细表头
-    let table_head = |p: &mut Page, y: f64| {
-        p.text(LEFT, y, "DESCRIPTION", Font::Bold, 9.0, MUTED);
-        p.right(y, "AMOUNT", Font::Bold, 9.0, MUTED);
-        p.rule(y - 14.0, 0.65);
+    // 明细：表头上下各一条细线；每行文字在上一条线下 29 点，下一条线在最后一行文字下 23 点
+    let table_head = |p: &mut Page, top: f64| -> f64 {
+        p.rule(top, 0.7);
+        p.text(LEFT, top - 22.0, "DESCRIPTION", Font::Bold, 7.5, MUTED);
+        p.right(top - 22.0, "AMOUNT", Font::Bold, 7.5, MUTED);
+        p.rule(top - 38.0, 0.7);
+        top - 38.0
     };
-    let mut head = (lowest - 51.0).min(465.0);
-    table_head(p, head);
-    let mut y = head - 39.0;
-
-    // 分组：一行服务 + 紧跟着的同一工作线的报销是一组；其它行各成一组
-    let mut groups: Vec<Vec<&crate::invoice::Line>> = Vec::new();
-    for l in &doc.lines {
-        let joins = l.kind == Kind::Expense
-            && groups
-                .last()
-                .and_then(|g| g.last())
-                .is_some_and(|prev| prev.kind == Kind::Service && prev.stream == l.stream);
-        if joins {
-            groups.last_mut().expect("checked").push(l);
-        } else {
-            groups.push(vec![l]);
-        }
-    }
-    let amount_width = 110.0;
-    for (gi, group) in groups.iter().enumerate() {
-        // 这一组需要的高度；放不下就换页，在新页上重复表头
-        let rows: Vec<(Vec<String>, &crate::invoice::Line, f64)> = group
-            .iter()
-            .map(|l| {
-                let size = if l.kind == Kind::Expense { 10.5 } else { 11.0 };
-                (
-                    wrap(&l.label, Font::Regular, size, RIGHT - LEFT - amount_width),
-                    *l,
-                    size,
-                )
-            })
-            .collect();
-        let need: f64 =
-            rows.iter().map(|(t, _, _)| (t.len() as f64 - 1.0) * 13.2).sum::<f64>() + 32.0 * (rows.len() as f64 - 1.0);
-        // 组与组之间一条细线；换页时不画（页底不留孤零零的线）
-        let gap = if gi == 0 { 0.0 } else { 40.0 };
-        if y - gap - need < BOTTOM {
+    let mut rule = table_head(p, (lowest - 53.0).min(439.0));
+    const SIZE: f64 = 10.2;
+    const LEADING: f64 = 13.0;
+    let amount_width = 120.0;
+    for line in &doc.lines {
+        let text = wrap(&line.label, Font::Regular, SIZE, RIGHT - LEFT - amount_width);
+        let height = 29.0 + (text.len() as f64 - 1.0) * LEADING + 23.0;
+        if rule - height < BOTTOM {
             pages.push(Page::default());
-            head = 765.0;
-            table_head(pages.last_mut().expect("new page"), head);
-            y = head - 39.0;
-        } else if gi > 0 {
-            pages.last_mut().expect("page").rule(y - 20.0, 0.45);
-            y -= 40.0;
+            rule = table_head(pages.last_mut().expect("new page"), 790.0);
         }
         let p = pages.last_mut().expect("page");
-        for (ri, (text, line, size)) in rows.iter().enumerate() {
-            if ri > 0 {
-                y -= 32.0;
-            }
-            let color = if line.kind == Kind::Expense { MUTED } else { INK };
-            p.right(
-                y,
-                &format!("{} {}", doc.currency, grouped_money(line.amount)),
-                Font::Regular,
-                *size,
-                color,
-            );
-            for (i, t) in text.iter().enumerate() {
-                p.text(LEFT, y - i as f64 * 13.2, t, Font::Regular, *size, color);
-            }
-            y -= (text.len() as f64 - 1.0) * 13.2;
+        let y = rule - 29.0;
+        let amount = format!("{} {}", doc.currency, grouped_money(line.amount));
+        p.right(y, &amount, Font::Bold, SIZE, INK);
+        for (i, t) in text.iter().enumerate() {
+            p.text(LEFT, y - i as f64 * LEADING, t, Font::Regular, SIZE, INK);
         }
+        rule -= height;
+        p.rule(rule, 0.7);
     }
 
-    // 合计与条款：需要约 150 点
-    if y - 25.0 - 150.0 < BOTTOM - 60.0 {
+    // 合计与条款：样张里条款在合计下面（最后一条线往下约 180 点）；放不下时条款挪到合计左边，同一高度起排，
+    // 只需约 100 点；再放不下才换页。
+    let below = rule - 180.0 >= BOTTOM - 10.0;
+    if !below && rule - 100.0 < BOTTOM {
         pages.push(Page::default());
-        y = 790.0;
+        rule = 790.0;
     }
+    let below = below || rule > 700.0;
     let p = pages.last_mut().expect("page");
-    let rule_y = y - 25.0;
-    p.rule(rule_y, 0.65);
-    p.right(rule_y - 24.0, "INVOICE TOTAL", Font::Bold, 9.0, MUTED);
+    p.right(rule - 38.0, "INVOICE TOTAL", Font::Bold, 8.0, MUTED);
     let total = format!("{} {}", doc.currency, grouped_money(doc.total));
-    p.right(rule_y - 59.0, &total, Font::Bold, 28.0, INK);
-    let terms_y = (rule_y - 128.0).min(169.0);
-    p.text(LEFT, terms_y, "TERMS & CONDITIONS", Font::Bold, 9.0, MUTED);
-    p.text(LEFT, terms_y - 23.0, &doc.terms, Font::Regular, 11.0, INK);
+    p.right(rule - 75.0, &total, Font::Bold, 21.0, INK);
+    p.line(RIGHT - 182.0, RIGHT, rule - 92.0, 1.2, ACCENT);
+    let terms = if below { rule - 145.0 } else { rule - 38.0 };
+    p.text(LEFT, terms, "TERMS & CONDITIONS", Font::Bold, 7.5, ACCENT);
+    p.line(LEFT, 273.0, terms - 13.0, 0.7, RULE);
+    for (i, t) in wrap(&doc.terms, Font::Regular, 9.5, 273.0 - LEFT).iter().enumerate() {
+        p.text(LEFT, terms - 34.0 - i as f64 * 13.0, t, Font::Regular, 9.5, INK);
+    }
 
     // 页脚：每页都有
     let count = pages.len();
     for (i, p) in pages.iter_mut().enumerate() {
-        p.rule(86.0, 0.65);
-        p.text(LEFT, 66.0, &doc.from.name, Font::Regular, 9.0, MUTED);
+        p.rule(45.0, 0.7);
+        p.text(LEFT, 27.0, &doc.from.name, Font::Regular, 8.5, MUTED);
         let tag = if count > 1 {
             format!("Invoice {} · {}/{}", doc.number, i + 1, count)
         } else {
             format!("Invoice {}", doc.number)
         };
-        p.right(66.0, &tag, Font::Regular, 9.0, MUTED);
+        p.right(27.0, &tag, Font::Regular, 8.5, MUTED);
     }
     assemble(doc, &pages)
 }
@@ -393,7 +383,7 @@ fn assemble(doc: &Doc, pages: &[Page]) -> Vec<u8> {
 pub(crate) mod tests {
     use super::*;
     use crate::Day;
-    use crate::invoice::{Line, Party};
+    use crate::invoice::{Kind, Line, Party};
 
     pub(crate) fn doc(lines: usize) -> Doc {
         let mut ls = Vec::new();
@@ -441,7 +431,8 @@ pub(crate) mod tests {
         assert!(text.contains("(Example \\(NZ\\) Limited) Tj"));
         assert!(text.contains("(NZD 5,240.06) Tj"));
         assert!(text.contains("(1 Nov - 30 Nov 2026) Tj"));
-        assert!(text.contains("/Count 1 "));
+        assert!(text.contains("/Count 1 "), "四行仍是一页");
+        assert!(String::from_utf8_lossy(&render(&doc(2), false)).contains("/Count 1 "));
         assert!(!text.contains("VOID"));
         assert!(String::from_utf8_lossy(&render(&doc(4), true)).contains("(VOID) Tj"));
     }
@@ -460,11 +451,16 @@ pub(crate) mod tests {
 
     #[test]
     fn widths_and_wrapping_match_helvetica() {
-        // reportlab 在原发票里把 “AMOUNT”（Helvetica-Bold 9）右对齐到 487.7836
-        assert!((RIGHT - width("AMOUNT", Font::Bold, 9.0) - 487.7836).abs() < 0.01);
-        assert!((RIGHT - width("NZD 1,310.00", Font::Regular, 11.0) - 458.8006).abs() < 0.01);
+        // 样张（reportlab）里 “AMOUNT”（Helvetica-Bold 7.5）右对齐到 494.3656，金额（Bold 10.2）到 463.7806
+        assert!((RIGHT - width("AMOUNT", Font::Bold, 7.5) - 494.3656).abs() < 0.01);
+        assert!((RIGHT - width("NZD 1,767.00", Font::Bold, 10.2) - 463.7806).abs() < 0.01);
         let lines = wrap("a b c d e f g h i j k l m n o p", Font::Regular, 11.0, 30.0);
         assert!(lines.len() > 1 && lines.iter().all(|l| width(l, Font::Regular, 11.0) <= 30.0));
+        // 长的付款方名字缩到放得下：样张里 34 个字符的公司名是 11 点
+        let long = "Advanced Example Software Services Ltd";
+        let (size, lines) = fit(long, 11.5, RIGHT - COL2);
+        assert!(size < 11.5 && lines.len() == 1 && width(long, Font::Bold, size) <= RIGHT - COL2);
+        assert_eq!(fit("Sam Example", 11.5, COL2 - LEFT - 20.0).0, 11.5);
         assert_eq!(win_ansi('é'), Some(0xE9));
         assert_eq!(win_ansi('–'), Some(0x96));
         assert_eq!(win_ansi('门'), None);

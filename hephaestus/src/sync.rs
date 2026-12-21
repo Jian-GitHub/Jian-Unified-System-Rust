@@ -463,6 +463,9 @@ async fn preview(
 #[serde(default)]
 struct ApplyReq {
     hash: String,
+    /// 所有者在预览里取消勾选的项：`a:<行键>`（新增）、`u:<条目 id>`（变更）、`g:<条目 id>`（消失）。
+    /// 新增的进回收站（以后同步不再提），变更保留现在的值（记为所有者的修改），消失的改为手工条目。
+    skip: Vec<String>,
 }
 
 /// 应用预览过的计划。表格在预览之后变了（哈希不同）就拒绝，请所有者重新预览。
@@ -489,9 +492,14 @@ async fn apply(
     if plan.hash != r.hash {
         return Err(Error::conflict("the sheet changed since the preview; review it again").into());
     }
+    if r.skip.len() > MAX_ROWS * 2 {
+        return Err(Error::invalid("too many skipped items").into());
+    }
+    let skip: std::collections::HashSet<&str> = r.skip.iter().map(String::as_str).collect();
+    let skipped = |kind: &str, id: &str| skip.contains(format!("{kind}:{id}").as_str());
     let card = rate_card(&mut tx, ctx.owner, s.stream_id).await?;
     for a in &plan.added {
-        insert(
+        let id = insert(
             &mut tx,
             ctx.owner,
             s.stream_id,
@@ -501,6 +509,14 @@ async fn apply(
             &card,
         )
         .await?;
+        if skipped("a", &a.key) {
+            // 进回收站：计划把回收站里的条目当作“不变”，这一行以后不会再被提出来；想要时从回收站恢复
+            sqlx::query("UPDATE hephaestus.entry SET deleted = TRUE WHERE owner_id = $1 AND id = $2")
+                .bind(owner_id(ctx.owner))
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
     }
     for u in &plan.updated {
         let before = by_id
@@ -510,6 +526,16 @@ async fn apply(
         if u.adopt && before.row_key.is_none() {
             // 认领手工条目：表格里空着而手工记过的字段，变成所有者的修改，不丢
             overrides = kept_by_hand(&before.base.0, &u.facts);
+        }
+        let keep = skipped("u", &u.id.to_string());
+        if keep && u.returned && u.diffs.is_empty() {
+            continue; // 不认它回来：仍标着“表格里已不存在”
+        }
+        if keep {
+            // 保留现在的值：表格的新值进 base，旧值记为所有者的修改（已有的修改不动）。条目上会显示“与表格不同”
+            for d in &u.diffs {
+                overrides.entry(d.field.clone()).or_insert_with(|| d.before.clone());
+            }
         }
         sqlx::query(
             "UPDATE hephaestus.entry SET sheet_id = $3, row_key = $4, missing = FALSE WHERE owner_id = $1 AND id = $2",
@@ -524,6 +550,18 @@ async fn apply(
         store(&mut tx, ctx.owner, &row, &u.facts, &overrides, &card).await?;
     }
     for g in &plan.gone {
+        if skipped("g", &g.id.to_string()) {
+            // 留下它：脱离这张表，变成手工条目，以后不再报“消失”
+            sqlx::query(
+                "UPDATE hephaestus.entry SET sheet_id = NULL, row_key = NULL, version = version + 1, updated_at = now()
+                  WHERE owner_id = $1 AND id = $2",
+            )
+            .bind(owner_id(ctx.owner))
+            .bind(g.id)
+            .execute(&mut *tx)
+            .await?;
+            continue;
+        }
         sqlx::query(
             "UPDATE hephaestus.entry SET missing = TRUE, version = version + 1, updated_at = now()
               WHERE owner_id = $1 AND id = $2",
@@ -545,6 +583,15 @@ async fn apply(
         "gone": plan.gone.len(),
         "unchanged": plan.unchanged,
         "problems": plan.problems.len(),
+        "skipped": r.skip.iter().filter(|k| {
+            let (kind, id) = k.split_once(':').unwrap_or(("", ""));
+            match kind {
+                "a" => plan.added.iter().any(|a| a.key == id),
+                "u" => plan.updated.iter().any(|u| u.id.to_string() == id),
+                "g" => plan.gone.iter().any(|g| g.id.to_string() == id),
+                _ => false,
+            }
+        }).count(),
     })))
 }
 

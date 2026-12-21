@@ -247,6 +247,7 @@ async fn ledger_lifecycle() {
         &["Date", "Customer", "Job", "Hours", "Pay", "Parking"],
         &["2/11/2026", "Cafe", "Repair", "2", "", ""],
         &["3/11/2026", "Bar", "Install", "1", "120.50", "5"],
+        &[],
         &["", "Testing", "", "12", "300", ""],
         &["", "", "", "", "420.50", ""],
     ])));
@@ -307,7 +308,7 @@ async fn ledger_lifecycle() {
     assert_eq!(peek.status, StatusCode::OK, "{}", peek.json);
     assert_eq!(peek.json["mapping"]["header_row"], 1);
     assert_eq!(peek.json["mapping"]["columns"]["date"], json!([0]));
-    assert_eq!(peek.json["total_rows"], 5);
+    assert_eq!(peek.json["total_rows"], 6);
 
     let mapping = json!({"header_row": 1, "date_format": "dmy", "hours": true,
         "columns": {"date": [0], "title": [1], "job": [2], "duration": [3], "pay": [4], "expense": [5]}});
@@ -777,6 +778,129 @@ async fn shared_undated_sheet() {
     assert_eq!(got.len(), 2, "{got:?}");
     assert!(got.contains(&("Shop Two", "Demo", "3000", "2026-12-21")), "{got:?}");
     assert!(got.contains(&("Shop Two", "Signed", "7000", "2026-12-21")), "{got:?}");
+}
+
+/// 预览里取消勾选：新增的进回收站且不再被提出，变更保留原值（成为所有者的修改），消失的变成手工条目。
+#[tokio::test]
+async fn preview_items_can_be_skipped() {
+    let Some(mut w) = World::new().await else { return };
+    let rows = Arc::new(std::sync::Mutex::new(grid(&[
+        &["Date", "Customer", "Job", "Hours", "Pay"],
+        &["2/11/2026", "Cafe", "Repair", "2", "60"],
+        &["3/11/2026", "Bar", "Install", "1", "120"],
+        &["4/11/2026", "Deli", "Install", "1", "90"],
+    ])));
+    w.fake_sheets(rows.clone());
+    let s = w
+        .json("POST", "/api/v2/streams", None, json!({"name": "Install"}))
+        .await;
+    let stream = s.json["id"].as_str().unwrap().to_owned();
+    let mapping =
+        json!({"header_row": 1, "columns": {"date": [0], "title": [1], "job": [2], "duration": [3], "pay": [4]}});
+    let sheet = w
+        .json(
+            "POST",
+            "/api/v2/sheets",
+            None,
+            json!({"stream_id": stream, "spreadsheet": "https://sheet.test/d/x", "mapping": mapping}),
+        )
+        .await;
+    let path = format!("/api/v2/sheets/{}", sheet.json["id"].as_str().unwrap());
+    let sync = |skip: Vec<String>| {
+        let (w, path) = (&w, &path);
+        async move {
+            let plan = w.json("POST", &format!("{path}/preview"), None, json!({})).await;
+            let applied = w
+                .json(
+                    "POST",
+                    &format!("{path}/apply"),
+                    None,
+                    json!({"hash": plan.json["hash"], "skip": skip}),
+                )
+                .await;
+            assert_eq!(applied.status, StatusCode::OK, "{}", applied.json);
+            (plan.json, applied.json)
+        }
+    };
+    async fn titles(w: &World, deleted: bool) -> Vec<(String, String)> {
+        let q = if deleted {
+            "/api/v2/entries?deleted=true"
+        } else {
+            "/api/v2/entries"
+        };
+        let list = w.get(q).await;
+        let mut t: Vec<(String, String)> = list.json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                (
+                    e["title"].as_str().unwrap().to_owned(),
+                    e["pay"].as_str().unwrap_or("").to_owned(),
+                )
+            })
+            .collect();
+        t.sort();
+        t
+    }
+
+    // 第一次：不要 Deli
+    let plan = w.json("POST", &format!("{path}/preview"), None, json!({})).await;
+    let deli = plan.json["added"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["facts"]["title"] == "Deli")
+        .unwrap()["key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (_, applied) = sync(vec![format!("a:{deli}")]).await;
+    assert_eq!(
+        (applied["added"].clone(), applied["skipped"].clone()),
+        (json!(3), json!(1))
+    );
+    assert_eq!(
+        titles(&w, false).await,
+        [("Bar".into(), "12000".into()), ("Cafe".into(), "6000".into())]
+    );
+    assert_eq!(titles(&w, true).await, [("Deli".into(), "9000".into())], "进了回收站");
+    let (again, _) = sync(vec![]).await;
+    assert_eq!(
+        (again["added"].as_array().unwrap().len(), again["unchanged"].clone()),
+        (0, json!(3)),
+        "不再提出"
+    );
+
+    // 表里 Cafe 的工资改了、Bar 被删了：都不接受
+    *rows.lock().unwrap() = grid(&[
+        &["Date", "Customer", "Job", "Hours", "Pay"],
+        &["2/11/2026", "Cafe", "Repair", "2", "75"],
+        &["4/11/2026", "Deli", "Install", "1", "90"],
+    ]);
+    let plan = w.json("POST", &format!("{path}/preview"), None, json!({})).await;
+    let cafe = plan.json["updated"][0]["id"].as_str().unwrap().to_owned();
+    let bar = plan.json["gone"][0]["id"].as_str().unwrap().to_owned();
+    let (_, applied) = sync(vec![format!("u:{cafe}"), format!("g:{bar}")]).await;
+    assert_eq!(applied["skipped"], 2, "{applied}");
+    assert_eq!(
+        titles(&w, false).await,
+        [("Bar".into(), "12000".into()), ("Cafe".into(), "6000".into())],
+        "Cafe 保留原值，Bar 留下"
+    );
+    let entry = w.get("/api/v2/entries").await.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["title"] == "Cafe")
+        .unwrap()
+        .clone();
+    assert_eq!(entry["changed"]["pay"], "7500", "条目上看得到表格现在的值：{entry}");
+    let (quiet, _) = sync(vec![]).await;
+    assert!(
+        quiet["updated"].as_array().unwrap().is_empty() && quiet["gone"].as_array().unwrap().is_empty(),
+        "{quiet}"
+    );
 }
 
 /// v1 → v3 的数据迁移：用 v1 允许、v3 不允许的数据（控制字符、超长备注、500 人、没有客户与类型、清空的覆盖、

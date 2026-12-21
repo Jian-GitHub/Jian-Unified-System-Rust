@@ -9,6 +9,10 @@
 //! - 没有类型列的表：`job_label` 给每行一个固定的类型（例如“派传单”）。
 //! - 没有日期列的表（如奖励登记）：不映射日期列。行键不含日期，新行记为第一次同步那天，
 //!   之后同步保留已记下的日期。
+//! - 先估后核的表：`fallback` 给金额一组后备列。例如安装表的报销以领导核对后的 Net Wage 为准，
+//!   核对前用自己填的 Cost；工资核对前空着，按费率卡估算。
+//! - 没写日期的行（例如公司内部活）：归到它所在的块（空行或小计行隔开的一段）里最近一行的日期，
+//!   预览里标出“日期是推断的”。
 //! - 同一个工作表按不同条件连两次（例如奖励表的“演示”和“签单”两组列），各成一张来源表。
 
 use std::collections::{BTreeMap, HashMap};
@@ -51,6 +55,8 @@ pub struct Mapping {
     pub filters: Vec<Filter>,
     /// 没有类型列、或类型格子是空的时候，每行用这个类型。
     pub job_label: String,
+    /// 金额的后备列：`pay` 或 `expense` 的主列全空时，改用这些列（相加）。
+    pub fallback: BTreeMap<String, Vec<usize>>,
 }
 
 /// 行的条件：某一列的值（去掉首尾空白、合并空白、不分大小写）。
@@ -88,6 +94,7 @@ impl Default for Mapping {
             columns: BTreeMap::new(),
             filters: Vec::new(),
             job_label: String::new(),
+            fallback: BTreeMap::new(),
         }
     }
 }
@@ -124,13 +131,20 @@ impl Mapping {
             };
             filters.push(Filter { value, ..f.clone() });
         }
+        for (k, cols) in &self.fallback {
+            if !matches!(k.as_str(), "pay" | "expense") || cols.len() > 6 || cols.iter().any(|c| *c >= MAX_COLS) {
+                return Err(Error::invalid(format!("invalid fallback columns for {k}")));
+            }
+        }
         let job_label = text(&self.job_label, 100, "job type")?;
         if self.cols("title").is_empty() && self.cols("job").is_empty() && job_label.is_empty() {
             return Err(Error::invalid("map a column to the title or the job type"));
         }
         let columns = self.columns.into_iter().filter(|(_, c)| !c.is_empty()).collect();
+        let fallback = self.fallback.into_iter().filter(|(_, c)| !c.is_empty()).collect();
         Ok(Self {
             columns,
+            fallback,
             filters,
             job_label,
             ..self
@@ -253,6 +267,8 @@ pub struct Parsed {
     pub row: usize,
     pub key: String,
     pub facts: Facts,
+    /// 这一行没写日期，日期取自它所在块里的邻行。
+    pub date_guessed: bool,
 }
 
 /// 一行没能导入：缺日期、日期或金额看不懂……所有者据此手工补录。
@@ -271,6 +287,40 @@ pub fn parse(rows: &[Vec<String>], m: &Mapping, today: Day) -> (Vec<Parsed>, Vec
     let mut problems = Vec::new();
     let mut seen: HashMap<String, usize> = HashMap::new();
     let undated = m.cols("date").is_empty();
+    let text_of = |cells: &Vec<String>, t: &str| {
+        m.cols(t)
+            .iter()
+            .any(|c| cells.get(*c).is_some_and(|s| !s.trim().is_empty()))
+    };
+    // 每行看得懂的日期；空行与小计行（没有日期、标题、类型）是块的分界
+    let dates: Vec<Option<Day>> = rows
+        .iter()
+        .map(|cells| {
+            let raw: Vec<&str> = m
+                .cols("date")
+                .iter()
+                .filter_map(|c| cells.get(*c))
+                .map(|s| s.trim())
+                .collect();
+            Day::parse_with(&raw.join(" "), &m.date_format).ok()
+        })
+        .collect();
+    let separator = |i: usize| {
+        let cells = &rows[i];
+        !text_of(cells, "date") && !text_of(cells, "title") && !text_of(cells, "job")
+    };
+    // 没写日期的行：先往下找同一块里第一个有日期的行，没有再往上找
+    let guess_date = |i: usize| -> Option<Day> {
+        let down = (i + 1..rows.len())
+            .take_while(|j| !separator(*j))
+            .find_map(|j| dates[j]);
+        down.or_else(|| {
+            (m.header_row..i)
+                .rev()
+                .take_while(|j| !separator(*j))
+                .find_map(|j| dates[j])
+        })
+    };
     for (i, cells) in rows.iter().enumerate().skip(m.header_row) {
         if !m.filters.iter().all(|f| f.keeps(cells)) {
             continue;
@@ -295,25 +345,34 @@ pub fn parse(rows: &[Vec<String>], m: &Mapping, today: Day) -> (Vec<Parsed>, Vec
         if undated && title.is_empty() && job_cell.is_empty() {
             continue; // 没有日期列的表：标题和类型都空的是空行或合计
         }
-        if date.is_empty() && !undated {
-            if !title.is_empty() {
-                problems.push(Problem {
-                    row: i + 1,
-                    label: title,
-                    message: "no date; not imported".into(),
-                });
+        let guessed = if date.is_empty() && !undated {
+            if title.is_empty() {
+                continue; // 示例、小计、空行
             }
-            continue;
-        }
+            match guess_date(i) {
+                Some(d) => Some(d),
+                None => {
+                    problems.push(Problem {
+                        row: i + 1,
+                        label: title,
+                        message: "no date; not imported".into(),
+                    });
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
         let label = if title.is_empty() { job.clone() } else { title.clone() };
         let fail = |message: String| Problem {
             row: i + 1,
             label: label.clone(),
             message,
         };
-        let day = match undated {
-            true => today,
-            false => match Day::parse_with(&date, &m.date_format) {
+        let day = match (undated, guessed) {
+            (true, _) => today,
+            (false, Some(d)) => d,
+            (false, None) => match Day::parse_with(&date, &m.date_format) {
                 Ok(d) => d,
                 Err(e) => {
                     problems.push(fail(e.message));
@@ -327,14 +386,20 @@ pub fn parse(rows: &[Vec<String>], m: &Mapping, today: Day) -> (Vec<Parsed>, Vec
         let n = seen.entry(stem.clone()).or_insert(0);
         *n += 1;
         let key = format!("{stem}|{n}");
-        let sum = |t: &str| -> Result<Option<i64>> {
+        let add = |cols: &[usize]| -> Result<Option<i64>> {
             let mut total: Option<i64> = None;
-            for c in m.cols(t) {
+            for c in cols {
                 if let Some(v) = parse_amount(get(c))? {
                     total = Some(total.unwrap_or(0) + v);
                 }
             }
             Ok(total)
+        };
+        let sum = |t: &str| -> Result<Option<i64>> {
+            match add(m.cols(t))? {
+                Some(v) => Ok(Some(v)),
+                None => add(m.fallback.get(t).map_or(&[], Vec::as_slice)),
+            }
         };
         let facts = (|| -> Result<Facts> {
             let team = match joined("team", "") {
@@ -357,7 +422,12 @@ pub fn parse(rows: &[Vec<String>], m: &Mapping, today: Day) -> (Vec<Parsed>, Vec
             .checked()
         })();
         match facts {
-            Ok(facts) => out.push(Parsed { row: i + 1, key, facts }),
+            Ok(facts) => out.push(Parsed {
+                row: i + 1,
+                key,
+                facts,
+                date_guessed: guessed.is_some(),
+            }),
             Err(e) => problems.push(fail(e.message)),
         }
     }
@@ -614,9 +684,10 @@ mod tests {
 
     fn install_mapping() -> Mapping {
         let mut m = Mapping::guess(&install_sheet());
-        // 表头名不副实：“Net Wage” 其实是费用的副本，工资在 “Payment Status”
+        // 先估后核：Cost 是自己先填的费用，领导核对后填 Net Wage（报销）与 Payment Status（工资）
         m.columns.insert("pay".into(), vec![8]);
-        m.columns.insert("expense".into(), vec![6]);
+        m.columns.insert("expense".into(), vec![7]);
+        m.fallback.insert("expense".into(), vec![6]);
         m.checked().unwrap()
     }
 
@@ -636,7 +707,7 @@ mod tests {
     #[test]
     fn parses_a_real_shaped_install_sheet() {
         let (parsed, problems) = parse(&install_sheet(), &install_mapping(), today());
-        assert_eq!(parsed.len(), 4);
+        assert_eq!(parsed.len(), 5);
         let first = &parsed[0];
         assert_eq!(first.key, "2026-07-31|noodle bar 面馆|pos installation|1");
         assert_eq!(
@@ -649,10 +720,24 @@ mod tests {
             (parsed[2].facts.pay, parsed[2].facts.expense_note.as_str()),
             (None, "Gas")
         );
-        assert_eq!(parsed[3].facts.expense, Some(101_960));
-        // 示例行、小计行、空行静默跳过；有标题没日期的、日期金额看不懂的都报告
+        // 没写日期的公司内部活：归到所在块里下一行的日期，并标出是推断的
+        let office = &parsed[3];
+        assert_eq!(office.facts.title, "Head Office");
+        assert_eq!(
+            (
+                office.facts.date.to_string(),
+                office.date_guessed,
+                office.facts.minutes,
+                office.facts.pay
+            ),
+            ("2026-11-02".into(), true, 720, Some(36_000))
+        );
+        // 还没核对（Net Wage 空着）：报销先用自己填的 Cost
+        assert_eq!(parsed[4].facts.expense, Some(101_960));
+        assert!(!parsed[4].date_guessed);
+        // 示例行、小计行、空行静默跳过；日期、金额看不懂的报告
         let labels: Vec<_> = problems.iter().map(|p| (p.row, p.label.as_str())).collect();
-        assert_eq!(labels, [(8, "Head Office"), (10, "Bad Date"), (11, "Bad Money")]);
+        assert_eq!(labels, [(10, "Bad Date"), (11, "Bad Money")]);
     }
 
     #[test]
@@ -755,7 +840,7 @@ mod tests {
         let mut existing: Vec<Existing> = parsed.iter().zip(1..).map(|(p, id)| existing_of(p, id)).collect();
         let same = plan(parsed.clone(), problems.clone(), &existing);
         assert!(same.is_empty());
-        assert_eq!((same.unchanged, same.problems.len()), (4, 3));
+        assert_eq!((same.unchanged, same.problems.len()), (5, 2));
 
         // 对方补上了工资；一行被删；另有一条已不在表里的条目；一条在回收站；一条待认领的迁移条目
         existing[2].base.pay = Some(1);
@@ -782,7 +867,7 @@ mod tests {
         );
         let gone: Vec<_> = p.gone.iter().map(|g| g.id).collect();
         assert_eq!(gone, [1, 99]);
-        assert_eq!(p.unchanged, 1, "回收站里的条目不复活");
+        assert_eq!(p.unchanged, 2, "回收站里的条目不复活（另一条本来就没变）");
         // 哈希随内容变化
         assert_ne!(p.hash, same.hash);
         assert_eq!(p.hash, plan(parsed[1..].to_vec(), vec![], &existing).hash);

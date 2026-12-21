@@ -121,7 +121,11 @@ pub fn apply(base: &Facts, changes: &BTreeMap<String, String>) -> Result<Facts> 
 /// 事实的一个字段的字符串形式（与 [`apply`] 的输入同一种写法），用于比较与显示差异。
 /// 所有者改过、而表格里本来有值的字段：这才叫“与表格不一致”。
 /// 表格空着、所有者补上的（同去人数、表里没写的报酬或报销）只是补充，不算。
-pub fn conflicts<'a>(base: &Facts, overrides: &'a BTreeMap<String, String>) -> Vec<&'a str> {
+pub fn conflicts<'a>(
+    base: &Facts,
+    overrides: &'a BTreeMap<String, String>,
+    acked: &BTreeMap<String, String>,
+) -> Vec<&'a str> {
     overrides
         .keys()
         .filter(|k| {
@@ -129,6 +133,8 @@ pub fn conflicts<'a>(base: &Facts, overrides: &'a BTreeMap<String, String>) -> V
             !v.is_empty()
                 && !(k.as_str() == "team" && base.team == 1)
                 && !(k.as_str() == "minutes" && base.minutes == 0)
+                // 所有者改的时候表格就是这个值：认过了，不再提；表格后来又变了才算
+                && acked.get(k.as_str()) != Some(&v)
         })
         .map(String::as_str)
         .collect()
@@ -435,7 +441,14 @@ pub(crate) mod tests {
             .into_iter()
             .map(|(k, v)| (k.to_owned(), v.to_owned()))
             .collect();
-        assert_eq!(conflicts(&base, &ov), ["pay"]);
+        let none = BTreeMap::new();
+        assert_eq!(conflicts(&base, &ov, &none), ["pay"]);
+        // 改的时候表格写 30.00：认过了
+        let acked: BTreeMap<String, String> = [("pay".to_owned(), "3000".to_owned())].into();
+        assert!(conflicts(&base, &ov, &acked).is_empty());
+        // 表格后来改成 32.00：重新提出来
+        base.pay = Some(3200);
+        assert_eq!(conflicts(&base, &ov, &acked), ["pay"]);
     }
 
     pub fn facts(date: &str, job: &str, minutes: i64) -> Facts {

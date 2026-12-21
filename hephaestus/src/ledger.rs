@@ -52,6 +52,8 @@ pub(crate) struct Row {
     pub row_key: Option<String>,
     pub base: Json<Facts>,
     pub overrides: Json<BTreeMap<String, String>>,
+    /// 所有者认过的修改：字段 → 改的时候表格里的值。
+    pub acked: Json<BTreeMap<String, String>>,
     pub date: String,
     pub title: String,
     pub job: String,
@@ -71,7 +73,7 @@ pub(crate) struct Row {
     pub missing: bool,
 }
 
-pub(crate) const SELECT_ROW: &str = "SELECT e.id, e.version, e.stream_id, e.sheet_id, e.row_key, e.base, e.overrides,
+pub(crate) const SELECT_ROW: &str = "SELECT e.id, e.version, e.stream_id, e.sheet_id, e.row_key, e.base, e.overrides, e.acked,
         e.date::text AS date, e.title, e.job, e.detail, e.minutes, e.team, e.pay_cents, e.pay_basis,
         e.estimate_cents, e.expense_cents,
         e.expense_note, e.note, e.invoice_id, i.status AS invoice_status, i.number AS invoice_number, e.deleted, e.missing
@@ -100,6 +102,25 @@ pub(crate) async fn load(conn: &mut PgConnection, owner: AccountId, id: i64) -> 
         .bind(id)
         .fetch_one(conn)
         .await?)
+}
+
+/// 把这些字段记为所有者认过的修改（值 = 当时表格里的值）。
+pub(crate) async fn ack(
+    tx: &mut PgConnection,
+    owner: AccountId,
+    id: i64,
+    seen: &BTreeMap<String, String>,
+) -> HResult<()> {
+    if seen.is_empty() {
+        return Ok(());
+    }
+    sqlx::query("UPDATE hephaestus.entry SET acked = acked || $3 WHERE owner_id = $1 AND id = $2")
+        .bind(owner_id(owner))
+        .bind(id)
+        .bind(Json(seen))
+        .execute(tx)
+        .await?;
+    Ok(())
 }
 
 /// 由 base 与修改算出有效值并写回（版本加一）。
@@ -213,8 +234,10 @@ pub(crate) struct View {
 
 impl From<&Row> for View {
     fn from(r: &Row) -> Self {
+        // 改过、表格里本来有值的字段都列出来（编辑时看得到表格的值，可一键恢复）；
+        // 算不算“不一致”另看认没认过（列表筛选与概览）
         let changed = if r.sourced() {
-            entry::conflicts(&r.base.0, &r.overrides.0)
+            entry::conflicts(&r.base.0, &r.overrides.0, &BTreeMap::new())
                 .into_iter()
                 .map(|k| (k.to_owned(), entry::field(&r.base.0, k)))
                 .collect()
@@ -307,7 +330,8 @@ async fn list(State(h): State<Arc<Hephaestus>>, ctx: Ctx, Params(q): Params<List
             " AND (e.missing OR (e.row_key IS NOT NULL AND EXISTS (SELECT 1 FROM jsonb_each_text(e.overrides) o
                  WHERE coalesce(e.base->>o.key, '') <> ''
                    AND NOT (o.key = 'team' AND e.base->>'team' = '1')
-                   AND NOT (o.key = 'minutes' AND e.base->>'minutes' = '0'))))",
+                   AND NOT (o.key = 'minutes' AND e.base->>'minutes' = '0')
+                   AND (e.acked->>o.key) IS DISTINCT FROM coalesce(e.base->>o.key, ''))))",
         ),
         _ => return Err(Error::invalid("unknown state filter").into()),
     }
@@ -419,6 +443,16 @@ async fn update(
         (entry::apply(&row.base.0, &r.changes)?, BTreeMap::new())
     };
     store(&mut tx, ctx.owner, &row, &base, &overrides, &card).await?;
+    if row.sourced() {
+        // 这次亲手改的字段：记下改的时候表格里是什么，以后表格不变就不再算不一致
+        let seen: BTreeMap<String, String> = r
+            .changes
+            .keys()
+            .filter(|k| overrides.contains_key(*k))
+            .map(|k| (k.clone(), entry::field(&base, k)))
+            .collect();
+        ack(&mut tx, ctx.owner, id, &seen).await?;
+    }
     if let Some(note) = &r.note {
         sqlx::query("UPDATE hephaestus.entry SET note = $3 WHERE owner_id = $1 AND id = $2")
             .bind(owner_id(ctx.owner))
@@ -628,7 +662,9 @@ async fn overview(State(h): State<Arc<Hephaestus>>, ctx: Ctx, Params(q): Params<
     let pending = lines.iter().filter(|(l, _, _)| l.state == EntryState::Pending).count();
     let changed = rows
         .iter()
-        .filter(|(r, _)| r.missing || (r.sourced() && !entry::conflicts(&r.base.0, &r.overrides.0).is_empty()))
+        .filter(|(r, _)| {
+            r.missing || (r.sourced() && !entry::conflicts(&r.base.0, &r.overrides.0, &r.acked.0).is_empty())
+        })
         .count();
     // 开票在月初：上个月（及更早）的工作核对完、表里填了实际才开。本月的只是进行中，不催；
     // 更早的还是估算的，提醒去表里填实际

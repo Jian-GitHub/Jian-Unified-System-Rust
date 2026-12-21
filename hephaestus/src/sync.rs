@@ -23,7 +23,7 @@ use sqlx::PgConnection;
 use sqlx::types::Json;
 
 use crate::book::rate_card;
-use crate::ledger::{Row, SELECT_ROW, insert, load, stem_of, store};
+use crate::ledger::{Row, SELECT_ROW, ack, insert, load, stem_of, store};
 use crate::link::SheetsAction;
 use crate::session::read_cookie;
 use crate::{Body, Ctx, HError, HResult, Hephaestus, Out, Params, id_str, owner_id};
@@ -545,6 +545,16 @@ async fn apply(
         .await?;
         let row = load(&mut tx, ctx.owner, u.id).await?;
         store(&mut tx, ctx.owner, &row, &u.facts, &overrides, &card).await?;
+        if keep {
+            // 选了保留自己的值：这是认过的决定，表格这一格再变才重新提
+            let seen: BTreeMap<String, String> = u
+                .diffs
+                .iter()
+                .filter(|d| overrides.contains_key(&d.field))
+                .map(|d| (d.field.clone(), entry::field(&u.facts, &d.field)))
+                .collect();
+            ack(&mut tx, ctx.owner, u.id, &seen).await?;
+        }
     }
     for g in &plan.gone {
         if skipped("g", &g.id.to_string()) {

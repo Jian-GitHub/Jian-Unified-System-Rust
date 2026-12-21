@@ -214,10 +214,9 @@ pub(crate) struct View {
 impl From<&Row> for View {
     fn from(r: &Row) -> Self {
         let changed = if r.sourced() {
-            r.overrides
-                .0
-                .keys()
-                .map(|k| (k.clone(), entry::field(&r.base.0, k)))
+            entry::conflicts(&r.base.0, &r.overrides.0)
+                .into_iter()
+                .map(|k| (k.to_owned(), entry::field(&r.base.0, k)))
                 .collect()
         } else {
             BTreeMap::new()
@@ -303,7 +302,13 @@ async fn list(State(h): State<Arc<Hephaestus>>, ctx: Ctx, Params(q): Params<List
         "drafted" => sql.push_str(" AND i.status = 'draft'"),
         "billed" => sql.push_str(" AND i.status = 'issued'"),
         "paid" => sql.push_str(" AND i.status = 'paid'"),
-        "changed" => sql.push_str(" AND (e.overrides <> '{}' OR e.missing)"),
+        // 与 entry::conflicts 同一条规则：只算表格里本来有值、又被改过的字段
+        "changed" => sql.push_str(
+            " AND (e.missing OR (e.row_key IS NOT NULL AND EXISTS (SELECT 1 FROM jsonb_each_text(e.overrides) o
+                 WHERE coalesce(e.base->>o.key, '') <> ''
+                   AND NOT (o.key = 'team' AND e.base->>'team' = '1')
+                   AND NOT (o.key = 'minutes' AND e.base->>'minutes' = '0'))))",
+        ),
         _ => return Err(Error::invalid("unknown state filter").into()),
     }
     if !q.cursor.is_empty() {
@@ -623,8 +628,30 @@ async fn overview(State(h): State<Arc<Hephaestus>>, ctx: Ctx, Params(q): Params<
     let pending = lines.iter().filter(|(l, _, _)| l.state == EntryState::Pending).count();
     let changed = rows
         .iter()
-        .filter(|(r, _)| !r.overrides.0.is_empty() || r.missing)
+        .filter(|(r, _)| r.missing || (r.sourced() && !entry::conflicts(&r.base.0, &r.overrides.0).is_empty()))
         .count();
+    // 开票在月初：上个月（及更早）的工作核对完、表里填了实际才开。本月的只是进行中，不催；
+    // 更早的还是估算的，提醒去表里填实际
+    let this_month = today.month_start();
+    let open: Vec<&Line> = lines
+        .iter()
+        .filter(|(l, _, billable)| *billable && l.state == EntryState::Unbilled)
+        .map(|(l, _, _)| l)
+        .collect();
+    let sum = |ls: &[&&Line]| {
+        ls.iter()
+            .map(|l| l.pay.unwrap_or(0) + l.expense.unwrap_or(0))
+            .sum::<i64>()
+    };
+    let ready: Vec<&&Line> = open
+        .iter()
+        .filter(|l| l.date < this_month && l.basis != Basis::Estimate)
+        .collect();
+    let waiting = open
+        .iter()
+        .filter(|l| l.date < this_month && l.basis == Basis::Estimate)
+        .count();
+    let current: Vec<&&Line> = open.iter().filter(|l| l.date >= this_month).collect();
 
     let invoices: Vec<InvoiceSum> = sqlx::query_as(
         "SELECT status, total_cents, due_date::text AS due_date, paid_on::text AS paid_on, paid_cents
@@ -691,7 +718,10 @@ async fn overview(State(h): State<Arc<Hephaestus>>, ctx: Ctx, Params(q): Params<
         "days": days,
         "tax_bps": profile.tax_bps,
         "streams": by_stream.into_iter().map(|(id, f)| json!({ "stream_id": id.to_string(), "figures": f })).collect::<Vec<_>>(),
-        "unbilled": { "entries": unbilled.0, "amount": unbilled.1.to_string() },
+        "unbilled": { "entries": unbilled.0, "amount": unbilled.1.to_string(),
+                      "ready": ready.len(), "ready_amount": sum(&ready).to_string(),
+                      "waiting": waiting,
+                      "current": current.len(), "current_amount": sum(&current).to_string() },
         "outstanding": { "invoices": issued.len(), "amount": outstanding.to_string(),
                          "overdue": overdue.len(), "overdue_amount": overdue.iter().map(|i| i.total_cents).sum::<i64>().to_string() },
         "pending": pending,

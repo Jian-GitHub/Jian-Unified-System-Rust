@@ -433,8 +433,8 @@ async fn ledger_lifecycle() {
     let changed = w.get("/api/v2/entries?state=changed").await;
     assert_eq!(
         changed.json["items"].as_array().unwrap().len(),
-        3,
-        "Bar 改过、Inn 保留了报酬、Cafe 消失了"
+        2,
+        "Bar 改过、Cafe 消失了；Inn 的报酬是表格空着时补上的，不算不一致"
     );
     let found = w.get("/api/v2/entries?q=grill").await;
     assert_eq!(found.json["items"].as_array().unwrap().len(), 1);

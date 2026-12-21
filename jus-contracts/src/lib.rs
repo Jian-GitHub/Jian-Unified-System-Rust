@@ -255,6 +255,13 @@ pub mod internal {
         pub token: String,
         pub account: u64,
         pub display_name: String,
+        /// 名字的三段（旧版 Apollo 不发，缺省为空）。
+        #[serde(default)]
+        pub given_name: String,
+        #[serde(default)]
+        pub middle_name: String,
+        #[serde(default)]
+        pub family_name: String,
         pub csrf_token: String,
         /// RFC 3339。
         pub expires_at: String,

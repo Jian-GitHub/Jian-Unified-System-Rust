@@ -57,6 +57,10 @@ pub struct SessionView {
     pub token: String,
     pub subject: String,
     pub display_name: String,
+    /// 名字的三段，前端按界面语言排顺序（中日韩姓在前、无空格；其他名在前）。
+    pub given_name: String,
+    pub middle_name: String,
+    pub family_name: String,
     pub csrf_token: String,
     pub expires_at: String,
     pub scope: u8,
@@ -250,12 +254,15 @@ pub async fn introspect(apollo: &Apollo, client: &str, token: &str) -> AppResult
     if !held.contains(wanted) {
         return Err(AppError::Forbidden);
     }
-    let (given, _, family) = store::raw_name(&apollo.db, account).await?;
+    let (given, middle, family) = store::raw_name(&apollo.db, account).await?;
     let expires: time::OffsetDateTime = row.get("expires_at");
     Ok(SessionView {
         token: String::new(),
         subject: account.to_string(),
         display_name: format!("{given} {family}").trim().to_owned(),
+        given_name: given,
+        middle_name: middle,
+        family_name: family,
         csrf_token: row.get("csrf"),
         expires_at: expires.format(&Rfc3339).unwrap_or_default(),
         scope: c.scope,

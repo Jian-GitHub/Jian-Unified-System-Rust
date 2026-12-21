@@ -102,6 +102,13 @@ pub(crate) async fn login(app: &Router, token: &str) -> (String, String) {
     )
     .await;
     assert_eq!(me.status, StatusCode::OK, "{}", me.json);
+    assert!(
+        ["given", "middle", "family"]
+            .iter()
+            .all(|k| me.json["name"][k].is_string()),
+        "{}",
+        me.json
+    );
     (cookie, me.json["csrf_token"].as_str().unwrap().to_owned())
 }
 

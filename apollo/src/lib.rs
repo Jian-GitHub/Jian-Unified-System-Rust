@@ -553,6 +553,10 @@ pub(crate) mod flow {
             .await
             .unwrap();
         assert_eq!(session.display_name, "Jian Qi");
+        assert_eq!(
+            (session.given_name.as_str(), session.family_name.as_str()),
+            ("Jian", "Qi")
+        );
         let seen = c.apollo.introspect_sso("hephaestus", &session.token).await.unwrap();
         assert_eq!(seen.subject, session.subject);
         sso::revoke(&c.apollo, "hephaestus", &session.token).await.unwrap();

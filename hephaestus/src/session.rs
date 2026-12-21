@@ -55,6 +55,8 @@ pub(crate) fn read_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a 
 pub struct Ctx {
     pub owner: AccountId,
     pub display_name: String,
+    /// 名字三段：给前端按语言排顺序。
+    pub name: [String; 3],
     pub csrf_token: String,
     pub expires_at: String,
     pub token: String,
@@ -97,6 +99,7 @@ impl FromRequestParts<Arc<Hephaestus>> for Ctx {
         Ok(Self {
             owner,
             display_name: view.display_name,
+            name: [view.given_name, view.middle_name, view.family_name],
             csrf_token: view.csrf_token,
             expires_at: view.expires_at,
             token,
@@ -264,6 +267,7 @@ async fn session(ctx: Ctx) -> Out<Value> {
     Out(json!({
         "owner_id": ctx.owner.to_string(),
         "display_name": ctx.display_name,
+        "name": {"given": ctx.name[0], "middle": ctx.name[1], "family": ctx.name[2]},
         "csrf_token": ctx.csrf_token,
         "expires_at": ctx.expires_at,
     }))

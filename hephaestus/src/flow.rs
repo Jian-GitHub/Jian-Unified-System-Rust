@@ -1098,3 +1098,67 @@ async fn migrates_v1_records() {
     db.close().await;
     admin.execute(AssertSqlSafe(reset)).await.unwrap();
 }
+
+/// 每月实收：按工作月记一笔到账，可改可删，改要带版本；格式不对的月份与负数拒绝。示例数字都是假的。
+#[tokio::test]
+async fn monthly_receipts() {
+    let Some(w) = World::new().await else { return };
+    assert_eq!(w.get("/api/v2/receipts").await.json, json!([]));
+    let body = json!({"received_cents": 12345, "received_on": "2026-12-03", "note": "bank"});
+    let r = w.json("PUT", "/api/v2/receipts/2026-11", None, body.clone()).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(
+        (r.json["month"].as_str(), r.json["received_on"].as_str(), version(&r)),
+        (Some("2026-11"), Some("2026-12-03"), "1".into())
+    );
+    // 已有的那个月：没带版本要求先读，带对了才能改
+    assert_eq!(
+        w.json("PUT", "/api/v2/receipts/2026-11", None, body.clone())
+            .await
+            .status,
+        StatusCode::PRECONDITION_REQUIRED
+    );
+    let r = w
+        .json(
+            "PUT",
+            "/api/v2/receipts/2026-11",
+            Some("1"),
+            json!({"received_cents": 20000, "received_on": ""}),
+        )
+        .await;
+    assert_eq!(
+        (r.status, r.json["received_on"].clone()),
+        (StatusCode::OK, Value::Null),
+        "{}",
+        r.json
+    );
+    w.json("PUT", "/api/v2/receipts/2026-10", None, json!({"received_cents": 100}))
+        .await;
+    let list = w.get("/api/v2/receipts").await.json;
+    assert_eq!(list.as_array().map(Vec::len), Some(2));
+    assert_eq!(
+        (list[0]["month"].as_str(), list[0]["received_cents"].as_i64()),
+        (Some("2026-11"), Some(20000))
+    );
+    for (path, b) in [
+        ("/api/v2/receipts/2026-13", json!({"received_cents": 1})),
+        ("/api/v2/receipts/2026-09", json!({"received_cents": -1})),
+        (
+            "/api/v2/receipts/2026-09",
+            json!({"received_cents": 1, "received_on": "3/12/2026"}),
+        ),
+    ] {
+        assert_eq!(
+            w.json("PUT", path, None, b).await.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        w.json("DELETE", "/api/v2/receipts/2026-10", Some("1"), json!({}))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(w.get("/api/v2/receipts").await.json.as_array().map(Vec::len), Some(1));
+}

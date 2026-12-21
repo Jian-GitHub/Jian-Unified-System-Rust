@@ -6,7 +6,7 @@ use axum::Router;
 use axum::extract::{Path, State};
 use axum::routing::{get, patch, post, put};
 use hephaestus_core::entry::RateCard;
-use hephaestus_core::{Error, check_version, parse_id, text};
+use hephaestus_core::{Day, Error, check_version, parse_id, text};
 use hermes::http::activity;
 use jus_kernel::AccountId;
 use serde::{Deserialize, Serialize};
@@ -39,6 +39,17 @@ pub fn routes() -> Router<Arc<Hephaestus>> {
         .route(
             "/api/v2/streams/{id}",
             activity("hephaestus.stream.update", patch(update_stream)),
+        )
+        .route(
+            "/api/v2/receipts",
+            activity("hephaestus.receipt.list", get(list_receipts)),
+        )
+        .route(
+            "/api/v2/receipts/{month}",
+            activity("hephaestus.receipt.put", put(put_receipt)).merge(activity(
+                "hephaestus.receipt.delete",
+                axum::routing::delete(delete_receipt),
+            )),
         )
 }
 
@@ -354,4 +365,94 @@ pub(crate) async fn rate_card(conn: &mut PgConnection, owner: AccountId, stream:
         .await?
         .ok_or_else(|| Error::invalid("unknown work type"))?;
     Ok(r.0)
+}
+
+// ───────────────────────────── 每月实收 ─────────────────────────────
+
+/// 某个工作月实际到账的钱（已被代扣过税），由所有者手填，用来核对账本算出的税后应收。
+#[derive(Serialize, Deserialize, sqlx::FromRow, Default)]
+#[serde(default)]
+pub(crate) struct Receipt {
+    #[serde(skip_deserializing)]
+    pub month: String,
+    pub received_cents: i64,
+    pub received_on: Option<String>,
+    pub note: String,
+    #[serde(serialize_with = "id_str", skip_deserializing)]
+    pub version: i64,
+}
+
+const RECEIPT_COLUMNS: &str =
+    "to_char(month, 'YYYY-MM') AS month, received_cents, received_on::text AS received_on, note, version";
+
+async fn list_receipts(State(h): State<Arc<Hephaestus>>, ctx: Ctx) -> HResult<Out<Vec<Receipt>>> {
+    let mut conn = h.db.acquire().await?;
+    Ok(Out(sqlx::query_as(sql!(
+        "SELECT {RECEIPT_COLUMNS} FROM hephaestus.receipt WHERE owner_id = $1 ORDER BY month DESC"
+    ))
+    .bind(owner_id(ctx.owner))
+    .fetch_all(&mut *conn)
+    .await?))
+}
+
+async fn put_receipt(
+    State(h): State<Arc<Hephaestus>>,
+    ctx: Ctx,
+    Path(month): Path<String>,
+    Body(r): Body<Receipt>,
+) -> HResult<Out<Receipt>> {
+    let month = Day::parse_month(&month)?;
+    if !(0..=100_000_000_000).contains(&r.received_cents) {
+        return Err(Error::invalid("the amount received must be zero or more").into());
+    }
+    let received_on = match r.received_on.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(d) => Some(Day::parse(d)?.to_string()),
+    };
+    let note = text(&r.note, 200, "note")?;
+    let mut tx = h.write(ctx.owner).await?;
+    let current: Option<i64> =
+        sqlx::query_scalar("SELECT version FROM hephaestus.receipt WHERE owner_id = $1 AND month = $2::date")
+            .bind(owner_id(ctx.owner))
+            .bind(month.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
+    if let Some(v) = current {
+        check_version(v, ctx.version)?;
+    }
+    let saved: Receipt = sqlx::query_as(sql!(
+        "INSERT INTO hephaestus.receipt (owner_id, month, received_cents, received_on, note)
+         VALUES ($1, $2::date, $3, $4::date, $5)
+         ON CONFLICT (owner_id, month) DO UPDATE SET received_cents = $3, received_on = $4::date, note = $5,
+             version = hephaestus.receipt.version + 1
+         RETURNING {RECEIPT_COLUMNS}"
+    ))
+    .bind(owner_id(ctx.owner))
+    .bind(month.to_string())
+    .bind(r.received_cents)
+    .bind(received_on)
+    .bind(note)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Out(saved))
+}
+
+async fn delete_receipt(State(h): State<Arc<Hephaestus>>, ctx: Ctx, Path(month): Path<String>) -> HResult<Out<Value>> {
+    let month = Day::parse_month(&month)?;
+    let mut tx = h.write(ctx.owner).await?;
+    let current: i64 =
+        sqlx::query_scalar("SELECT version FROM hephaestus.receipt WHERE owner_id = $1 AND month = $2::date")
+            .bind(owner_id(ctx.owner))
+            .bind(month.to_string())
+            .fetch_one(&mut *tx)
+            .await?;
+    check_version(current, ctx.version)?;
+    sqlx::query("DELETE FROM hephaestus.receipt WHERE owner_id = $1 AND month = $2::date")
+        .bind(owner_id(ctx.owner))
+        .bind(month.to_string())
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Out(json!({})))
 }

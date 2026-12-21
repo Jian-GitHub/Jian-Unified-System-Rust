@@ -285,11 +285,13 @@ GRANT REFERENCES (id) ON apollo.account TO jquantum_owner;
 GRANT USAGE ON SCHEMA apollo TO hermes_owner;
 GRANT REFERENCES (id) ON apollo.account TO hermes_owner;
 
--- ── 库级：只有列出的角色能连（不再靠 PUBLIC）；临时表只留给 jus（拆分前它就有，回滚路径不变）。
+-- ── 库级：只有列出的角色能连（不再靠 PUBLIC）。临时表给 jus（拆分前它就有，回滚路径不变）和各属主：
+-- 迁移以属主身份执行（迁移角色登录即 SET role 属主），回填数据常用临时表与 pg_temp 函数；运行时角色仍然没有。
 -- public schema 不许任何人建对象（PostgreSQL 15 起的默认，这里再确认一次）。
 DO $$
 BEGIN
   EXECUTE format('GRANT CONNECT ON DATABASE %I TO apollo, apollo_migrator, hephaestus, hephaestus_migrator, jquantum, jquantum_migrator, hermes, hermes_migrator', current_database());
+  EXECUTE format('GRANT TEMPORARY ON DATABASE %I TO apollo_owner, hephaestus_owner, jquantum_owner, hermes_owner', current_database());
   IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'jus') THEN
     EXECUTE format('GRANT CONNECT, TEMPORARY ON DATABASE %I TO jus', current_database());
   END IF;

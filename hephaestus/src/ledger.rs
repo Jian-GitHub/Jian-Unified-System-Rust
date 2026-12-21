@@ -657,15 +657,38 @@ async fn overview(State(h): State<Arc<Hephaestus>>, ctx: Ctx, Params(q): Params<
                 .map(|i| i.paid_cents.unwrap_or(0))
                 .sum();
             json!({ "month": key, "services": f.services.to_string(), "estimated": f.estimated.to_string(),
+                    "expenses": f.expenses.to_string(),
                     "received": received.to_string() })
         })
         .collect();
+    // 按天：所选月份最后一天往前 26 周，给趋势（日、周）与日历；只列有工作的日子
+    let last = month.next_month().plus_days(-1);
+    let first = last.plus_days(-181);
+    let mut by_day: BTreeMap<Day, Figures> = BTreeMap::new();
+    for (l, _, _) in &lines {
+        if l.date >= first && l.date <= last {
+            by_day.entry(l.date).or_default().add(l);
+        }
+    }
+    let days: Vec<Value> = by_day
+        .into_iter()
+        .map(|(d, f)| {
+            json!({ "date": d.to_string(), "services": f.services.to_string(), "estimated": f.estimated.to_string(),
+                    "expenses": f.expenses.to_string(), "minutes": f.minutes, "entries": f.entries, "pending": f.pending })
+        })
+        .collect();
     let profile = profile(&mut conn, ctx.owner).await?;
+    // 税由付款方代扣：这个月的服务报酬里会被扣掉多少，到手多少（报销不扣税）
     let set_aside = (i128::from(figures.services) * i128::from(profile.tax_bps) / 10_000) as i64;
+    let take_home = figures.services - set_aside + figures.expenses;
     Ok(Out(json!({
         "month": month.month_key(),
         "figures": figures,
         "set_aside": set_aside.to_string(),
+        "withheld": set_aside.to_string(),
+        "take_home": take_home.to_string(),
+        "from": first.to_string(),
+        "days": days,
         "tax_bps": profile.tax_bps,
         "streams": by_stream.into_iter().map(|(id, f)| json!({ "stream_id": id.to_string(), "figures": f })).collect::<Vec<_>>(),
         "unbilled": { "entries": unbilled.0, "amount": unbilled.1.to_string() },

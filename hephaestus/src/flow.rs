@@ -451,6 +451,13 @@ async fn ledger_lifecycle() {
     let o = w.get("/api/v2/overview?month=2026-11&today=2026-12-20").await;
     assert_eq!(o.json["figures"]["services"], "31000", "{}", o.json);
     assert_eq!(o.json["set_aside"], "6200");
+    assert_eq!(
+        (o.json["withheld"].as_str(), o.json["take_home"].as_str()),
+        (Some("6200"), Some("25300"))
+    );
+    let days = o.json["days"].as_array().unwrap();
+    assert_eq!(days.len(), 3, "{days:?}");
+    assert!(days.iter().all(|d| d["date"].as_str().unwrap().starts_with("2026-11")));
     assert_eq!(o.json["unbilled"]["entries"], 3);
 
     // 草稿：占住 11 月的三条；加一行奖励
@@ -539,7 +546,12 @@ async fn ledger_lifecycle() {
         .await;
     assert_eq!(
         (paid.json["status"].as_str(), paid.json["paid"].as_str()),
-        (Some("paid"), Some("34500"))
+        (Some("paid"), Some("28300")),
+        "没填金额：按应到账（34500 减去服务 31000 的 20% 代扣）"
+    );
+    assert_eq!(
+        (paid.json["withholding"].as_str(), paid.json["expected"].as_str()),
+        (Some("6200"), Some("28300"))
     );
     let unpaid = w
         .json(

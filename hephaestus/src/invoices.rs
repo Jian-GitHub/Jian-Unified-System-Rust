@@ -196,6 +196,11 @@ async fn refresh(tx: &mut PgConnection, owner: AccountId, inv: &mut Invoice) -> 
 async fn detail(tx: &mut PgConnection, owner: AccountId, mut inv: Invoice) -> HResult<Value> {
     let rows = refresh(tx, owner, &mut inv).await?;
     let mut v = serde_json::to_value(&inv).map_err(HError::unavailable)?;
+    // 公司按开票人设置的比例代扣服务报酬的税：发票照总额开，到账的是总额减去代扣
+    let bps = crate::book::profile(tx, owner).await?.tax_bps;
+    let withheld = invoice::withholding(&inv.lines.0, bps);
+    v["withholding"] = json!(withheld.to_string());
+    v["expected"] = json!((inv.total_cents - withheld).to_string());
     match inv.status() {
         Status::Draft => {
             let pending: i64 = sqlx::query_scalar(
@@ -569,7 +574,7 @@ struct PaymentReq {
     paid: bool,
     /// 空 = 收到了，日期不详。
     paid_on: String,
-    /// 空 = 全额。
+    /// 空 = 应到账的数（总额减去公司代扣的税）。
     #[serde(with = "hephaestus_core::cents")]
     amount: Option<i64>,
 }
@@ -594,7 +599,11 @@ async fn payment(
         if paid_on.is_some_and(|d| d > utc_today().plus_days(1)) {
             return Err(Error::invalid("the payment date is in the future").into());
         }
-        let amount = r.amount.unwrap_or(inv.total_cents);
+        // 没填金额 = 按应到账（总额减去公司代扣）
+        let bps = crate::book::profile(&mut tx, ctx.owner).await?.tax_bps;
+        let amount = r
+            .amount
+            .unwrap_or(inv.total_cents - invoice::withholding(&inv.lines.0, bps));
         if amount <= 0 {
             return Err(Error::invalid("the amount received must be above zero").into());
         }

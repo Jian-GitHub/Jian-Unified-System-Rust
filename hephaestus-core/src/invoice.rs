@@ -295,8 +295,33 @@ mod opt_id {
     }
 }
 
+/// 公司代扣的税：只扣服务报酬（工作行），报销不扣。`bps` 是万分比（2000 = 20%），四舍五入到分。
+pub fn withholding(lines: &[Line], bps: i32) -> i64 {
+    let services: i64 = lines.iter().filter(|l| l.kind == Kind::Service).map(|l| l.amount).sum();
+    let x = i128::from(services) * i128::from(bps);
+    ((x + 5_000) / 10_000) as i64
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
+
+    #[test]
+    fn withholding_only_on_services() {
+        let line = |kind, amount| Line {
+            kind,
+            stream: None,
+            label: String::new(),
+            amount,
+        };
+        let lines = [
+            line(Kind::Service, 176_700),
+            line(Kind::Expense, 22_210),
+            line(Kind::Other, 1_000),
+        ];
+        assert_eq!(withholding(&lines, 2000), 35_340);
+        assert_eq!(withholding(&[line(Kind::Service, 3)], 2000), 1, "0.6 分进到 1 分");
+        assert_eq!(withholding(&lines, 0), 0);
+    }
     use super::*;
 
     pub fn streams() -> Vec<StreamLabels> {

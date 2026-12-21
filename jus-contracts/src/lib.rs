@@ -226,7 +226,7 @@ pub mod internal {
     /// Google Sheets 的一次操作（axum 路由模板），`{action}` 是 [`SHEETS_ACTIONS`] 之一：
     /// 请求 [`SheetsRequest`]，`200` 回 [`SheetsReply`]。账户取自会话令牌，调用方不能替别人操作。
     pub const SHEETS_ROUTE: &str = "/internal/v1/sheets/{action}";
-    pub const SHEETS_ACTIONS: [&str; 5] = ["status", "start", "finish", "read", "disconnect"];
+    pub const SHEETS_ACTIONS: [&str; 6] = ["status", "start", "finish", "read", "tabs", "disconnect"];
 
     /// [`SHEETS_ROUTE`] 的具体路径。
     pub fn sheets_path(action: &str) -> String {
@@ -280,6 +280,8 @@ pub mod internal {
         pub bound: bool,
         pub connected: bool,
         pub rows: Vec<Vec<String>>,
+        /// `tabs` 动作：表格里各工作表的名字，按表格里的顺序。
+        pub tabs: Vec<String>,
     }
 
     /// 失败的回应体：`{"code":<状态码>,"message":…,"error":<下面的稳定错误码>}`。调用方只信这个字段：

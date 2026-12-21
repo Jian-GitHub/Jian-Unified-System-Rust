@@ -204,10 +204,14 @@ impl World {
     /// 换成一条读表时返回 `rows` 的链路（其余照常走 Apollo）：真的 Apollo 会去问 Google。
     fn fake_sheets(&mut self, rows: Arc<std::sync::Mutex<Vec<Vec<String>>>>) {
         let read = jus_contracts::internal::sheets_path("read");
+        let tabs = jus_contracts::internal::sheets_path("tabs");
         let router = self.apollo.internal_router().layer(axum::middleware::from_fn(
             move |req: axum::extract::Request, next: axum::middleware::Next| {
-                let (rows, read) = (rows.clone(), read.clone());
+                let (rows, read, tabs) = (rows.clone(), read.clone(), tabs.clone());
                 async move {
+                    if req.uri().path() == tabs {
+                        return axum::Json(json!({"connected": true, "tabs": ["Rewards", "Me"]})).into_response();
+                    }
                     if req.uri().path() == read {
                         let rows = rows.lock().unwrap().clone();
                         return axum::Json(json!({"url": "", "bound": true, "connected": true, "rows": rows}))
@@ -677,6 +681,102 @@ async fn ledger_lifecycle() {
     .await;
     assert_eq!(out.status, StatusCode::OK);
     assert_eq!(w.get("/api/v2/book").await.status, StatusCode::UNAUTHORIZED);
+}
+
+/// 多人共用、没有日期列的奖励表：按条件只留自己的行，同一个工作表连两次分出演示与签单；
+/// 新行记为同步那天，之后同步不改日期。人名、商户、金额都是编的。
+#[tokio::test]
+async fn shared_undated_sheet() {
+    let Some(mut w) = World::new().await else { return };
+    let rows = Arc::new(std::sync::Mutex::new(grid(&[
+        &["Owner", "Shop", "Demo", "Demo reward", "Signed", "Signed reward"],
+        &["B", "Shop One", "yes", "30", "", ""],
+        &["Me", "Shop Two", "yes", "30", "signed", "70"],
+        &["Me", "Shop Three", "no", "", "", ""],
+    ])));
+    w.fake_sheets(rows.clone());
+    let tabs = w
+        .json(
+            "POST",
+            "/api/v2/sheets/tabs",
+            None,
+            json!({"spreadsheet": "https://sheet.test/d/x"}),
+        )
+        .await;
+    assert_eq!(tabs.json["tabs"], json!(["Rewards", "Me"]), "{}", tabs.json);
+
+    let s = w
+        .json(
+            "POST",
+            "/api/v2/streams",
+            None,
+            json!({"name": "Leads", "billable": false}),
+        )
+        .await;
+    assert_eq!(s.status, StatusCode::OK, "{}", s.json);
+    let stream = s.json["id"].as_str().unwrap().to_owned();
+    let connect = |stage: &str| {
+        let (flag, pay, op, value, label) = match stage {
+            "demo" => (2, 3, "is", "yes", "Demo"),
+            _ => (4, 5, "filled", "", "Signed"),
+        };
+        json!({"stream_id": stream, "spreadsheet": "https://sheet.test/d/x", "tab": "Rewards",
+            "mapping": {"header_row": 1, "columns": {"title": [1], "pay": [pay]}, "job_label": label,
+                "filters": [{"column": 0, "op": "is", "value": "me"}, {"column": flag, "op": op, "value": value}]}})
+    };
+    let mut totals = Vec::new();
+    for stage in ["demo", "signed"] {
+        let sheet = w.json("POST", "/api/v2/sheets", None, connect(stage)).await;
+        assert_eq!(sheet.status, StatusCode::OK, "{}", sheet.json);
+        let path = format!("/api/v2/sheets/{}", sheet.json["id"].as_str().unwrap());
+        let plan = w
+            .json("POST", &format!("{path}/preview?today=2026-12-21"), None, json!({}))
+            .await;
+        assert_eq!(
+            plan.json["added"].as_array().unwrap().len(),
+            1,
+            "{stage}: {}",
+            plan.json
+        );
+        let applied = w
+            .json(
+                "POST",
+                &format!("{path}/apply?today=2026-12-21"),
+                None,
+                json!({"hash": plan.json["hash"]}),
+            )
+            .await;
+        assert_eq!(applied.json["added"], 1, "{}", applied.json);
+        // 另一天再同步：不变，日期不跟着变
+        let again = w
+            .json("POST", &format!("{path}/preview?today=2027-01-05"), None, json!({}))
+            .await;
+        assert_eq!(
+            (
+                again.json["unchanged"].clone(),
+                again.json["added"].as_array().unwrap().len()
+            ),
+            (json!(1), 0)
+        );
+        totals.push(stage);
+    }
+    let list = w.get("/api/v2/entries").await;
+    let got: Vec<_> = list.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["title"].as_str().unwrap(),
+                e["job"].as_str().unwrap(),
+                e["pay"].as_str().unwrap(),
+                e["date"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(got.contains(&("Shop Two", "Demo", "3000", "2026-12-21")), "{got:?}");
+    assert!(got.contains(&("Shop Two", "Signed", "7000", "2026-12-21")), "{got:?}");
 }
 
 /// v1 → v3 的数据迁移：用 v1 允许、v3 不允许的数据（控制字符、超长备注、500 人、没有客户与类型、清空的覆盖、

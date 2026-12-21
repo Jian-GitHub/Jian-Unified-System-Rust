@@ -13,7 +13,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, patch, post};
 use hephaestus_core::entry::{self, FIELDS, Facts};
 use hephaestus_core::sheet::{self, Existing, MAX_COLS, MAX_ROWS, Mapping, Plan};
-use hephaestus_core::{Error, parse_id, text};
+use hephaestus_core::{Day, Error, parse_id, text};
 use hermes::http::{AppError, activity};
 use jus_contracts::internal::SheetsReply;
 use jus_kernel::AccountId;
@@ -48,6 +48,7 @@ pub fn routes() -> Router<Arc<Hephaestus>> {
         )
         .route("/api/v2/sheets", activity("hephaestus.sheet.create", post(create)))
         .route("/api/v2/sheets/peek", activity("hephaestus.sheet.peek", post(peek)))
+        .route("/api/v2/sheets/tabs", activity("hephaestus.sheet.tabs", post(tabs)))
         .route(
             "/api/v2/sheets/{id}",
             activity("hephaestus.sheet.update", patch(update)),
@@ -261,8 +262,47 @@ impl SheetReq {
     }
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TodayReq {
+    /// 浏览器的本地日期：没有日期列的表，新行记为这一天。空 = UTC 今天。
+    today: String,
+}
+
+impl TodayReq {
+    fn day(&self) -> HResult<Day> {
+        Ok(if self.today.is_empty() {
+            crate::ledger::utc_today()
+        } else {
+            Day::parse(&self.today)?
+        })
+    }
+}
+
+/// 表格里有哪些工作表（标签页），给所有者点选。
+async fn tabs(State(h): State<Arc<Hephaestus>>, ctx: Ctx, Body(r): Body<SheetReq>) -> HResult<Out<Value>> {
+    let spreadsheet = text(&r.spreadsheet, 500, "spreadsheet link")?;
+    if spreadsheet.is_empty() {
+        return Err(Error::invalid("paste the spreadsheet link").into());
+    }
+    let reply = google(
+        &h,
+        &ctx,
+        SheetsAction::Tabs {
+            spreadsheet: &spreadsheet,
+        },
+    )
+    .await?;
+    Ok(Out(json!({ "tabs": reply.tabs })))
+}
+
 /// 先看一眼：读表、猜映射，并按给出的（或猜出的）映射解析前 30 行。不写入任何东西。
-async fn peek(State(h): State<Arc<Hephaestus>>, ctx: Ctx, Body(r): Body<SheetReq>) -> HResult<Out<Value>> {
+async fn peek(
+    State(h): State<Arc<Hephaestus>>,
+    ctx: Ctx,
+    Params(q): Params<TodayReq>,
+    Body(r): Body<SheetReq>,
+) -> HResult<Out<Value>> {
     let (spreadsheet, tab) = r.place()?;
     let rows = read_rows(&h, &ctx, &spreadsheet, &tab).await?;
     let mapping = match r.mapping {
@@ -270,7 +310,7 @@ async fn peek(State(h): State<Arc<Hephaestus>>, ctx: Ctx, Body(r): Body<SheetReq
         None => Mapping::guess(&rows),
     };
     let sample = rows.len().min(30);
-    let (parsed, problems) = sheet::parse(&rows[..sample], &mapping);
+    let (parsed, problems) = sheet::parse(&rows[..sample], &mapping, q.day()?);
     Ok(Out(json!({
         "rows": &rows[..sample],
         "total_rows": rows.len(),
@@ -393,18 +433,30 @@ async fn existing(conn: &mut PgConnection, owner: AccountId, s: &Sheet) -> HResu
     Ok((out, rows.into_iter().map(|r| (r.id, r)).collect()))
 }
 
-async fn compute(h: &Hephaestus, ctx: &Ctx, conn: &mut PgConnection, s: &Sheet) -> HResult<(Plan, HashMap<i64, Row>)> {
+async fn compute(
+    h: &Hephaestus,
+    ctx: &Ctx,
+    conn: &mut PgConnection,
+    s: &Sheet,
+    today: Day,
+) -> HResult<(Plan, HashMap<i64, Row>)> {
     let rows = read_rows(h, ctx, &s.spreadsheet, &s.tab).await?;
-    let (parsed, problems) = sheet::parse(&rows, &s.mapping.0);
+    let (parsed, problems) = sheet::parse(&rows, &s.mapping.0, today);
     let (existing, by_id) = existing(conn, ctx.owner, s).await?;
     Ok((sheet::plan(parsed, problems, &existing), by_id))
 }
 
-async fn preview(State(h): State<Arc<Hephaestus>>, ctx: Ctx, Path(id): Path<String>) -> HResult<Out<Plan>> {
+async fn preview(
+    State(h): State<Arc<Hephaestus>>,
+    ctx: Ctx,
+    Path(id): Path<String>,
+    Params(q): Params<TodayReq>,
+) -> HResult<Out<Plan>> {
     let id = parse_id(&id)?;
+    let today = q.day()?;
     let mut conn = h.db.acquire().await?;
     let s = sheet(&mut conn, ctx.owner, id).await?;
-    Ok(Out(compute(&h, &ctx, &mut conn, &s).await?.0))
+    Ok(Out(compute(&h, &ctx, &mut conn, &s, today).await?.0))
 }
 
 #[derive(Deserialize, Default)]
@@ -418,9 +470,11 @@ async fn apply(
     State(h): State<Arc<Hephaestus>>,
     ctx: Ctx,
     Path(id): Path<String>,
+    Params(q): Params<TodayReq>,
     Body(r): Body<ApplyReq>,
 ) -> HResult<Out<Value>> {
     let id = parse_id(&id)?;
+    let today = q.day()?;
     // 先在事务外读表（可能要几秒），再在写事务里按最新的库重算计划
     let rows = {
         let mut conn = h.db.acquire().await?;
@@ -429,7 +483,7 @@ async fn apply(
     };
     let mut tx = h.write(ctx.owner).await?;
     let s = sheet(&mut tx, ctx.owner, id).await?;
-    let (parsed, problems) = sheet::parse(&rows, &s.mapping.0);
+    let (parsed, problems) = sheet::parse(&rows, &s.mapping.0, today);
     let (existing, by_id) = existing(&mut tx, ctx.owner, &s).await?;
     let plan = sheet::plan(parsed, problems, &existing);
     if plan.hash != r.hash {

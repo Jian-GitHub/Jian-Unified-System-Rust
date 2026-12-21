@@ -52,6 +52,7 @@ pub enum SheetsAction<'a> {
     Start,
     Finish { state: &'a str, code: &'a str },
     Read { spreadsheet: &'a str, range: &'a str },
+    Tabs { spreadsheet: &'a str },
     Disconnect,
 }
 
@@ -167,6 +168,10 @@ impl ApolloLink {
             SheetsAction::Read { spreadsheet, range } => {
                 (req.spreadsheet, req.range) = (spreadsheet.into(), range.into());
                 "read"
+            }
+            SheetsAction::Tabs { spreadsheet } => {
+                req.spreadsheet = spreadsheet.into();
+                "tabs"
             }
             SheetsAction::Disconnect => "disconnect",
         };

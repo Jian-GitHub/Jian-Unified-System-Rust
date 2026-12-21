@@ -3,6 +3,13 @@
 //! 表格是事实的来源，Hephaestus 只读它。表格没有行 id，所以每行的身份是
 //! `日期|折叠后的标题|折叠后的类型|第 n 次出现`：对方改明细、时长、金额时仍认得出是同一行。
 //! 预览返回计划和它的哈希；应用时重新读表、重新算计划，哈希不同就要求重新预览——应用的永远是看过的那一版。
+//!
+//! 几种表格形状都靠同一份映射表达：
+//! - 多人共用的表：`filters` 只留下满足条件的行（例如“负责人是我”），其余行静默忽略，不算问题。
+//! - 没有类型列的表：`job_label` 给每行一个固定的类型（例如“派传单”）。
+//! - 没有日期列的表（如奖励登记）：不映射日期列。行键不含日期，新行记为第一次同步那天，
+//!   之后同步保留已记下的日期。
+//! - 同一个工作表按不同条件连两次（例如奖励表的“演示”和“签单”两组列），各成一张来源表。
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -10,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::entry::{FIELDS, Facts, field};
-use crate::{Day, Error, Result, fold, parse_amount, parse_duration};
+use crate::{Day, Error, Result, fold, parse_amount, parse_duration, text};
 
 /// 表格读取的上限：再大就不是一个人的工作表了。
 pub const MAX_ROWS: usize = 5_000;
@@ -40,7 +47,37 @@ pub struct Mapping {
     pub hours: bool,
     /// 目标字段 → 列号（从 0 开始）。
     pub columns: BTreeMap<String, Vec<usize>>,
+    /// 只导入同时满足这些条件的行（最多 4 条）。
+    pub filters: Vec<Filter>,
+    /// 没有类型列、或类型格子是空的时候，每行用这个类型。
+    pub job_label: String,
 }
+
+/// 行的条件：某一列的值（去掉首尾空白、合并空白、不分大小写）。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Filter {
+    pub column: usize,
+    /// `is`、`is_not`、`filled`、`empty`。
+    pub op: String,
+    #[serde(default)]
+    pub value: String,
+}
+
+impl Filter {
+    fn keeps(&self, cells: &[String]) -> bool {
+        let cell = fold(cells.get(self.column).map_or("", String::as_str));
+        match self.op.as_str() {
+            "is" => cell == fold(&self.value),
+            "is_not" => cell != fold(&self.value),
+            "filled" => !cell.is_empty(),
+            _ => cell.is_empty(),
+        }
+    }
+}
+
+/// 没有日期列的表，行键以它开头（不会与 `YYYY-MM-DD` 开头的键相撞）。
+const UNDATED: &str = "undated";
 
 impl Default for Mapping {
     fn default() -> Self {
@@ -49,6 +86,8 @@ impl Default for Mapping {
             date_format: "dmy".into(),
             hours: true,
             columns: BTreeMap::new(),
+            filters: Vec::new(),
+            job_label: String::new(),
         }
     }
 }
@@ -70,14 +109,32 @@ impl Mapping {
                 return Err(Error::invalid(format!("invalid columns for {k}")));
             }
         }
-        if self.cols("date").is_empty() {
-            return Err(Error::invalid("map a column to the date"));
+        if self.filters.len() > 4 {
+            return Err(Error::invalid("at most 4 row conditions"));
         }
-        if self.cols("title").is_empty() && self.cols("job").is_empty() {
+        let mut filters = Vec::with_capacity(self.filters.len());
+        for f in &self.filters {
+            if f.column >= MAX_COLS || !matches!(f.op.as_str(), "is" | "is_not" | "filled" | "empty") {
+                return Err(Error::invalid("invalid row condition"));
+            }
+            let value = if matches!(f.op.as_str(), "is" | "is_not") {
+                text(&f.value, 100, "condition value")?
+            } else {
+                String::new()
+            };
+            filters.push(Filter { value, ..f.clone() });
+        }
+        let job_label = text(&self.job_label, 100, "job type")?;
+        if self.cols("title").is_empty() && self.cols("job").is_empty() && job_label.is_empty() {
             return Err(Error::invalid("map a column to the title or the job type"));
         }
         let columns = self.columns.into_iter().filter(|(_, c)| !c.is_empty()).collect();
-        Ok(Self { columns, ..self })
+        Ok(Self {
+            columns,
+            filters,
+            job_label,
+            ..self
+        })
     }
 
     fn cols(&self, target: &str) -> &[usize] {
@@ -110,6 +167,27 @@ impl Mapping {
                     continue;
                 }
                 cols.push(i);
+            }
+        }
+        // 表头里没有日期：找样例里大多数格子都像日期的那一列（个人页常常只给部分列写表头）
+        if m.cols("date").is_empty() {
+            let looks = |s: &str| ["dmy", "mdy", "iso"].iter().any(|f| Day::parse_with(s, f).is_ok());
+            let data: Vec<&Vec<String>> = rows.iter().skip(m.header_row).take(30).collect();
+            let width = data.iter().map(|r| r.len()).max().unwrap_or(0).min(MAX_COLS);
+            let best = (0..width)
+                .map(|c| {
+                    let cells: Vec<&str> = data
+                        .iter()
+                        .filter_map(|r| r.get(c))
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    (c, cells.iter().filter(|s| looks(s)).count(), cells.len())
+                })
+                .filter(|(_, hits, n)| *hits >= 2 && hits * 10 >= n * 8)
+                .max_by_key(|(c, hits, _)| (*hits, std::cmp::Reverse(*c)));
+            if let Some((c, _, _)) = best {
+                m.columns.insert("date".into(), vec![c]);
             }
         }
         // 日期格式：看样例里有没有大于 12 的首段
@@ -153,7 +231,10 @@ fn guess_target(h: &str) -> Option<&'static str> {
         "duration"
     } else if has(&["job", "type", "类型", "工作"]) {
         "job"
-    } else if has(&["wage", "payment", "pay", "工资", "报酬"]) {
+    } else if has(&["是否"]) {
+        // “奖励是否安排”之类是状态，不是金额
+        return None;
+    } else if has(&["wage", "payment", "pay", "工资", "报酬", "奖励", "reward", "bonus"]) {
         "pay"
     } else if has(&["cost", "expense", "parking", "gas", "fuel", "费用", "停车", "油"]) {
         "expense"
@@ -183,12 +264,17 @@ pub struct Problem {
     pub message: String,
 }
 
-/// 解析整张表。小计、空行、示例（没有日期也没有标题）静默跳过。
-pub fn parse(rows: &[Vec<String>], m: &Mapping) -> (Vec<Parsed>, Vec<Problem>) {
+/// 解析整张表。小计、空行、示例（没有日期也没有标题）与不满足条件的行静默跳过。
+/// 没有日期列时，`today` 是新行记下的日期（应用前所有者会在预览里看到）。
+pub fn parse(rows: &[Vec<String>], m: &Mapping, today: Day) -> (Vec<Parsed>, Vec<Problem>) {
     let mut out = Vec::new();
     let mut problems = Vec::new();
     let mut seen: HashMap<String, usize> = HashMap::new();
+    let undated = m.cols("date").is_empty();
     for (i, cells) in rows.iter().enumerate().skip(m.header_row) {
+        if !m.filters.iter().all(|f| f.keeps(cells)) {
+            continue;
+        }
         let get = |c: &usize| cells.get(*c).map_or("", |s| s.trim());
         let joined = |t: &str, sep: &str| {
             m.cols(t)
@@ -200,8 +286,16 @@ pub fn parse(rows: &[Vec<String>], m: &Mapping) -> (Vec<Parsed>, Vec<Problem>) {
         };
         let date = joined("date", " ");
         let title = joined("title", " ");
-        let job = joined("job", " ");
-        if date.is_empty() {
+        let job_cell = joined("job", " ");
+        let job = if job_cell.is_empty() {
+            m.job_label.clone()
+        } else {
+            job_cell.clone()
+        };
+        if undated && title.is_empty() && job_cell.is_empty() {
+            continue; // 没有日期列的表：标题和类型都空的是空行或合计
+        }
+        if date.is_empty() && !undated {
             if !title.is_empty() {
                 problems.push(Problem {
                     row: i + 1,
@@ -217,15 +311,19 @@ pub fn parse(rows: &[Vec<String>], m: &Mapping) -> (Vec<Parsed>, Vec<Problem>) {
             label: label.clone(),
             message,
         };
-        let day = match Day::parse_with(&date, &m.date_format) {
-            Ok(d) => d,
-            Err(e) => {
-                problems.push(fail(e.message));
-                continue;
-            }
+        let day = match undated {
+            true => today,
+            false => match Day::parse_with(&date, &m.date_format) {
+                Ok(d) => d,
+                Err(e) => {
+                    problems.push(fail(e.message));
+                    continue;
+                }
+            },
         };
         // 日期看得懂就先占住序号：同一天、同一标题与类型的行里，某一行别的格子暂时写错，不会让后面的行换键
-        let stem = format!("{day}|{}|{}", fold(&title), fold(&job));
+        let when = if undated { UNDATED.to_owned() } else { day.to_string() };
+        let stem = format!("{when}|{}|{}", fold(&title), fold(&job));
         let n = seen.entry(stem.clone()).or_insert(0);
         *n += 1;
         let key = format!("{stem}|{n}");
@@ -351,11 +449,15 @@ pub fn plan(parsed: Vec<Parsed>, problems: Vec<Problem>, existing: &[Existing]) 
         ..Plan::default()
     };
     let mut matched = std::collections::HashSet::new();
-    for row in parsed {
+    for mut row in parsed {
         let Some(e) = by_key.get(row.key.as_str()) else {
             p.added.push(row);
             continue;
         };
+        if row.key.starts_with(UNDATED) {
+            // 表里没有日期：已记下的日期就是它的日期，不随同步那天变化
+            row.facts.date = e.base.date;
+        }
         matched.insert(e.id);
         if e.deleted {
             // 回收站里的条目是所有者有意删掉的：不复活，也不更新
@@ -432,6 +534,10 @@ mod id_str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn today() -> Day {
+        Day::parse("2026-12-21").unwrap()
+    }
 
     fn rows(raw: &[&[&str]]) -> Vec<Vec<String>> {
         raw.iter()
@@ -529,7 +635,7 @@ mod tests {
 
     #[test]
     fn parses_a_real_shaped_install_sheet() {
-        let (parsed, problems) = parse(&install_sheet(), &install_mapping());
+        let (parsed, problems) = parse(&install_sheet(), &install_mapping(), today());
         assert_eq!(parsed.len(), 4);
         let first = &parsed[0];
         assert_eq!(first.key, "2026-07-31|noodle bar 面馆|pos installation|1");
@@ -559,12 +665,13 @@ mod tests {
                 .into_iter()
                 .map(|(t, c)| (t.to_owned(), vec![c]))
                 .collect(),
+            ..Mapping::default()
         };
         let sheet = rows(&[
             &["2026-03-02", "A", "Repair", "oops"],
             &["2026-03-02", "A", "Repair", "10"],
         ]);
-        let (parsed, problems) = parse(&sheet, &m);
+        let (parsed, problems) = parse(&sheet, &m, today());
         assert_eq!(problems.len(), 1);
         assert_eq!(parsed[0].key, "2026-03-02|a|repair|2", "第一行仍占着 |1");
     }
@@ -625,7 +732,7 @@ mod tests {
         ] {
             m.columns.insert(k.into(), v);
         }
-        let (parsed, problems) = parse(&sheet, &m.checked().unwrap());
+        let (parsed, problems) = parse(&sheet, &m.checked().unwrap(), today());
         assert!(problems.is_empty());
         assert_eq!(parsed.len(), 2);
         let f = &parsed[0].facts;
@@ -636,7 +743,7 @@ mod tests {
 
     #[test]
     fn plan_finds_adds_updates_and_gone_rows() {
-        let (parsed, problems) = parse(&install_sheet(), &install_mapping());
+        let (parsed, problems) = parse(&install_sheet(), &install_mapping(), today());
         let existing_of = |p: &Parsed, id: i64| Existing {
             id,
             key: p.key.clone(),
@@ -679,5 +786,171 @@ mod tests {
         // 哈希随内容变化
         assert_ne!(p.hash, same.hash);
         assert_eq!(p.hash, plan(parsed[1..].to_vec(), vec![], &existing).hash);
+    }
+
+    /// 多人共用的奖励登记表的形状（人名、商户、金额都是编的）：没有日期列，一行可能同时有演示与签单两笔奖励。
+    fn reward_sheet() -> Vec<Vec<String>> {
+        rows(&[
+            &[
+                "负责人（扫街）",
+                "客户",
+                "Demo",
+                "Demo销售",
+                "奖励（Demo$30）",
+                "奖励是否安排",
+                "签单",
+                "签单销售",
+                "奖励（签单$70）",
+                "奖励是否安排",
+            ],
+            &["B", "Shop One", "有", "S1", "30", "√"],
+            &["Me", "Shop Two", "无"],
+            &["me ", "Shop Three", "有", "S2", "30", "√", "已签单", "S2", "70"],
+            &[],
+            &["C", "Shop Four", "有", "", "30", "", "已签单", "S1", "70"],
+            &["Me", "Shop Five", "还没，有意向"],
+        ])
+    }
+
+    fn reward_mapping(stage: &str) -> Mapping {
+        let mut m = Mapping::guess(&reward_sheet());
+        m.columns.remove("pay");
+        let (pay, flag) = if stage == "demo" { (4, 2) } else { (8, 6) };
+        m.columns.insert("pay".into(), vec![pay]);
+        m.filters = vec![
+            Filter {
+                column: 0,
+                op: "is".into(),
+                value: "ME".into(),
+            },
+            Filter {
+                column: flag,
+                op: if stage == "demo" { "is" } else { "filled" }.into(),
+                value: if stage == "demo" { "有" } else { "" }.into(),
+            },
+        ];
+        m.job_label = if stage == "demo" {
+            "Demo reward"
+        } else {
+            "Signed reward"
+        }
+        .into();
+        m.checked().unwrap()
+    }
+
+    #[test]
+    fn a_shared_undated_sheet_keeps_only_my_rows_and_splits_stages() {
+        let g = Mapping::guess(&reward_sheet());
+        assert_eq!(g.columns.get("title"), Some(&vec![1]), "客户 → 标题");
+        assert_eq!(
+            g.columns.get("pay"),
+            Some(&vec![4, 8]),
+            "两列奖励是金额，“是否安排”不是"
+        );
+        assert!(!g.columns.contains_key("date"), "没有日期列");
+
+        let (demo, problems) = parse(&reward_sheet(), &reward_mapping("demo"), today());
+        assert!(problems.is_empty(), "{problems:?}");
+        let got: Vec<_> = demo
+            .iter()
+            .map(|p| (p.facts.title.as_str(), p.facts.pay, p.key.as_str()))
+            .collect();
+        assert_eq!(got, [("Shop Three", Some(3_000), "undated|shop three|demo reward|1")]);
+        assert_eq!(demo[0].facts.date, today(), "新行记为同步那天");
+
+        let (signed, _) = parse(&reward_sheet(), &reward_mapping("signed"), today());
+        let got: Vec<_> = signed.iter().map(|p| (p.facts.title.as_str(), p.facts.pay)).collect();
+        assert_eq!(got, [("Shop Three", Some(7_000))]);
+
+        // 下次同步（另一天）：已记下的日期不变，计划为“不变”
+        let existing = vec![Existing {
+            id: 1,
+            key: demo[0].key.clone(),
+            base: demo[0].facts.clone(),
+            deleted: false,
+            missing: false,
+            linked: true,
+        }];
+        let (later, _) = parse(
+            &reward_sheet(),
+            &reward_mapping("demo"),
+            Day::parse("2027-01-05").unwrap(),
+        );
+        let p = plan(later, vec![], &existing);
+        assert_eq!((p.unchanged, p.updated.len(), p.added.len()), (1, 0, 0));
+    }
+
+    #[test]
+    fn guesses_the_date_column_from_values_when_the_header_has_none() {
+        let sheet = rows(&[
+            &[
+                "Flyer numbers 1-100",
+                "",
+                "",
+                "",
+                "km",
+                "",
+                "",
+                "hours",
+                "Parking",
+                "Payment",
+                "Gas",
+            ],
+            &[
+                "19/08/2026",
+                "3:00 PM-5:00 PM",
+                "Main Rd",
+                "13 Stores",
+                "14 km",
+                "",
+                "",
+                "2",
+                "8",
+                "47.9",
+                "11.9",
+            ],
+            &[
+                "20/08/2026",
+                "3:00 PM-5:00 PM",
+                "Side St",
+                "13 Stores",
+                "13 km",
+                "",
+                "",
+                "2",
+                "6.5",
+                "47.9",
+                "11.05",
+            ],
+            &["", "", "", "", "", "", "", "", "30", "95.8", "22.95"],
+        ]);
+        let m = Mapping::guess(&sheet);
+        assert_eq!(m.header_row, 1);
+        assert_eq!(m.columns.get("date"), Some(&vec![0]));
+        assert_eq!(m.date_format, "dmy");
+        assert_eq!(m.columns.get("pay"), Some(&vec![9]));
+        assert_eq!(m.columns.get("expense"), Some(&vec![8, 10]));
+    }
+
+    #[test]
+    fn row_conditions_are_checked() {
+        let mut m = install_mapping();
+        m.filters = vec![Filter {
+            column: 0,
+            op: "like".into(),
+            value: String::new(),
+        }];
+        assert!(m.clone().checked().is_err());
+        m.filters = vec![
+            Filter {
+                column: 0,
+                op: "filled".into(),
+                value: "ignored".into()
+            };
+            5
+        ];
+        assert!(m.clone().checked().is_err());
+        m.filters.truncate(1);
+        assert_eq!(m.checked().unwrap().filters[0].value, "", "无需值的条件不存值");
     }
 }

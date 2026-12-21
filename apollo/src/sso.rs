@@ -292,14 +292,16 @@ pub struct SheetsResult {
     pub bound: bool,
     pub connected: bool,
     pub rows: Vec<Vec<String>>,
+    pub tabs: Vec<String>,
 }
 
-/// Sheets 的一次操作：status、start、finish、read、disconnect。
+/// Sheets 的一次操作：status、start、finish、read、tabs、disconnect。
 pub enum SheetsAction<'a> {
     Status,
     Start,
     Finish { state: &'a str, code: &'a str },
     Read { spreadsheet: &'a str, range: &'a str },
+    Tabs { spreadsheet: &'a str },
     Disconnect,
 }
 
@@ -430,6 +432,11 @@ pub async fn sheets(apollo: &Apollo, account: AccountId, action: SheetsAction<'_
             out.rows = read_sheet(apollo, config, &refresh, spreadsheet, range).await?;
             out.connected = true;
         }
+        SheetsAction::Tabs { spreadsheet } => {
+            let refresh = connection.ok_or(AppError::Forbidden)?;
+            out.tabs = read_tabs(apollo, config, &refresh, spreadsheet).await?;
+            out.connected = true;
+        }
         SheetsAction::Disconnect => unreachable!("handled above"),
     }
     Ok(out)
@@ -464,17 +471,8 @@ pub fn spreadsheet_reference(raw: &str) -> AppResult<(String, Option<String>)> {
     Ok((id, key))
 }
 
-async fn read_sheet(
-    apollo: &Apollo,
-    config: &crate::oauth::ProviderConfig,
-    refresh: &str,
-    spreadsheet: &str,
-    range: &str,
-) -> AppResult<Vec<Vec<String>>> {
-    let (id, key) = spreadsheet_reference(spreadsheet)?;
-    if range.is_empty() || range.len() > 200 {
-        return Err(AppError::Invalid);
-    }
+/// 用刷新令牌换一个短期访问令牌。
+async fn access_token(apollo: &Apollo, config: &crate::oauth::ProviderConfig, refresh: &str) -> AppResult<String> {
     let token: Value = apollo
         .web
         .post(
@@ -495,15 +493,30 @@ async fn read_sheet(
         .json()
         .await
         .map_err(AppError::unavailable)?;
-    let access = token["access_token"].as_str().ok_or(AppError::Forbidden)?;
+    token["access_token"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or(AppError::Forbidden)
+}
+
+/// 对一张表格发一次只读 GET：`path` 接在表格 id 之后（如 `["values", range]`），带上查询参数。
+async fn sheets_get(
+    apollo: &Apollo,
+    config: &crate::oauth::ProviderConfig,
+    refresh: &str,
+    spreadsheet: &str,
+    path: &[&str],
+    query: &[(&str, &str)],
+) -> AppResult<Value> {
+    let (id, key) = spreadsheet_reference(spreadsheet)?;
+    let access = access_token(apollo, config, refresh).await?;
     let mut url = Url::parse("https://sheets.googleapis.com/v4/spreadsheets/").expect("static");
     url.path_segments_mut()
         .expect("base")
         .pop_if_empty()
-        .extend([id.as_str(), "values", range]);
-    url.query_pairs_mut()
-        .append_pair("majorDimension", "ROWS")
-        .append_pair("valueRenderOption", "FORMATTED_VALUE");
+        .push(&id)
+        .extend(path);
+    url.query_pairs_mut().extend_pairs(query);
     let mut request = apollo.web.get(url).bearer_auth(access);
     if let Some(key) = key {
         request = request.header("X-Goog-Drive-Resource-Keys", format!("{id}/{key}"));
@@ -516,7 +529,46 @@ async fn read_sheet(
         404 | 403 => return Err(AppError::NotFound),
         code => return Err(AppError::unavailable(format!("Google Sheets status {code}"))),
     }
-    let body: Value = response.json().await.map_err(AppError::unavailable)?;
+    response.json().await.map_err(AppError::unavailable)
+}
+
+/// 工作表（标签页）的名字，按表格里的顺序。只取属性，不取数据。
+async fn read_tabs(
+    apollo: &Apollo,
+    config: &crate::oauth::ProviderConfig,
+    refresh: &str,
+    spreadsheet: &str,
+) -> AppResult<Vec<String>> {
+    let body = sheets_get(
+        apollo,
+        config,
+        refresh,
+        spreadsheet,
+        &[],
+        &[("fields", "sheets.properties.title")],
+    )
+    .await?;
+    Ok(body["sheets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s["properties"]["title"].as_str().map(str::to_owned))
+        .take(200)
+        .collect())
+}
+
+async fn read_sheet(
+    apollo: &Apollo,
+    config: &crate::oauth::ProviderConfig,
+    refresh: &str,
+    spreadsheet: &str,
+    range: &str,
+) -> AppResult<Vec<Vec<String>>> {
+    if range.is_empty() || range.len() > 200 {
+        return Err(AppError::Invalid);
+    }
+    let query = [("majorDimension", "ROWS"), ("valueRenderOption", "FORMATTED_VALUE")];
+    let body = sheets_get(apollo, config, refresh, spreadsheet, &["values", range], &query).await?;
     let cell = |v: &Value| {
         v.as_str()
             .map(str::to_owned)

@@ -206,6 +206,9 @@ async fn sheets(
             spreadsheet: &req.spreadsheet,
             range: &req.range,
         },
+        "tabs" => SheetsAction::Tabs {
+            spreadsheet: &req.spreadsheet,
+        },
         "disconnect" => SheetsAction::Disconnect,
         _ => return Err(Fail(AppError::NotFound)),
     };
@@ -220,6 +223,7 @@ async fn sheets(
         bound: r.bound,
         connected: r.connected,
         rows: r.rows,
+        tabs: r.tabs,
     }))
 }
 

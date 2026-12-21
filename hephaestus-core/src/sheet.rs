@@ -234,6 +234,37 @@ impl Mapping {
                 m.columns.insert("date".into(), vec![c]);
             }
         }
+        // 没有标题也没有类型（个人页常常只给金额列写表头）：用样例认。
+        // 大多数格子以字母开头的第一列是标题（地点、客户），其余带字母的列（时段、店数、公里）是明细。
+        if m.cols("title").is_empty() && m.cols("job").is_empty() {
+            let data: Vec<&Vec<String>> = rows.iter().skip(m.header_row).take(30).collect();
+            let width = data.iter().map(|r| r.len()).max().unwrap_or(0).min(MAX_COLS);
+            let used: Vec<usize> = m.columns.values().flatten().copied().collect();
+            let share = |c: usize, ok: &dyn Fn(&str) -> bool| {
+                let cells: Vec<&str> = data
+                    .iter()
+                    .filter_map(|r| r.get(c))
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let hits = cells.iter().filter(|s| ok(s)).count();
+                hits >= 2 && hits * 10 >= cells.len() * 8
+            };
+            let words = |s: &str| s.chars().next().is_some_and(char::is_alphabetic);
+            let lettered = |s: &str| s.chars().any(char::is_alphabetic);
+            let free: Vec<usize> = (0..width).filter(|c| !used.contains(c)).collect();
+            if let Some(&title) = free.iter().find(|&&c| share(c, &words)) {
+                m.columns.insert("title".into(), vec![title]);
+                let detail: Vec<usize> = free
+                    .iter()
+                    .copied()
+                    .filter(|&c| c != title && share(c, &lettered))
+                    .collect();
+                if !detail.is_empty() && m.cols("detail").is_empty() {
+                    m.columns.insert("detail".into(), detail);
+                }
+            }
+        }
         // 日期格式：看样例里有没有大于 12 的首段
         let date_col = m.cols("date").first().copied();
         if let Some(c) = date_col {
@@ -1188,7 +1219,9 @@ mod tests {
                 "47.9",
                 "11.05",
             ],
+            &["", "", "", "", "", "", "", "", "", "0", ""],
             &["", "", "", "", "", "", "", "", "30", "95.8", "22.95"],
+            &["", "", "", "", "", "", "", "", "", "", "148.75"],
         ]);
         let m = Mapping::guess(&sheet);
         assert_eq!(m.header_row, 1);
@@ -1196,6 +1229,14 @@ mod tests {
         assert_eq!(m.date_format, "dmy");
         assert_eq!(m.columns.get("pay"), Some(&vec![9]));
         assert_eq!(m.columns.get("expense"), Some(&vec![8, 10]));
+        assert_eq!(m.columns.get("title"), Some(&vec![2]));
+        assert_eq!(m.columns.get("detail"), Some(&vec![1, 3, 4]));
+        assert_eq!(m.columns.get("duration"), Some(&vec![7]));
+        // 认出来的映射直接能用：两行导入，小计行静默跳过，没有问题
+        let (got, problems) = parse(&sheet, &m, Day::parse("2026-12-01").unwrap());
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].facts.title, "Main Rd");
     }
 
     #[test]

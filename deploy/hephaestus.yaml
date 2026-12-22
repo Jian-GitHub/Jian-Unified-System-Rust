@@ -55,7 +55,7 @@ spec:
       securityContext: { runAsUser: 10004, runAsGroup: 10004, runAsNonRoot: true, fsGroup: 10004 }
       initContainers:
         - name: migrate
-          image: docker.io/library/hephaestus:fp-62f3c670eff3
+          image: docker.io/library/hephaestus:fp-791813f1d1c0
           imagePullPolicy: IfNotPresent
           args: ["--migrate-only"]
           env:
@@ -68,7 +68,7 @@ spec:
           volumeMounts: [{ name: config, mountPath: /etc/hephaestus, readOnly: true }]
       containers:
         - name: hephaestus
-          image: docker.io/library/hephaestus:fp-62f3c670eff3
+          image: docker.io/library/hephaestus:fp-791813f1d1c0
           imagePullPolicy: IfNotPresent
           env:
             - { name: PGUSER, valueFrom: { secretKeyRef: { name: db-hephaestus, key: user } } }

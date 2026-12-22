@@ -52,7 +52,7 @@ spec:
       securityContext: { runAsUser: 10005, runAsGroup: 10005, runAsNonRoot: true, fsGroup: 10005 }
       initContainers:
         - name: migrate
-          image: docker.io/library/apollo:fp-ea738d47b97a
+          image: docker.io/library/apollo:fp-71988786ce87
           imagePullPolicy: IfNotPresent
           args: ["--migrate-only"]
           env:
@@ -65,7 +65,7 @@ spec:
           volumeMounts: [{ name: config, mountPath: /etc/apollo, readOnly: true }]
       containers:
         - name: apollo
-          image: docker.io/library/apollo:fp-ea738d47b97a
+          image: docker.io/library/apollo:fp-71988786ce87
           imagePullPolicy: IfNotPresent
           env:
             - { name: PGUSER, valueFrom: { secretKeyRef: { name: db-apollo, key: user } } }

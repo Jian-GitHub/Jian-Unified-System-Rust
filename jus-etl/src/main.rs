@@ -129,7 +129,7 @@ async fn main() -> anyhow::Result<()> {
     let config: Config = toml::from_str(&std::fs::read_to_string(&path).with_context(|| format!("read {path}"))?)
         .with_context(|| format!("parse {path}"))?;
     let k = &config.apollo.keys;
-    let vault = ::apollo::crypto::Vault::new(&k.email_public, &k.email_private, &k.email_index)?;
+    let vault = k.vault()?;
 
     let pg_pool = PgPool::connect(&config.database_url)
         .await

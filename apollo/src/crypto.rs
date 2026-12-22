@@ -67,25 +67,28 @@ fn decode_key(raw: &str, what: &'static str) -> Result<Vec<u8>, KeyError> {
 pub struct Vault {
     public: EncapsulationKey,
     private: DecapsulationKey,
+    /// 退役的私钥：只解不封。换密钥时留到 [`crate::store::reseal`] 把旧信封全部重封为止。
+    retired: Vec<DecapsulationKey>,
     index_key: Vec<u8>,
 }
 
+fn private_key(raw: &str) -> Result<DecapsulationKey, KeyError> {
+    let raw = decode_key(raw, "email private key")?;
+    let raw = raw.as_slice().try_into().map_err(|_| KeyError("email private key"))?;
+    Ok(DecapsulationKey::from_bytes(raw))
+}
+
 impl Vault {
-    pub fn new(public: &str, private: &str, index_key: &str) -> Result<Self, KeyError> {
+    pub fn new(public: &str, private: &str, retired: &[String], index_key: &str) -> Result<Self, KeyError> {
         let public_raw = decode_key(public, "email public key")?;
-        let private_raw = decode_key(private, "email private key")?;
         let public = EncapsulationKey::from_bytes(
             public_raw
                 .as_slice()
                 .try_into()
                 .map_err(|_| KeyError("email public key"))?,
         );
-        let private = DecapsulationKey::from_bytes(
-            private_raw
-                .as_slice()
-                .try_into()
-                .map_err(|_| KeyError("email private key"))?,
-        );
+        let private = private_key(private)?;
+        let retired = retired.iter().map(|k| private_key(k)).collect::<Result<_, _>>()?;
         if private.encapsulation_key() != &public {
             return Err(KeyError("email key pair mismatch"));
         }
@@ -96,6 +99,7 @@ impl Vault {
         Ok(Self {
             public,
             private,
+            retired,
             index_key,
         })
     }
@@ -125,7 +129,23 @@ impl Vault {
         STANDARD.encode(out)
     }
 
+    /// 先试当前私钥，再试退役的；AES-GCM 的认证标签保证用错密钥只会失败，不会解出乱码。
     pub fn open(&self, envelope: &str) -> Option<String> {
+        std::iter::once(&self.private)
+            .chain(&self.retired)
+            .find_map(|key| Self::open_with(key, envelope))
+    }
+
+    /// 旧信封换成当前密钥封的新信封。已经是当前密钥封的返回 `Ok(None)`；所有密钥都解不开是错误。
+    pub fn reseal(&self, envelope: &str) -> Result<Option<String>, KeyError> {
+        if Self::open_with(&self.private, envelope).is_some() {
+            return Ok(None);
+        }
+        let plain = self.open(envelope).ok_or(KeyError("no key opens this envelope"))?;
+        Ok(Some(self.seal(&plain)))
+    }
+
+    fn open_with(private: &DecapsulationKey, envelope: &str) -> Option<String> {
         const NONCE: usize = 12;
         const KEM: usize = 1088;
         let raw = STANDARD
@@ -133,7 +153,7 @@ impl Vault {
             .ok()
             .filter(|r| envelope.len() <= 8192 && r.len() >= NONCE + KEM + 16)?;
         let ciphertext = raw[NONCE..NONCE + KEM].try_into().ok()?;
-        let shared = self.private.decapsulate(ciphertext).ok()?;
+        let shared = private.decapsulate(ciphertext).ok()?;
         let key = Sha256::digest(shared.as_slice());
         let cipher = Aes256Gcm::new_from_slice(&key).ok()?;
         let plain = cipher
@@ -355,7 +375,7 @@ pub(crate) mod tests {
 
     pub fn vault() -> Vault {
         let (public, private) = Vault::generate();
-        Vault::new(&public, &private, &STANDARD.encode([7u8; 32])).unwrap()
+        Vault::new(&public, &private, &[], &STANDARD.encode([7u8; 32])).unwrap()
     }
 
     #[test]
@@ -376,6 +396,25 @@ pub(crate) mod tests {
         let last = raw.len() - 1;
         raw[last] ^= 1;
         assert_eq!(v.open(&STANDARD.encode(raw)), None);
+    }
+
+    #[test]
+    fn retired_keys_open_but_never_seal() {
+        let index = STANDARD.encode([7u8; 32]);
+        let ((old_pub, old), (new_pub, new)) = (Vault::generate(), Vault::generate());
+        let before = Vault::new(&old_pub, &old, &[], &index).unwrap();
+        let during = Vault::new(&new_pub, &new, &[old], &index).unwrap();
+        let after = Vault::new(&new_pub, &new, &[], &index).unwrap();
+
+        let envelope = before.seal("jian@example.com");
+        assert_eq!(during.open(&envelope).as_deref(), Some("jian@example.com"));
+        assert_eq!(after.open(&envelope), None);
+        assert!(after.reseal(&envelope).is_err(), "没有旧私钥就不能重封，也不能悄悄丢掉");
+
+        let fresh = during.reseal(&envelope).unwrap().expect("旧信封需要重封");
+        assert_eq!(after.open(&fresh).as_deref(), Some("jian@example.com"));
+        assert_eq!(before.open(&fresh), None);
+        assert_eq!(during.reseal(&fresh).unwrap(), None, "已经是新信封");
     }
 
     #[test]

@@ -75,6 +75,9 @@ pub struct Config {
 pub struct Keys {
     pub email_public: String,
     pub email_private: String,
+    /// 退役的邮箱私钥：只解不封，`apollo --reseal` 跑完就删掉。
+    #[serde(default)]
+    pub retired_email_private: Vec<String>,
     pub email_index: String,
     pub signing: String,
     pub previous_signing: Option<String>,
@@ -83,6 +86,17 @@ pub struct Keys {
     pub retired_public: Vec<String>,
     /// OAuth 浏览器绑定 Cookie 的 HMAC 密钥。
     pub cookie: String,
+}
+
+impl Keys {
+    pub fn vault(&self) -> Result<Vault, crypto::KeyError> {
+        Vault::new(
+            &self.email_public,
+            &self.email_private,
+            &self.retired_email_private,
+            &self.email_index,
+        )
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -120,7 +134,7 @@ pub struct Apollo {
 impl Apollo {
     pub fn new(db: PgPool, config: Config) -> anyhow::Result<Arc<Self>> {
         let k = &config.keys;
-        let vault = Vault::new(&k.email_public, &k.email_private, &k.email_index)?;
+        let vault = k.vault()?;
         let tokens = Tokens::new(
             &k.signing,
             &k.retired_public,
@@ -322,6 +336,7 @@ impl Config {
             keys: Keys {
                 email_public,
                 email_private,
+                retired_email_private: Vec::new(),
                 email_index: random(),
                 signing: Tokens::generate_seed(),
                 previous_signing: None,
@@ -369,8 +384,12 @@ pub(crate) mod flow {
     }
 
     impl Client {
-        pub async fn new(mut config: Config) -> Option<Self> {
-            let db = database().await?;
+        pub async fn new(config: Config) -> Option<Self> {
+            Some(Self::on(database().await?, config))
+        }
+
+        /// 用指定的库（自己建库的测试用）。
+        pub fn on(db: PgPool, mut config: Config) -> Self {
             config.sso_clients.push(sso::ClientConfig {
                 id: "hephaestus".into(),
                 redirect_uris: vec!["https://h.test/callback".into()],
@@ -378,10 +397,10 @@ pub(crate) mod flow {
                 enabled: true,
             });
             let apollo = Apollo::new(db, config).expect("apollo");
-            Some(Self {
+            Self {
                 router: apollo.router(),
                 apollo,
-            })
+            }
         }
 
         pub async fn call(&self, path: &str, token: Option<&str>, body: Value) -> (StatusCode, Value) {
@@ -430,6 +449,80 @@ pub(crate) mod flow {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(body.get("data").is_none(), "no envelope: {body}");
         body["code"].as_str().unwrap().to_owned()
+    }
+
+    /// 换邮箱密钥：重封之后只凭新私钥就能登录、读资料、读 Google 授权；缺旧私钥时整体回滚。
+    /// 在自己的库里跑：重封是全库操作，不能碰别的测试的数据。
+    #[tokio::test]
+    async fn reseal_moves_every_envelope_to_the_new_key() {
+        use sqlx::{AssertSqlSafe, Executor, postgres::PgConnectOptions};
+        let Ok(url) = std::env::var("JUS_TEST_DATABASE_URL") else {
+            return;
+        };
+        let admin = PgPool::connect(&url).await.unwrap();
+        let reset = "DROP DATABASE IF EXISTS apollo_reseal WITH (FORCE)";
+        admin.execute(reset).await.unwrap();
+        admin.execute("CREATE DATABASE apollo_reseal").await.unwrap();
+        let options: PgConnectOptions = url.parse().unwrap();
+        let db = PgPool::connect_with(options.database("apollo_reseal")).await.unwrap();
+        hermes::db::migrate_schema(&db, "apollo").await.unwrap();
+
+        let old = Config::ephemeral("https://id.test");
+        let before = Client::on(db.clone(), old.clone());
+        let email = unique_email();
+        let reg = json!({"email": email, "password": PW, "confirm_password": PW, "language": "zh"});
+        before.ok("/v1/account/registration", None, reg).await;
+        let vault = old.keys.vault().unwrap();
+        for sql in [
+            "UPDATE apollo.account SET notification_email = $1",
+            "INSERT INTO apollo.contact (account_id, kind, value, value_index) SELECT id, 1, $1, 'e' FROM apollo.account",
+            "INSERT INTO apollo.contact (account_id, kind, value, value_index, phone_region)
+             SELECT id, 2, left($1, 0) || '+6421000000', 'p', 'NZ' FROM apollo.account",
+            "INSERT INTO apollo.google_connection (account_id, identity_id, refresh) SELECT id, 1, $1 FROM apollo.account",
+        ] {
+            let q = sqlx::query(AssertSqlSafe(sql)).bind(vault.seal("n@example.com"));
+            q.execute(&db).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+
+        let mut new = old.clone();
+        (new.keys.email_public, new.keys.email_private) = Vault::generate();
+        let no_old_key = store::reseal(&db, &new.keys.vault().unwrap()).await;
+        assert!(no_old_key.is_err());
+        let mut during = new.clone();
+        during.keys.retired_email_private = vec![old.keys.email_private.clone()];
+        let both = during.keys.vault().unwrap();
+        assert_eq!(store::reseal(&db, &both).await.unwrap(), (4, 0));
+        assert_eq!(store::reseal(&db, &both).await.unwrap(), (0, 4), "可以重复运行");
+
+        let after = Client::on(db.clone(), new.clone());
+        let login = json!({"email": email, "password": PW});
+        after.ok("/v1/account/login", None, login).await;
+        let only_new = new.keys.vault().unwrap();
+        let envelopes: Vec<String> = sqlx::query_scalar(
+            "SELECT login_email FROM apollo.account UNION ALL SELECT notification_email FROM apollo.account
+             UNION ALL SELECT value FROM apollo.contact WHERE kind = 1
+             UNION ALL SELECT refresh FROM apollo.google_connection",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        let plain: Vec<_> = envelopes
+            .iter()
+            .map(|e| only_new.open(e).expect("new key opens"))
+            .collect();
+        assert_eq!(
+            plain,
+            [email.as_str(), "n@example.com", "n@example.com", "n@example.com"]
+        );
+        assert!(envelopes.iter().all(|e| vault.open(e).is_none()), "旧私钥一封也解不开");
+        let phone: String = sqlx::query_scalar("SELECT value FROM apollo.contact WHERE kind = 2")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(phone, "+6421000000", "电话是明文，不动");
+
+        db.close().await;
+        admin.execute(reset).await.unwrap();
     }
 
     #[tokio::test]

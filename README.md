@@ -355,7 +355,12 @@ JQUANTUM_CONFIG=jquantum-api.toml cargo run -p jquantum --bin jquantum-api   # J
 HEPHAESTUS_CONFIG=hephaestus.toml cargo run -p hephaestus --bin hephaestus     # Hephaestus 作为独立服务
 APOLLO_CONFIG=apollo.toml cargo run -p apollo --bin apollo                       # Apollo 作为独立服务
 
-# 切换：先演练，读报告，再加 --commit。[apollo.keys] 的邮箱密钥必须沿用 Go 版的 ML-KEM 密钥。
+# 换邮箱密钥（不停机）：keygen 生成新的一对，旧私钥移到 retired_email_private，重启 apollo；
+# 全部旧实例退出后运行下面这条，两次都成功且第二次 resealed=0，再删掉 retired_email_private 并重启。
+# email_index 不能跟着换：它是登录邮箱的查找键，换了就找不到账户。
+APOLLO_CONFIG=apollo.toml cargo run -p apollo --bin apollo -- --reseal
+
+# 切换：先演练，读报告，再加 --commit。[apollo.keys] 要能解开 Go 版的信封：Go 版的 ML-KEM 私钥放在 email_private 或 retired_email_private。
 JUS_CONFIG=jus.toml cargo run -p jus-etl -- --apollo mysql://… --hephaestus mysql://… \
     --jquantum mysql://… --jquantum-dir /path/to/BaseUserDir
 ```

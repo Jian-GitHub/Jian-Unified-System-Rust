@@ -3,6 +3,7 @@
 //! 用法（配置文件由 APOLLO_CONFIG 指定，默认 ./apollo.toml）：
 //!   apollo                 启动服务
 //!   apollo --migrate-only  只迁移 apollo schema 就退出（k8s 的 initContainer）
+//!   apollo --reseal        换邮箱密钥：把 `retired_email_private` 封的数据重封成当前密钥，然后退出
 //!   apollo --version       打印版本就退出（镜像冒烟，不读配置、不连网络）
 //!
 //! 两个监听端口：`listen` 是对外的接口（入口网关路由到这里），`internal_listen` 是只给集群内其他服务的
@@ -77,19 +78,20 @@ fn ignored_sections(text: &str) -> Vec<&'static str> {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let migrate_only = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        [] => false,
-        ["--migrate-only"] => true,
+    let (migrate_only, reseal) = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => (false, false),
+        ["--migrate-only"] => (true, false),
+        ["--reseal"] => (false, true),
         ["--version"] => {
             println!("apollo {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
-        _ => bail!("usage: apollo [--migrate-only | --version]"),
+        _ => bail!("usage: apollo [--migrate-only | --reseal | --version]"),
     };
     let path = std::env::var("APOLLO_CONFIG").unwrap_or_else(|_| "apollo.toml".into());
     let text = std::fs::read_to_string(&path).with_context(|| format!("read {path}"))?;
     let config: Config = toml::from_str(&text).with_context(|| format!("parse {path}"))?;
-    let (_guard, metrics) = if migrate_only {
+    let (_guard, metrics) = if migrate_only || reseal {
         telemetry::logs_only();
         (None, None)
     } else {
@@ -106,6 +108,11 @@ async fn main() -> anyhow::Result<()> {
             .await
             .context("migrate the apollo schema")?;
         tracing::info!("apollo migrations done");
+        return Ok(());
+    }
+    if reseal {
+        let (resealed, current) = apollo::store::reseal(&db, &config.apollo.keys.vault()?).await?;
+        tracing::info!(resealed, current, "envelopes now use the current email key");
         return Ok(());
     }
     match hermes::db::pending(&db, SCHEMA).await {

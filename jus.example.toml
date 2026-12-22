@@ -20,6 +20,7 @@ grant_days = 90            # 子系统令牌有效期
 [apollo.keys]
 email_public = "…"         # ML-KEM-768 公钥（Base64），与 Go 版兼容
 email_private = "…"
+# retired_email_private = ["…"]   # 换邮箱密钥时的旧私钥：只解不封；`apollo --reseal` 重封完数据就删掉
 email_index = "…"          # 邮箱盲索引的 HMAC 密钥
 signing = "…"              # Ed25519 种子：账户令牌与子系统令牌
 # previous_signing = "…"   # 轮换期间仍接受的旧签名密钥（种子）

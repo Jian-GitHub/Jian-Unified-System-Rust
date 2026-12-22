@@ -3,6 +3,7 @@
 //! 只属于一个功能的查询（子系统令牌、SSO 会话、Sheets 授权）写在那个功能的文件里。
 //! 内核类型不实现 serde（内核保持纯粹），所以事件与 JSON 的互译集中写在这里。
 
+use anyhow::Context;
 use apollo_core::account::{Account, Avatar, Contact, ContactId, ContactValue, Phone};
 use apollo_core::ceremony::{Ceremony, CeremonyId, CeremonyKind};
 use apollo_core::credential::{CredentialEvent, CredentialSet, SignInMethod, VerifiedPasskey};
@@ -14,7 +15,7 @@ use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use jus_kernel::{AccountId, Timestamp};
 use serde_json::{Value, json};
-use sqlx::{PgConnection, PgPool, Row};
+use sqlx::{AssertSqlSafe, PgConnection, PgPool, Row};
 use time::OffsetDateTime;
 
 use crate::crypto::Vault;
@@ -368,6 +369,53 @@ pub fn region_str(r: Region) -> String {
 
 pub fn parse_region(raw: &str) -> Region {
     CountryCode::parse(raw).map(Region::Known).unwrap_or(Region::Unknown)
+}
+
+/// 库里所有用邮箱密钥封的信封：表、主键、列。新增信封列时加在这里，否则换密钥会漏掉它。
+const ENVELOPES: [(&str, &str, &str); 4] = [
+    ("account", "id", "login_email"),
+    ("account", "id", "notification_email"),
+    ("contact", "id", "value"),
+    ("google_connection", "account_id", "refresh"),
+];
+
+/// 换邮箱密钥：把退役私钥封的信封全部换成当前密钥封的，返回（重封的，本来就是新的）。
+///
+/// 全部在一个事务里：有一封解不开就整体回滚。每封换完当场解开核对。可以重复运行，服务不用停。
+pub async fn reseal(db: &PgPool, vault: &Vault) -> anyhow::Result<(usize, usize)> {
+    let (mut resealed, mut current) = (0, 0);
+    let mut tx = db.begin().await?;
+    for (table, key, column) in ENVELOPES {
+        let filter = if table == "contact" { "AND kind = 1" } else { "" };
+        let select = format!(
+            "SELECT {key}, {column} FROM apollo.{table} WHERE {column} IS NOT NULL {filter} ORDER BY {key} FOR UPDATE"
+        );
+        for row in sqlx::query(AssertSqlSafe(select)).fetch_all(&mut *tx).await? {
+            let (id, old): (i64, String) = (row.get(0), row.get(1));
+            let Some(new) = vault
+                .reseal(&old)
+                .with_context(|| format!("apollo.{table}.{column}, {key} {id}"))?
+            else {
+                current += 1;
+                continue;
+            };
+            // 再问一次 reseal：`None` 说明新信封只凭当前私钥就能解开。
+            anyhow::ensure!(
+                vault.reseal(&new)?.is_none() && vault.open(&new) == vault.open(&old),
+                "resealed envelope differs"
+            );
+            sqlx::query(AssertSqlSafe(format!(
+                "UPDATE apollo.{table} SET {column} = $2 WHERE {key} = $1"
+            )))
+            .bind(id)
+            .bind(new)
+            .execute(&mut *tx)
+            .await?;
+            resealed += 1;
+        }
+    }
+    tx.commit().await?;
+    Ok((resealed, current))
 }
 
 pub async fn load_profile(db: &mut PgConnection, vault: &Vault, account: AccountId) -> AppResult<Profile> {

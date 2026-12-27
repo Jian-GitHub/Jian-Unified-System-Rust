@@ -103,6 +103,13 @@ jobs:
           echo "jquantum-core depends on: $deps"
           [ "$deps" = "serde serde_json " ] || { echo "::error::jquantum-core dependencies changed"; exit 1; }
 
+      - name: argus-core dependency whitelist
+        run: |
+          deps=$(cargo tree -p argus-core -e normal --depth 1 --prefix none --locked \
+            | tail -n +2 | awk '{print $1}' | sort -u | tr '\n' ' ')
+          echo "argus-core depends on: $deps"
+          [ "$deps" = "serde " ] || { echo "::error::argus-core dependencies changed"; exit 1; }
+
       - name: jus-contracts dependency whitelist
         run: |
           deps=$(cargo tree -p jus-contracts -e normal --depth 1 --prefix none --locked \
@@ -145,6 +152,18 @@ jobs:
             echo "::error::hephaestus must not depend on other services, found: $bad"; exit 1
           fi
 
+      # Argus 单独部署（argus）：监控不能连带编进被它监控的服务。机器上的探针更不该认识 JUS 的任何东西，除了 argus-core。
+      - name: argus depends on no other service
+        run: |
+          deps=$(cargo tree -p argus -e normal --prefix none --locked | awk '{print $1}' | sort -u)
+          if bad=$(echo "$deps" | grep -xE 'apollo(-core|-guard)?|hephaestus(-core)?|jquantum(-core)?|hermes-svc'); then
+            echo "::error::argus must not depend on other services, found: $bad"; exit 1
+          fi
+          deps=$(cargo tree -p argus-agent -e normal --prefix none --locked | awk '{print $1}' | sort -u)
+          if bad=$(echo "$deps" | grep -xE 'jus-.*|hermes(-svc)?|sqlx|axum'); then
+            echo "::error::argus-agent must stay small, found: $bad"; exit 1
+          fi
+
       # Apollo 单独部署（apollo）：只有身份与认证，不能连带编进 Hermes 管理端（发信）或别的业务服务。
       # 管理端经 Apollo 的内部接口取封好的信；单体里的进程内装配在 jus-server。
       - name: apollo depends on no other service
@@ -158,7 +177,7 @@ jobs:
       - name: kernel purity
         run: |
           # 注释行（// 与 //!）不算。
-          if grep -rnE '\basync\b|\bunsafe\b|std::(fs|net|process|thread)|SystemTime|Instant' jus-kernel/src jus-contracts/src apollo-core/src hephaestus-core/src jquantum-core/src \
+          if grep -rnE '\basync\b|\bunsafe\b|std::(fs|net|process|thread)|SystemTime|Instant' jus-kernel/src jus-contracts/src apollo-core/src hephaestus-core/src jquantum-core/src argus-core/src \
             | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//'; then
             echo "::error::kernel and contract crates must stay pure (see spec/apollo.md)"; exit 1
           fi

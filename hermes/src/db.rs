@@ -56,7 +56,7 @@ pub async fn connect(c: &Config) -> sqlx::Result<PgPool> {
 /// 各服务的 schema，按依赖顺序：其他 schema 的外键指向 `apollo.account`，
 /// `jquantum.event_outbox`、`jquantum.revocation_snapshot` 以 Apollo、Hephaestus 的同名表为模板（`LIKE`）。
 /// 过渡期的单体（jus-server）按这个顺序全部迁移；拆开的服务只迁移自己的，部署顺序同样是 Apollo 在前。
-pub const SCHEMAS: [&str; 4] = ["apollo", "hephaestus", "jquantum", "hermes"];
+pub const SCHEMAS: [&str; 5] = ["apollo", "hephaestus", "jquantum", "hermes", "argus"];
 
 /// 一个 schema 的迁移：`migrations/<schema>/`，编进二进制，应用记录在 `<schema>._sqlx_migrations`。
 /// 不认识的名字返回 None（名字因此只能来自 [`SCHEMAS`]，可以直接拼进 SQL）。
@@ -71,6 +71,7 @@ pub fn migrator(schema: &str) -> Option<Migrator> {
         "hephaestus" => sqlx::migrate!("../migrations/hephaestus"),
         "jquantum" => sqlx::migrate!("../migrations/jquantum"),
         "hermes" => sqlx::migrate!("../migrations/hermes"),
+        "argus" => sqlx::migrate!("../migrations/argus"),
         _ => return None,
     };
     m.set_ignore_missing(true);

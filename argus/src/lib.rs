@@ -1,0 +1,274 @@
+//! Argus：服务器与服务监控面板的后端。规格见 `spec/argus.md`，判定规则都在 `argus-core`。
+//!
+//! 机器上的探针（`argus-agent`）每 3 秒主动上报；面板把最新读数留在内存里推给浏览器，每分钟的平均值落库。
+//! 实时状态在内存里，所以只能跑一个副本；重启后几秒内由探针重新填满，已经报过的事从账本里恢复，不会重报。
+//!
+//! 本文件：配置、内存里的世界（[`World`]）、从库里装载、后台的节拍。
+//! `session`：登录与管理员名单；`fleet`：服务器、探针上报、实时推送与历史；
+//! `services`：服务探测与可用率；`alerts`：规则、事件、通知。独立服务的组合根是 `main.rs`。
+
+pub mod alerts;
+pub mod fleet;
+pub mod services;
+pub mod session;
+
+#[cfg(test)]
+mod flow;
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use argus_core::watch::Watch;
+use axum::Router;
+use rand_core::{OsRng, RngCore};
+use serde::Deserialize;
+use sqlx::PgPool;
+use tokio::sync::watch;
+
+/// 本服务的事件发件箱：告警邮件经它请求 Hermes 发送。
+pub const EVENTS: hermes::outbox::Outbox = hermes::outbox::Outbox::new("argus");
+
+/// `[argus]` 配置段。
+#[derive(Clone, Deserialize)]
+pub struct Config {
+    /// 在 Apollo `sso_clients` 里登记的客户端 id。
+    #[serde(default = "default_client")]
+    pub client_id: String,
+    /// Apollo 账户站上的授权页。
+    pub authorize_url: String,
+    /// 面板前端的源，例如 `https://argus.example.com`。
+    pub public_url: String,
+    /// 签名登录 Cookie 的密钥，至少 32 个字符。
+    pub state_secret: String,
+    /// 能进面板的 Apollo 账户 id。告警邮件发给第一个。
+    pub admins: Vec<u64>,
+    /// 探针上报的地址（直达本服务，不经前端的代理）。
+    pub agent_url: String,
+    /// 安装脚本的地址，拼进“添加服务器”的命令里。
+    #[serde(default = "default_install")]
+    pub install_url: String,
+    /// Prometheus 兼容的查询地址；给了才有“指标”这种探测。
+    pub metrics_url: Option<String>,
+    /// 通知用的语言：`zh` 或 `en`。
+    #[serde(default = "default_language")]
+    pub language: String,
+    /// 通知里的时刻按这个时区写（相对 UTC 的分钟数）。
+    #[serde(default)]
+    pub utc_offset_minutes: i32,
+}
+
+fn default_client() -> String {
+    "argus".into()
+}
+fn default_language() -> String {
+    "zh".into()
+}
+fn default_install() -> String {
+    "https://raw.githubusercontent.com/Jian-GitHub/Jian-Unified-System-Rust/main/deploy/argus-agent/install.sh".into()
+}
+
+pub struct Argus {
+    pub(crate) db: PgPool,
+    pub(crate) config: Config,
+    pub(crate) apollo: session::ApolloLink,
+    pub(crate) http: reqwest::Client,
+    pub(crate) prober: argus_agent::Prober,
+    world: Mutex<World>,
+    /// 最新一帧，推给所有打开着的浏览器。
+    pub(crate) live: watch::Sender<Arc<str>>,
+    reloading: tokio::sync::Mutex<()>,
+    started: i64,
+}
+
+/// 内存里的世界：配置（库里那份的镜像）加上只有内存里才有的实时状态。锁从不跨越 await。
+#[derive(Default)]
+pub(crate) struct World {
+    pub servers: BTreeMap<i64, fleet::Server>,
+    pub services: BTreeMap<i64, services::Service>,
+    pub rules: BTreeMap<i64, alerts::Rule>,
+    pub channels: Vec<alerts::Channel>,
+    /// (规则, 服务器) → 持续判定。
+    pub watches: HashMap<(i64, i64), Watch>,
+    /// 探测任务表的版本；从启动时刻起步，重启后探针手里的旧表一定对不上。
+    pub tasks_rev: u64,
+}
+
+pub(crate) fn now() -> i64 {
+    time::OffsetDateTime::now_utc().unix_timestamp()
+}
+
+pub(crate) fn random_hex() -> String {
+    let mut b = [0u8; 32];
+    OsRng.fill_bytes(&mut b);
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// 排队写库的活。
+enum Job {
+    Book(alerts::Event),
+    Flush(i64),
+    Prune,
+}
+
+impl Argus {
+    /// 装配并从库里装载。库必须已经迁移好。
+    pub async fn new(db: PgPool, apollo_url: &str, mut config: Config) -> anyhow::Result<Arc<Self>> {
+        if config.state_secret.len() < 32 {
+            anyhow::bail!("argus.state_secret needs at least 32 characters");
+        }
+        if config.admins.is_empty() {
+            anyhow::bail!("argus.admins is empty: nobody could sign in");
+        }
+        for u in [&config.authorize_url, &config.public_url, &config.agent_url] {
+            url::Url::parse(u)?;
+        }
+        config.public_url = config.public_url.trim_end_matches('/').to_owned();
+        config.agent_url = config.agent_url.trim_end_matches('/').to_owned();
+        let a = Arc::new(Self {
+            db,
+            config,
+            apollo: session::ApolloLink::new(apollo_url)?,
+            prober: argus_agent::Prober::new()?,
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?,
+            world: Mutex::new(World {
+                tasks_rev: now() as u64 * 1000,
+                ..World::default()
+            }),
+            live: watch::Sender::new("".into()),
+            reloading: tokio::sync::Mutex::new(()),
+            started: now(),
+        });
+        a.reload().await?;
+        a.restore_watches().await?;
+        Ok(a)
+    }
+
+    pub(crate) fn world(&self) -> MutexGuard<'_, World> {
+        self.world.lock().expect("not poisoned")
+    }
+
+    /// 从库里重读全部配置，保留每个对象已有的实时状态。每次改动之后调用一遍，内存与库因此不会各说各话。
+    pub(crate) async fn reload(&self) -> sqlx::Result<()> {
+        // 一次一个：否则先读到旧数据的那次可能后写入，把刚做的改动盖掉。
+        let _turn = self.reloading.lock().await;
+        let servers = fleet::load(&self.db).await?;
+        let services = services::load(&self.db).await?;
+        let rules = alerts::load(&self.db).await?;
+        let channels = alerts::channels(&self.db).await?;
+        let mut guard = self.world();
+        let w = &mut *guard;
+        let mut old = std::mem::take(&mut w.servers);
+        w.servers = servers
+            .into_iter()
+            .map(|s| {
+                let was = old.remove(&s.id);
+                (s.id, s.keep(was))
+            })
+            .collect();
+        let mut old = std::mem::take(&mut w.services);
+        w.services = services
+            .into_iter()
+            .map(|s| {
+                let was = old.remove(&s.id);
+                (s.id, s.keep(was))
+            })
+            .collect();
+        w.rules = rules.into_iter().map(|r| (r.id, r)).collect();
+        let (rules, servers) = (&w.rules, &w.servers);
+        w.watches
+            .retain(|(r, s), _| servers.contains_key(s) && rules.get(r).is_some_and(|r| r.covers(*s)));
+        w.channels = channels;
+        w.tasks_rev += 1;
+        Ok(())
+    }
+
+    pub fn router(self: &Arc<Self>) -> Router {
+        let browser = Router::new()
+            .merge(session::routes())
+            .merge(fleet::routes())
+            .merge(services::routes())
+            .merge(alerts::routes())
+            .layer(axum::middleware::from_fn_with_state(self.clone(), session::guard));
+        browser
+            .merge(fleet::agent_routes())
+            .layer(axum::extract::DefaultBodyLimit::max(1 << 20))
+            .with_state(self.clone())
+    }
+
+    /// 后台：判定与推送（每 2 秒）、写库、面板自己的探测（每秒看一次谁到点了）。
+    ///
+    /// 写库单独排队：数据库卡住时，画面照样刷新，告警照样判定、照样发。
+    pub fn spawn(self: &Arc<Self>) {
+        let (jobs, mut queue) = tokio::sync::mpsc::unbounded_channel::<Job>();
+        let a = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(2));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut minute = now() / 60;
+            loop {
+                tick.tick().await;
+                let t = now();
+                let events = a.judge(t);
+                a.push(t);
+                a.announce(&events);
+                for e in events {
+                    let _ = jobs.send(Job::Book(e));
+                }
+                if t / 60 != minute {
+                    let _ = jobs.send(Job::Flush(minute * 60));
+                    if (t / 60) % 60 == 0 {
+                        let _ = jobs.send(Job::Prune);
+                    }
+                    minute = t / 60;
+                }
+            }
+        });
+        let a = self.clone();
+        tokio::spawn(async move {
+            while let Some(job) = queue.recv().await {
+                let what = match &job {
+                    Job::Book(_) => "incident",
+                    Job::Flush(_) => "samples",
+                    Job::Prune => "pruning",
+                };
+                let result = match job {
+                    Job::Book(e) => a.book(&e).await,
+                    Job::Flush(minute) => a.flush(minute).await,
+                    Job::Prune => a.prune().await,
+                };
+                if let Err(e) = result {
+                    tracing::error!(error = %e, what, "database write failed");
+                }
+            }
+        });
+        let a = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                a.probe_due(now());
+            }
+        });
+    }
+
+    async fn prune(&self) -> sqlx::Result<()> {
+        for sql in [
+            "DELETE FROM argus.sample WHERE at < now() - interval '30 days'",
+            "DELETE FROM argus.slot WHERE at < now() - interval '31 days'",
+            "DELETE FROM argus.incident WHERE closed_at < now() - interval '180 days'",
+        ] {
+            sqlx::query(sql).execute(&self.db).await?;
+        }
+        Ok(())
+    }
+
+    /// 刚启动时探针还没来得及上报，不能据此说谁离线了。
+    pub(crate) fn settled(&self, now: i64) -> bool {
+        now - self.started >= 60
+    }
+}

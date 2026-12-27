@@ -1,0 +1,72 @@
+# 机器上的探针 argus-agent：静态二进制（musl），任何发行版都能跑。在各架构的原生 runner 上构建。
+# 产物放在一个滚动的 Release `argus-agent` 里，deploy/argus-agent/install.sh 从那里下载：
+#   argus-agent-<x86_64|aarch64>-linux.tar.gz 与 .sha256
+# 内容指纹（tools/fingerprint.sh argus-agent）没变就不重新构建；每个指纹另留一个 Release argus-agent-fp-<指纹>，供回退。
+name: argus-agent
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["argus-core/**", "argus-agent/**", "Cargo.toml", "Cargo.lock", "tools/fingerprint.sh", ".github/workflows/argus-agent.yml"]
+
+permissions: {}
+
+concurrency:
+  group: argus-agent
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, arch: x86_64 }
+          - { runner: ubuntu-24.04-arm, arch: aarch64 }
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write   # 创建 Release
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+      FILE: argus-agent-${{ matrix.arch }}-linux.tar.gz
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.arch }}-unknown-linux-musl
+
+      - name: fingerprint
+        run: |
+          fp=$(bash tools/fingerprint.sh argus-agent)
+          echo "FP=$fp" >> "$GITHUB_ENV"
+          if gh release view "argus-agent-fp-$fp" --json assets --jq '.assets[].name' 2>/dev/null | grep -qx "$FILE.sha256"; then
+            echo "SKIP=true" >> "$GITHUB_ENV"
+            echo "argus-agent-fp-$fp 已存在，复用" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: build
+        if: env.SKIP != 'true'
+        run: |
+          sudo apt-get update && sudo apt-get install -y musl-tools
+          cargo build --release --locked -p argus-agent --bin argus-agent --target "$TARGET"
+          "target/$TARGET/release/argus-agent" --version
+          "target/$TARGET/release/argus-agent" --once
+          if file "target/$TARGET/release/argus-agent" | grep -q "dynamically linked"; then
+            echo "::error::argus-agent must be static"; exit 1
+          fi
+
+      - name: release
+        if: env.SKIP != 'true'
+        run: |
+          strip "target/$TARGET/release/argus-agent"
+          tar -C "target/$TARGET/release" -czf "$FILE" argus-agent
+          sha256sum "$FILE" > "$FILE.sha256"
+          for tag in "argus-agent-fp-$FP" argus-agent; do
+            gh release create "$tag" --title "$tag" --target "$GITHUB_SHA" --latest=false \
+              --notes "Argus 探针的静态二进制。安装见 deploy/argus-agent/install.sh" 2>/dev/null || true
+            gh release upload "$tag" "$FILE" "$FILE.sha256" --clobber
+          done

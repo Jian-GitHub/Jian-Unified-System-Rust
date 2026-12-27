@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 迁移只做扩展且不可变（README「迁移规则」）。迁移按服务分目录：migrations/<schema>/，schema 是
-# apollo、hephaestus、jquantum、hermes 之一；migrations/legacy/ 是拆分前的七条，原样冻结。
+# apollo、hephaestus、jquantum、hermes、argus 之一；migrations/legacy/ 是拆分前的七条，原样冻结。
 #   1. 已有的迁移文件不许修改、删除、改名；
 #   2. 新迁移只能加在服务目录里，不许含破坏性语句，除非文件里有一行 `-- contract: <理由>`（收缩期，旧版本已全部下线）；
 #   3. 新迁移只建、改本服务 schema 里的对象；
@@ -10,7 +10,7 @@
 set -euo pipefail
 
 base=${1:?usage: tools/check-migrations.sh <base-commit>}
-schemas='apollo|hephaestus|jquantum|hermes'
+schemas='apollo|hephaestus|jquantum|hermes|argus'
 fail=0
 error() {
   echo "::error file=$1::$2"

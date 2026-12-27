@@ -52,6 +52,15 @@ jquantum/           JQuantum 外壳；不依赖 apollo 与 hephaestus（CI 检�
   auth.rs           令牌校验三选一：在线（单体注入）、本地验签 + 吊销快照、影子比较
   main.rs           独立服务 jquantum-api：--migrate-only、/healthz、/readyz、本地验签
   worker.rs         计算节点：心跳、取作业、mpicxx 编译、mpirun 执行
+argus-core/         Argus 纯内核（监控面板，规格 spec/argus.md）：探针与面板的线上契约、滚动平均
+  watch.rs          告警规则、服务健康、“持续多久才算数”的判定
+argus-agent/        机器上的探针（静态二进制，只上报、不监听、不执行命令）；探测的执行也给面板用
+argus/              Argus 面板的后端；不依赖别的服务（CI 检查）
+  session.rs        经 Apollo SSO 登录、管理员名单
+  fleet.rs          服务器、探针上报、实时推送（SSE）与历史曲线
+  services.rs       服务探测、可用率与延迟
+  alerts.rs         规则、事件账本、通知（Webhook 与邮件）
+  flow.rs           端到端测试
 hermes/             通信基座：每个服务都链接它；不依赖任何业务上下文、apollo-guard 与 hermes-svc（CI 检查）
   db.rs             连接池（超时、application_name）与回滚安全的启动迁移：按 schema 迁移、从拆分前的记录基线
   http.rs           HTTP 外壳：错误与信封、请求体、活动审计、客户端 IP、恒定时间比较
@@ -68,9 +77,9 @@ hermes-svc/         Hermes 的服务：管理端与家里的发信端，二进�
   main.rs           hermes 二进制：--role=manager [--migrate-only]|sender、render、nats-config、keygen-seal、keygen-nkey（特性 cli）
 jus-etl/            一次性迁移 Go 版 MySQL → PostgreSQL（默认演练并回滚，打印报告）
   apollo.rs         账户重放成凭证事件、Passkey 格式转换、联系方式加密
-migrations/         PostgreSQL 迁移：每个服务一个目录、一个 schema（apollo/ hephaestus/ jquantum/ hermes/），
+migrations/         PostgreSQL 迁移：每个服务一个目录、一个 schema（apollo/ hephaestus/ jquantum/ hermes/ argus/），
                     legacy/ 是拆分前的七条（冻结，只供基线与回滚）
-deploy/             镜像（jus-server、apollo、jquantum-api、hephaestus、JQuantum 计算节点、Hermes）与 k8s 清单
+deploy/             镜像（jus-server、apollo、jquantum-api、hephaestus、argus、JQuantum 计算节点、Hermes）与 k8s 清单
 jus.example.toml    配置样例
 spec/apollo.md      Apollo 的全部不变量，一个文件写完
 ```
@@ -204,6 +213,36 @@ otlp_endpoint = "http://otel-collector.observability:4318"
 （hephaestus → apollo:8081 的两条已是 active）→ 部署 hephaestus（ServiceAccount `hephaestus`）→ 网关把 Hephaestus 的
 `/api/v1/` 路由从 jus-server 切过去。回滚就是把路由切回 jus-server：会话都在 Apollo 里，谁签发的都通用。
 
+## Argus
+
+服务器与服务监控面板，独立服务 `argus`（镜像 `deploy/argus.Dockerfile`，清单与上线步骤 `deploy/argus.yaml`）。
+规则见 `spec/argus.md`。配置（`ARGUS_CONFIG`）：
+
+```toml
+database_url = "postgres://postgres.jus.svc:5432/jus"   # 用户名与口令来自环境变量 PGUSER、PGPASSWORD
+[apollo]
+internal_url = "http://apollo-internal.jus.svc:8081"
+[argus]
+authorize_url = "https://account.example.com/authorize"
+public_url = "https://argus.example.com"                # 前端；/api 由它代理到本服务
+agent_url = "https://argus-api.example.com"             # 探针直达本服务的地址
+state_secret = "…"                                      # 至少 32 个字符
+admins = [1]                                            # Apollo 账户 id；名单外的人登录时，日志里会写出他的 id
+metrics_url = "http://victoria-metrics.observability:8428"   # 可选：开启“指标”探测
+language = "zh"                                         # 通知的语言
+utc_offset_minutes = 720                                # 通知里的时区
+[bus]                                                   # 可选：邮件通知
+url = "nats://nats.jus.svc:4222"
+nkey_file = "/etc/argus/nats.nkey"
+name = "argus"
+[telemetry]
+otlp_endpoint = "http://otel-collector.observability:4318"
+```
+
+机器上的探针：在面板里“添加服务器”，复制给出的命令到那台机器上执行（`deploy/argus-agent/install.sh`，要求 systemd）。
+二进制由 `.github/workflows/argus-agent.yml` 构建，x86_64 与 aarch64，静态链接。同一条脚本不带密钥再跑一次就是升级，
+`--uninstall` 卸载干净。
+
 ## Apollo 独立部署
 
 Apollo 可以作为独立服务 `apollo` 部署（镜像 `deploy/apollo.Dockerfile`），单独发布、单独回滚。它只有身份与认证：
@@ -272,6 +311,7 @@ Apollo 停机时其他服务的表现：
 |---|---|
 | hephaestus | 已确认过的会话：读请求用缓存到 15 分钟，写请求 60 秒后 503；新登录失败 |
 | jquantum-api | 已缓存的公钥照常验签；吊销快照跟随 NATS KV，不依赖 Apollo，提交与取结果照常；只是拿不到新令牌 |
+| argus | 已确认过的会话可以继续看到 1 小时，改设置 60 秒后 503；探测、告警与 Webhook 照常；新登录失败 |
 | hermes（管理端） | 取封好的信失败（2 秒超时），信留在账本里按退避重试，72 小时内 Apollo 回来就补发；入账照常 |
 | hermes（发信端） | 无信可发，心跳照常 |
 | jus-server（第 3 步之前） | 它自己承载一份 Apollo，不受影响；第 2 步之后流量不到它 |
@@ -288,7 +328,7 @@ Apollo 停机时其他服务的表现：
 | `<r>` | 是，池的两倍 | 本 schema 的 DML、序列取值，迁移记录只读；`statement_timeout`、事务内空闲 30 秒 | 服务本身 |
 
 `<r>` 是 apollo（池 8）、hephaestus（6，statement_timeout 60 秒：导入时同一所有者的写在咨询锁上等）、jquantum（4）、
-hermes（4），其余 15 秒。运行时角色没有任何跨 schema 的权限：外键以表的属主身份执行，所以 Apollo 删账户能级联
+hermes（4）、argus（4），其余 15 秒。运行时角色没有任何跨 schema 的权限：外键以表的属主身份执行，所以 Apollo 删账户能级联
 到别的 schema，别的服务插入引用 `apollo.account` 的行也不需要读它。库的 CONNECT、TEMPORARY 从 PUBLIC 收回。
 
 `hermes::db::migrate_schema` 在已是最新时不发任何 DDL（运行时角色也能走），镜像 `public._sqlx_migrations` 在角色碰不到
@@ -316,7 +356,7 @@ jquantum-api、hermes-manager、nats，按上面各节写的降级表检查其�
 （`tools/check-migrations.sh`）：
 
 - **每个服务只迁移自己的 schema**：迁移放在 `migrations/<schema>/`，应用记录在 `<schema>._sqlx_migrations`
-  （`hermes::db::migrate_schema`）。依赖顺序是 apollo → hephaestus → jquantum → hermes（外键指向 `apollo.account`，
+  （`hermes::db::migrate_schema`）。依赖顺序是 apollo → hephaestus → jquantum → hermes → argus（外键指向 `apollo.account`，
   部分表以 Apollo、Hephaestus 的同名表为模板）：过渡期的 jus-server 按这个顺序全部迁移，拆开的服务部署时 Apollo 在前。
   新迁移只建、改本服务 schema 里的对象。
 - **已有迁移不可变**：已合入的迁移文件不许修改、删除、改名；要改结构就加一条新迁移。
@@ -354,6 +394,8 @@ JUS_CONFIG=jus.toml cargo run -p jus-server -- worker   # JQuantum 计算节点�
 JQUANTUM_CONFIG=jquantum-api.toml cargo run -p jquantum --bin jquantum-api   # JQuantum 接口作为独立服务
 HEPHAESTUS_CONFIG=hephaestus.toml cargo run -p hephaestus --bin hephaestus     # Hephaestus 作为独立服务
 APOLLO_CONFIG=apollo.toml cargo run -p apollo --bin apollo                       # Apollo 作为独立服务
+ARGUS_CONFIG=argus.toml cargo run -p argus --bin argus                           # Argus 面板的后端
+ARGUS_URL=http://localhost:8080 ARGUS_KEY=… cargo run -p argus-agent             # 探针（--once 只打印本机读数）
 
 # 换邮箱密钥（不停机）：keygen 生成新的一对，旧私钥移到 retired_email_private，重启 apollo；
 # 全部旧实例退出后运行下面这条，两次都成功且第二次 resealed=0，再删掉 retired_email_private 并重启。

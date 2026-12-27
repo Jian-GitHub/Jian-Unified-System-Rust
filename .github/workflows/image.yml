@@ -41,6 +41,7 @@ env:
       {"image": "apollo", "packages": "apollo", "dockerfile": "deploy/apollo.Dockerfile", "archs": ["arm64"], "smoke": "apollo --version", "legacy_tarball": false},
       {"image": "hephaestus", "packages": "hephaestus", "dockerfile": "deploy/hephaestus.Dockerfile", "archs": ["arm64"], "smoke": "hephaestus --version", "legacy_tarball": false},
       {"image": "jquantum-api", "packages": "jquantum", "dockerfile": "deploy/jquantum-api.Dockerfile", "archs": ["arm64"], "smoke": "jquantum-api --version", "legacy_tarball": false},
+      {"image": "argus", "packages": "argus", "dockerfile": "deploy/argus.Dockerfile", "archs": ["arm64"], "smoke": "argus --version", "legacy_tarball": false},
       {"image": "jus-server", "packages": "jus-server jus-etl", "dockerfile": "deploy/Dockerfile",
        "archs": ["arm64"], "smoke": "jus-server keygen", "legacy_tarball": true},
       {"image": "hermes", "packages": "hermes-svc", "dockerfile": "deploy/hermes.Dockerfile",

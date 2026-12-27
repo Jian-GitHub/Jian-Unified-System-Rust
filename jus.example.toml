@@ -56,6 +56,12 @@ id = "hephaestus"
 redirect_uris = ["https://hephaestus.example.com/api/v1/auth/callback"]
 scope = 4
 
+# Argus（监控面板）是独立服务，自己的配置见 README「Argus」；这里只登记它的登录。
+# [[apollo.sso_clients]]
+# id = "argus"
+# redirect_uris = ["https://argus.example.com/api/v1/auth/callback"]
+# scope = 4
+
 [hephaestus]
 client_id = "hephaestus"                                  # 与上面的 sso_clients 对应
 authorize_url = "https://account.example.com/authorize"   # Apollo 账户站的授权页

@@ -1,0 +1,13 @@
+[package]
+name = "argus-core"
+description = "Argus 纯内核：探针与面板之间的线上契约、告警与服务状态的判定；无 async、无 I/O、不读时钟"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true

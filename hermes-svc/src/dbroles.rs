@@ -266,7 +266,7 @@ mod tests {
         assert!(text.starts_with("-- h\n"));
         assert_eq!(text, sql(""), "确定性");
         let ids: Vec<_> = services().map(|(i, _)| i.id).collect();
-        assert_eq!(ids, ["apollo", "hephaestus", "jquantum-api", "hermes-manager"]);
+        assert_eq!(ids, ["apollo", "hephaestus", "jquantum-api", "argus", "hermes-manager"]);
         for (_, db) in services() {
             assert!(hermes::db::SCHEMAS.contains(&db.schema), "{}", db.schema);
             assert!(identifier(db.role) && identifier(&format!("{}_migrator", db.role)));
@@ -330,10 +330,14 @@ mod tests {
                 assert!(references, "{line}");
             }
         }
-        // Hephaestus、JQuantum、Hermes 的表有外键指向 apollo.account；Apollo 不引用别人。
+        // Hephaestus、JQuantum、Hermes 的表有外键指向 apollo.account；Apollo 与 Argus 不引用别人。
         for (i, db) in services() {
             let refs: Vec<_> = db.references.iter().map(|(t, c)| format!("{t}.{c}")).collect();
-            let want: &[&str] = if i.id == "apollo" { &[] } else { &["apollo.account.id"] };
+            let want: &[&str] = if matches!(i.id, "apollo" | "argus") {
+                &[]
+            } else {
+                &["apollo.account.id"]
+            };
             assert_eq!(refs, want, "{}", i.id);
         }
     }
@@ -579,6 +583,16 @@ mod tests {
                             .enqueue(&mut tx, "events.jquantum.test.v1", 1, &serde_json::json!({}))
                             .await
                             .map_err(err("jquantum outbox"))?;
+                    }
+                    "argus" => {
+                        sqlx::query("INSERT INTO argus.server (name, key_hash) VALUES ('dbroles', '\\x00')")
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(err("argus server"))?;
+                        hermes::outbox::Outbox::new("argus")
+                            .enqueue(&mut tx, "events.argus.test.v1", 1, &serde_json::json!({}))
+                            .await
+                            .map_err(err("argus outbox"))?;
                     }
                     _ => {
                         let id = jus_kernel::AccountId::new(account as u64).ok_or("account id")?;

@@ -1,0 +1,43 @@
+[package]
+name = "argus"
+description = "Argus：服务器与服务监控面板的后端（独立服务）；经 Apollo 的内部接口登录"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "argus"
+path = "src/main.rs"
+
+[dependencies]
+argus-core.workspace = true
+argus-agent.workspace = true
+hermes = { workspace = true, features = ["telemetry"] }
+jus-kernel.workspace = true
+jus-contracts.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
+futures-util.workspace = true
+hmac.workspace = true
+rand_core.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+time.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+toml.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+# 端到端测试用真实的 Apollo（内部路由挂在真实的 TCP 端口上）；正常依赖里没有它。
+apollo.workspace = true
+http-body-util.workspace = true
+tower.workspace = true

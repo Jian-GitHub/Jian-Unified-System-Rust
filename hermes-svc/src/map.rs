@@ -136,6 +136,9 @@ const APOLLO_PORTS: &[Port] = &[
     port(METRICS, "http", Exposure::Monitoring),
 ];
 
+/// 每个服务的存活与就绪探针。
+const HEALTH: &[&str] = &["/healthz", "/readyz"];
+
 /// 外键都指向 `apollo.account (id)`（`ON DELETE CASCADE`）：属主为将来的迁移保留 REFERENCES。
 /// 运行时角色不需要它：外键检查以被引用表属主的身份执行（见 `crate::dbroles`）。
 const ACCOUNT_FK: &[(&str, &str)] = &[("apollo.account", "id")];
@@ -238,6 +241,64 @@ pub const MAP: &[Identity] = &[
             pool: 4,
             statement_timeout_s: 15,
             references: ACCOUNT_FK,
+        }),
+    },
+    Identity {
+        id: "argus",
+        role: "服务器与服务监控面板；会话经 Apollo 的 SSO；告警邮件请求发信",
+        workloads: &["argus"],
+        hosts: &[],
+        nats_user: Some("argus"),
+        bus: Some(Bus::Service(BusUse {
+            verifies_tokens: false,
+            writes_revocations: false,
+            requests_mail: true,
+        })),
+        ports: APP_PORTS,
+        calls: &[
+            nats("事件发件箱转发"),
+            // argus/src/session.rs；路径见 jus_contracts::internal::SSO_*_ROUTE。
+            Call {
+                to: "apollo",
+                port: INTERNAL,
+                method: "POST",
+                paths: &["/internal/v1/sso/*"],
+                planned: false,
+                why: "SSO：exchange 授权码、introspect 会话（带有界缓存）、revoke 登出",
+            },
+            // 面板里登记的集群内 HTTP 探测只到得了这两个路径。
+            Call {
+                to: "apollo",
+                port: PUBLIC,
+                method: "GET",
+                paths: HEALTH,
+                planned: false,
+                why: "服务探测",
+            },
+            Call {
+                to: "hephaestus",
+                port: PUBLIC,
+                method: "GET",
+                paths: HEALTH,
+                planned: false,
+                why: "服务探测",
+            },
+            Call {
+                to: "jquantum-api",
+                port: PUBLIC,
+                method: "GET",
+                paths: HEALTH,
+                planned: false,
+                why: "服务探测",
+            },
+        ],
+        // 只读写 argus.*，不引用别的 schema。
+        db: Some(Db {
+            schema: "argus",
+            role: "argus",
+            pool: 4,
+            statement_timeout_s: 15,
+            references: &[],
         }),
     },
     Identity {
@@ -633,7 +694,11 @@ mod tests {
                 .iter()
                 .map(|(f, _)| f.id)
                 .collect();
-            assert_eq!(callers, ["hephaestus", "hephaestus", "hermes-manager"], "{callee}");
+            assert_eq!(
+                callers,
+                ["hephaestus", "hephaestus", "argus", "hermes-manager"],
+                "{callee}"
+            );
         }
         let union = of("jus-server");
         for part in ["apollo", "hephaestus", "jquantum", "hermes-manager"] {

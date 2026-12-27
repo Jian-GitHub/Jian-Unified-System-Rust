@@ -1,0 +1,22 @@
+[package]
+name = "argus-agent"
+description = "Argus 的探针：采集本机指标、执行面板派来的探测，主动上报；不监听端口，不执行命令"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# 库部分（probe）也给面板用：面板自己就是一个探测点。装在每台机器上，所以不依赖 hermes（数据库、总线）与任何服务。
+[dependencies]
+argus-core.workspace = true
+anyhow.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde_json.workspace = true
+surge-ping.workspace = true
+sysinfo.workspace = true
+tokio = { workspace = true, features = ["net", "sync"] }
+x509-parser.workspace = true

@@ -556,6 +556,7 @@ spec:
             assert_eq!(ports_for(p, &sa("hermes-manager")), ["8081"], "{name}");
             assert_eq!(ports_for(p, &sa("hephaestus")), ["8081"], "{name}");
             assert_eq!(ports_for(p, &sa("jquantum-api")), ["8080"], "{name}: 只取 JWKS");
+            assert_eq!(ports_for(p, &sa("argus")), ["8080", "8081"], "{name}: SSO 与探测");
             assert_eq!(
                 ports_for(p, "cluster.local/ns/observability/sa/victoria-metrics"),
                 ["9464"]
@@ -590,7 +591,14 @@ spec:
             ports_for(nats, "cluster.local/ns/observability/sa/victoria-metrics"),
             ["8222"]
         );
-        for id in ["apollo", "hephaestus", "jquantum-api", "hermes-manager", "jus-server"] {
+        for id in [
+            "apollo",
+            "hephaestus",
+            "jquantum-api",
+            "argus",
+            "hermes-manager",
+            "jus-server",
+        ] {
             assert_eq!(ports_for(nats, &sa(id)), ["4222"], "{id}");
         }
         assert!(
@@ -606,9 +614,14 @@ spec:
         assert_eq!(tcp.unwrap()["to"][0]["operation"].as_object().unwrap().len(), 1);
         // 独立的管理端没有入站端口：没有 ALLOW，只受 allow-nothing 约束。
         assert!(all.iter().all(|d| d["metadata"]["name"] != "hermes-manager"));
-        // Hephaestus 与 JQuantum 只对网关与监测开放。
-        let heph = policy(&all, "hephaestus");
-        assert_eq!(heph["spec"]["rules"].as_array().unwrap().len(), 2);
+        // Hephaestus 与 JQuantum 只对网关、监测与 Argus 的健康探测开放；Argus 自己只对前两者。
+        for (id, rules) in [("hephaestus", 3), ("jquantum-api", 3), ("argus", 2)] {
+            assert_eq!(
+                policy(&all, id)["spec"]["rules"].as_array().unwrap().len(),
+                rules,
+                "{id}"
+            );
+        }
     }
 
     #[test]
@@ -649,6 +662,7 @@ spec:
         for needle in [
             "| `hermes-manager` | `apollo` | 8081 | POST | `/internal/v1/accounts/*` | active |",
             "| `hephaestus` | `apollo` | 8081 | POST | `/internal/v1/sso/*` | active |",
+            "| `argus` | `hephaestus` | 8080 | GET | `/healthz` `/readyz` | active |",
             "| `jquantum-api` | `apollo` | 8080 | GET | `/.well-known/jwks.json` | active |",
             "| `hermes-sender` | `nats` | 8443 |",
             "| `jquantum-api` | jquantum-api | — | `jquantum` |",

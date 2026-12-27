@@ -167,6 +167,36 @@ impl Browser {
     }
 }
 
+/// 手机应用登录：网页那一套走完，拿一次性的码换一把长期钥匙。
+async fn sign_in(app: &Router, apollo: &Router, token: &str) -> String {
+    use base64::Engine;
+    use sha2::Digest;
+    let verifier = random_hex();
+    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(&verifier));
+    let back = login_to(app, apollo, token, &format!("app={challenge}")).await;
+    assert_eq!(cookie(&back, "argus_session"), None, "手机不留网页会话");
+    let to = back.headers[header::LOCATION].to_str().unwrap();
+    let code = to.strip_prefix("argus://signed-in?code=").unwrap();
+    let claim = |verifier: &str| {
+        let body = json!({ "code": code, "verifier": verifier, "name": " Jian's iPhone ", "model": "iPhone17,1" });
+        let r = Request::post("/api/v1/phone/claim").header("content-type", "application/json");
+        send(app, r.body(HttpBody::from(body.to_string())).unwrap())
+    };
+    let made = claim(&verifier).await;
+    assert_eq!(made.status, StatusCode::OK, "{}", made.json);
+    assert_eq!(claim(&verifier).await.status, StatusCode::UNAUTHORIZED, "码只能用一次");
+    made.json["data"]["token"].as_str().unwrap().to_owned()
+}
+
+async fn on_phone(app: &Router, key: &str, method: &str, path: &str, body: Value) -> Reply {
+    let r = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("content-type", "application/json");
+    let r = r.header("authorization", format!("Bearer {key}"));
+    send(app, r.body(HttpBody::from(body.to_string())).unwrap()).await
+}
+
 /// 外人眼里的面板是空的；他猜得到编号也没用。他自己加的东西照常能用，但只到得了公网，也不会惊动别人。
 async fn not_theirs(a: &Arc<Argus>, s: &Browser, server: i64, service: i64, channel: i64, rule: i64) {
     assert_eq!(s.get("/api/v1/session").await["metrics"], false);
@@ -296,7 +326,11 @@ async fn not_theirs(a: &Arc<Argus>, s: &Browser, server: i64, service: i64, chan
 
 /// 浏览器走一遍登录，返回回调的结果。`apollo` 是账户站的对外接口。
 async fn login(app: &Router, apollo: &Router, token: &str) -> Reply {
-    let start = Request::get("/api/v1/auth/start?return_to=/servers/1");
+    login_to(app, apollo, token, "return_to=/servers/1").await
+}
+
+async fn login_to(app: &Router, apollo: &Router, token: &str, how: &str) -> Reply {
+    let start = Request::get(format!("/api/v1/auth/start?{how}"));
     let start = send(app, start.body(HttpBody::empty()).unwrap()).await;
     let to = url::Url::parse(start.headers[header::LOCATION].to_str().unwrap()).unwrap();
     let q: HashMap<String, String> = to.query_pairs().into_owned().collect();
@@ -546,6 +580,55 @@ async fn the_whole_story() {
     let tested = b.put_new(&format!("/api/v1/channels/{channel}/test"), json!({})).await;
     assert_eq!(tested["ok"], true, "{tested}");
 
+    // ── 手机应用：只能看；登记了 Bark 就跟着响 ──
+    let rung: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let ear = rung.clone();
+    let bark = serve(Router::new().route(
+        "/AbCdEf123456",
+        post(move |axum::Json(v): axum::Json<Value>| async move {
+            ear.lock().unwrap().push(v);
+        }),
+    ))
+    .await;
+    let phone = sign_in(&app, &site, &mine).await;
+    let seen = on_phone(&app, &phone, "GET", "/api/v1/snapshot", json!({})).await;
+    assert_eq!(seen.json["data"]["servers"][0]["name"], "tokyo");
+    let who = on_phone(&app, &phone, "GET", "/api/v1/session", json!({})).await;
+    assert_eq!(
+        (who.status, &who.json["data"]["csrf_token"]),
+        (StatusCode::OK, &Value::Null)
+    );
+    let shown = on_phone(&app, &phone, "GET", "/api/v1/alerts", json!({})).await.json;
+    assert!(!shown.to_string().contains("/hook"), "网址里的令牌不给手机：{shown}");
+    let denied = on_phone(&app, &phone, "POST", "/api/v1/servers", json!({ "name": "x" })).await;
+    assert_eq!(denied.status, StatusCode::FORBIDDEN);
+    let bad = on_phone(
+        &app,
+        &phone,
+        "PUT",
+        "/api/v1/phone",
+        json!({ "lang": "ja", "bark": "hello" }),
+    )
+    .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    let set = json!({ "lang": "ja", "bark": format!("{bark}/AbCdEf123456/hello") });
+    let set = on_phone(&app, &phone, "PUT", "/api/v1/phone", set).await;
+    assert_eq!(set.json["data"]["bark"], format!("{bark}/AbCdEf123456"), "{}", set.json);
+    let listed = b.get("/api/v1/phones").await["phones"][0].clone();
+    assert_eq!(
+        (&listed["name"], &listed["bell"]),
+        (&json!("Jian's iPhone"), &json!(true))
+    );
+    let id = listed["id"].as_i64().unwrap();
+    let path = format!("/api/v1/phones/{id}/test");
+    assert_eq!(
+        on_phone(&app, &phone, "POST", &path, json!({})).await.json["data"]["ok"],
+        true
+    );
+    assert_eq!(stranger.call("POST", &path, None).await.status, StatusCode::NOT_FOUND);
+    let row = format!("/api/v1/phones/{id}");
+    assert_eq!(stranger.call("DELETE", &row, None).await.status, StatusCode::NOT_FOUND);
+
     // 只剩内存规则（90%，5 分钟）；改成立即生效
     let alerts = b.get("/api/v1/alerts").await;
     let rule = alerts["rules"][0]["id"].as_i64().unwrap();
@@ -596,6 +679,36 @@ async fn the_whole_story() {
         texts.iter().any(|t| t.starts_with("tokyo 内存占用恢复正常")),
         "{texts:?}"
     );
+
+    for _ in 0..100 {
+        if rung.lock().unwrap().len() == 3 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let rings = rung.lock().unwrap().clone();
+    let [_, opened, closed] = &rings[..] else {
+        panic!("{rings:?}")
+    };
+    assert_eq!(opened["title"], "tokyo のメモリ使用率が高くなっています");
+    assert_eq!(opened["url"], format!("argus://servers/{server}"));
+    assert_eq!(
+        (&opened["level"], &closed["level"]),
+        (&json!("timeSensitive"), &json!("active"))
+    );
+    assert_eq!(opened["id"], closed["id"], "恢复顶掉出事的那条");
+    // 在网页里移除，手机立刻什么都看不到；手机自己退出也一样
+    assert_eq!(b.call("DELETE", &row, None).await.status, StatusCode::OK);
+    let gone = on_phone(&app, &phone, "GET", "/api/v1/snapshot", json!({})).await;
+    assert_eq!(gone.status, StatusCode::UNAUTHORIZED);
+    let phone = sign_in(&app, &site, &mine).await;
+    assert_eq!(
+        on_phone(&app, &phone, "DELETE", "/api/v1/phone", json!({}))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(b.get("/api/v1/phones").await["phones"], json!([]));
 
     // ── 事件的详情 ──
     let first = b.get("/api/v1/incidents").await["past"][0].clone();

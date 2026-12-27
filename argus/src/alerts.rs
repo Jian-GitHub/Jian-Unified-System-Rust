@@ -18,6 +18,7 @@ use sqlx::{PgPool, Row};
 use time::OffsetDateTime;
 
 use crate::fleet::Server;
+use crate::note::Note;
 use crate::session::Me;
 use crate::{Argus, EVENTS, World, now, room};
 
@@ -252,6 +253,7 @@ impl Argus {
             tracing::info!(target: "activity", action = "argus.incident", outcome = ?e.change,
                            subject = %e.subject, what = ?e.what, "incident");
             if e.notify {
+                self.ring(e);
                 let note = self.note(e);
                 let channels = self.world().channels.clone();
                 for c in channels
@@ -328,6 +330,10 @@ impl Argus {
         tx.commit().await
     }
 
+    fn note(&self, e: &Event) -> Note {
+        Note::of(e, &self.config.language, self.clock(e.at))
+    }
+
     async fn mail(&self, conn: &mut sqlx::PgConnection, owner: i64, note: &Note) -> sqlx::Result<()> {
         let Some(to) = u64::try_from(owner).ok().and_then(AccountId::new) else {
             return Ok(());
@@ -348,15 +354,30 @@ impl Argus {
         Ok(())
     }
 
-    async fn webhook(&self, c: &Channel, note: &Note) -> Result<(), String> {
-        let client = if self.owns_cluster(c.owner) {
-            &self.http
-        } else if argus_agent::may_visit(&c.url) {
-            &self.outside
+    fn clock(&self, at: i64) -> String {
+        let shift = self.config.utc_offset_minutes;
+        let local =
+            OffsetDateTime::from_unix_timestamp(at + i64::from(shift) * 60).unwrap_or(OffsetDateTime::UNIX_EPOCH);
+        let format = time::macros::format_description!("[year]-[month]-[day] [hour]:[minute]:[second]");
+        let sign = if shift < 0 { '-' } else { '+' };
+        let (h, m) = (shift.abs() / 60, shift.abs() % 60);
+        format!("{} (UTC{sign}{h:02}:{m:02})", local.format(format).unwrap_or_default())
+    }
+
+    /// 替这个账户往外发时用哪个客户端：网址是人填的，只有集群主人的能到内网。
+    pub(crate) fn caller(&self, owner: i64, url: &str) -> Result<&reqwest::Client, String> {
+        if self.owns_cluster(owner) {
+            Ok(&self.http)
+        } else if argus_agent::may_visit(url) {
+            Ok(&self.outside)
         } else {
-            return Err(argus_agent::NOT_PUBLIC.into());
-        };
-        let res = client
+            Err(argus_agent::NOT_PUBLIC.into())
+        }
+    }
+
+    async fn webhook(&self, c: &Channel, note: &Note) -> Result<(), String> {
+        let res = self
+            .caller(c.owner, &c.url)?
             .post(&c.url)
             .header("content-type", "application/json")
             .body(note.fill(&c.body))
@@ -370,137 +391,6 @@ impl Argus {
             Err(format!("HTTP {}", res.status().as_u16()))
         }
     }
-}
-
-// ───────────────────────────── 通知的文字 ─────────────────────────────
-
-/// 一条通知。
-#[derive(Clone, Debug)]
-struct Note {
-    title: String,
-    detail: String,
-    time: String,
-}
-
-/// 没写模板时的正文。
-const DEFAULT_BODY: &str = r#"{"title":"{title}","detail":"{detail}","time":"{time}"}"#;
-
-impl Note {
-    /// 填模板。值按 JSON 字符串转义，名字里有引号也坏不了请求体；一次扫过，值里的花括号不会再被当成占位符。
-    fn fill(&self, template: &str) -> String {
-        let mut rest = if template.trim().is_empty() {
-            DEFAULT_BODY
-        } else {
-            template
-        };
-        let mut out = String::new();
-        while let Some(i) = rest.find('{') {
-            out.push_str(&rest[..i]);
-            rest = &rest[i..];
-            let hit = [
-                ("{title}", &self.title),
-                ("{detail}", &self.detail),
-                ("{time}", &self.time),
-            ]
-            .into_iter()
-            .find(|(k, _)| rest.starts_with(k));
-            match hit {
-                Some((k, v)) => {
-                    let quoted = serde_json::to_string(v).expect("a string");
-                    out.push_str(&quoted[1..quoted.len() - 1]);
-                    rest = &rest[k.len()..];
-                }
-                None => {
-                    out.push('{');
-                    rest = &rest[1..];
-                }
-            }
-        }
-        out + rest
-    }
-}
-
-impl Argus {
-    fn note(&self, e: &Event) -> Note {
-        let zh = self.config.language != "en";
-        let pick = |a: &str, b: &str| if zh { a.to_owned() } else { b.to_owned() };
-        let opened = e.change == Change::Opened;
-        let value = e.value.unwrap_or_default();
-        let (title, detail) = match e.what {
-            What::Rule(_, Metric::Offline, _) if opened => (
-                pick("失去联系", "is offline"),
-                if zh {
-                    format!("已有 {value:.0} 秒没有上报。")
-                } else {
-                    format!("No report for {value:.0} seconds.")
-                },
-            ),
-            What::Rule(_, Metric::Offline, _) => (pick("恢复联系", "is back online"), String::new()),
-            What::Rule(_, m, above) => {
-                let (name, unit) = metric_label(m, zh);
-                let title = match (zh, opened) {
-                    (true, true) => format!("{name}过高"),
-                    (true, false) => format!("{name}恢复正常"),
-                    (false, true) => format!("{name} is high"),
-                    (false, false) => format!("{name} is back to normal"),
-                };
-                let (v, a) = (trim(value), trim(above));
-                let detail = if zh {
-                    format!("当前 {v}{unit}，阈值 {a}{unit}。")
-                } else {
-                    format!("Now {v}{unit}, threshold {a}{unit}.")
-                };
-                (title, detail)
-            }
-            What::Service if opened => (pick("服务不可用", "is down"), e.detail.clone()),
-            What::Service => (pick("服务恢复", "is up again"), String::new()),
-            What::Cert if opened => (
-                pick("证书即将到期", "certificate is expiring"),
-                if zh {
-                    format!("还剩 {value:.0} 天。")
-                } else {
-                    format!("{value:.0} days left.")
-                },
-            ),
-            What::Cert => (pick("证书已续期", "certificate was renewed"), String::new()),
-        };
-        Note {
-            title: format!("{} {title}", e.subject),
-            detail,
-            time: self.clock(e.at),
-        }
-    }
-
-    fn clock(&self, at: i64) -> String {
-        let shift = self.config.utc_offset_minutes;
-        let local =
-            OffsetDateTime::from_unix_timestamp(at + i64::from(shift) * 60).unwrap_or(OffsetDateTime::UNIX_EPOCH);
-        let format = time::macros::format_description!("[year]-[month]-[day] [hour]:[minute]:[second]");
-        let sign = if shift < 0 { '-' } else { '+' };
-        let (h, m) = (shift.abs() / 60, shift.abs() % 60);
-        format!("{} (UTC{sign}{h:02}:{m:02})", local.format(format).unwrap_or_default())
-    }
-}
-
-fn metric_label(m: Metric, zh: bool) -> (&'static str, &'static str) {
-    let (cn, en, unit) = match m {
-        Metric::Offline => ("失联", "Offline", "s"),
-        Metric::Cpu => ("CPU 占用", "CPU usage", "%"),
-        Metric::Memory => ("内存占用", "Memory usage", "%"),
-        Metric::Disk => ("磁盘占用", "Disk usage", "%"),
-        Metric::Load => ("每核负载", "Load per core", ""),
-        Metric::NetIn => ("下载速度", "Inbound traffic", " MB/s"),
-        Metric::NetOut => ("上传速度", "Outbound traffic", " MB/s"),
-        Metric::Connections => ("连接数", "Connection count", ""),
-        Metric::Temperature => ("温度", "Temperature", "°C"),
-    };
-    (if zh { cn } else { en }, unit)
-}
-
-/// 至多一位小数，不留多余的 `.0`。
-fn trim(v: f64) -> String {
-    let s = format!("{v:.1}");
-    s.strip_suffix(".0").map(str::to_owned).unwrap_or(s)
 }
 
 // ───────────────────────────── 事件与规则 ─────────────────────────────
@@ -577,7 +467,18 @@ async fn settings(State(a): State<Arc<Argus>>, me: Me) -> Data<Value> {
         .filter(|r| r.owner == me.owner)
         .map(Rule::view)
         .collect();
-    let channels: Vec<&Channel> = w.channels.iter().filter(|c| c.owner == me.owner).collect();
+    let mine = w.channels.iter().filter(|c| c.owner == me.owner);
+    // Webhook 的网址里带着令牌：手机上只给到主机名
+    let channels: Vec<Channel> = mine
+        .cloned()
+        .map(|mut c| {
+            if me.on_phone() {
+                let origin = url::Url::parse(&c.url).map(|u| u.origin().ascii_serialization());
+                (c.url, c.body) = (origin.unwrap_or_default(), String::new());
+            }
+            c
+        })
+        .collect();
     Data(json!({ "rules": rules, "channels": channels }))
 }
 
@@ -802,17 +703,7 @@ async fn test_channel(State(a): State<Arc<Argus>>, me: Me, Path(id): Path<i64>) 
         .find(|c| c.id == id && c.owner == me.owner)
         .cloned()
         .ok_or(AppError::NotFound)?;
-    let zh = a.config.language != "en";
-    let note = Note {
-        title: if zh { "测试通知" } else { "Test notification" }.into(),
-        detail: if zh {
-            "收到这条，说明渠道可用。"
-        } else {
-            "If you can read this, the channel works."
-        }
-        .into(),
-        time: a.clock(now()),
-    };
+    let note = Note::test(&a.config.language, a.clock(now()));
     let error = if c.kind == "mail" {
         let mut conn = a.db.acquire().await?;
         a.mail(&mut conn, me.owner, &note).await?;
@@ -821,28 +712,4 @@ async fn test_channel(State(a): State<Arc<Argus>>, me: Me, Path(id): Path<i64>) 
         a.webhook(&c, &note).await.err()
     };
     Ok(Data(json!({ "ok": error.is_none(), "error": error })))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn templates_stay_valid_json() {
-        let note = Note {
-            title: "a \"b\"\n{detail}".into(),
-            detail: "d".into(),
-            time: "t".into(),
-        };
-        for template in ["", r#"{"chat_id":1,"text":"{title}: {detail}","x":{"y":"{time}"}}"#] {
-            let v: Value = serde_json::from_str(&note.fill(template)).unwrap();
-            let text = v["title"].as_str().or(v["text"].as_str()).unwrap();
-            assert!(text.starts_with("a \"b\"\n{detail}"), "值里的占位符不再展开：{text}");
-        }
-    }
-
-    #[test]
-    fn numbers_read_like_numbers() {
-        assert_eq!((trim(90.0), trim(93.26)), ("90".into(), "93.3".into()));
-    }
 }

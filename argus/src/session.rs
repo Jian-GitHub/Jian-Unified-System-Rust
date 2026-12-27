@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::{Argus, now, random_hex};
+use crate::{Argus, now, phone, random_hex};
 
 const FRESH: Duration = Duration::from_secs(60);
 const STALE_READS: Duration = Duration::from_secs(3600);
@@ -133,7 +133,7 @@ impl ApolloLink {
     }
 
     /// 登录入口每个 IP 每分钟最多 10 次。
-    fn allow(&self, ip: ClientIp) -> bool {
+    pub(crate) fn allow(&self, ip: ClientIp) -> bool {
         let Some(ip) = ip.0 else { return true };
         let mut map = self.attempts.lock().expect("not poisoned");
         map.retain(|_, (_, since)| since.elapsed() < Duration::from_secs(60));
@@ -157,8 +157,28 @@ fn seconds_left(s: &SsoSession) -> i64 {
 pub struct Me {
     /// 他的 Apollo 账户 id：只能碰 `owner_id` 等于它的东西。
     pub owner: i64,
-    view: SsoSession,
-    token: String,
+    how: How,
+}
+
+enum How {
+    /// 网页：Apollo 的会话与它的令牌。
+    Web(Box<SsoSession>, String),
+    /// 手机应用自己的钥匙（`phone.rs`）：只能看。
+    Phone(phone::Phone),
+}
+
+impl Me {
+    pub(crate) fn on_phone(&self) -> bool {
+        self.phone().is_some()
+    }
+
+    /// 从哪台手机来；网页是 None。
+    pub(crate) fn phone(&self) -> Option<i64> {
+        match &self.how {
+            How::Phone(p) => Some(p.id),
+            How::Web(..) => None,
+        }
+    }
 }
 
 fn owner(view: &SsoSession) -> AppResult<i64> {
@@ -181,6 +201,16 @@ impl FromRequestParts<Arc<Argus>> for Me {
 
     async fn from_request_parts(parts: &mut Parts, a: &Arc<Argus>) -> AppResult<Self> {
         let write = !matches!(parts.method, Method::GET | Method::HEAD);
+        if let Some(p) = phone::bearer(a, &parts.headers)? {
+            // 丢了的手机最多被人看见，改不了任何东西
+            return match write {
+                true => Err(AppError::Forbidden),
+                false => Ok(Self {
+                    owner: p.owner,
+                    how: How::Phone(p),
+                }),
+            };
+        }
         let token = cookie(&parts.headers, COOKIE)
             .filter(|t| !t.is_empty())
             .ok_or(AppError::Credentials)?
@@ -196,8 +226,7 @@ impl FromRequestParts<Arc<Argus>> for Me {
         hermes::http::record_user(account);
         Ok(Self {
             owner: owner(&view)?,
-            view,
-            token,
+            how: How::Web(Box::new(view), token),
         })
     }
 }
@@ -225,6 +254,9 @@ struct Pending {
     state: String,
     verifier: String,
     return_to: String,
+    /// 手机应用登录时，它的 challenge；网页登录是空的。
+    #[serde(default)]
+    app: String,
     expires: i64,
 }
 
@@ -262,7 +294,7 @@ fn safe_return(raw: &str) -> &str {
     if ok { raw } else { "/" }
 }
 
-fn too_many() -> Response {
+pub(crate) fn too_many() -> Response {
     (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "60")]).into_response()
 }
 
@@ -270,16 +302,21 @@ fn too_many() -> Response {
 #[serde(default)]
 struct StartReq {
     return_to: String,
+    app: String,
 }
 
 async fn start(State(a): State<Arc<Argus>>, ip: ClientIp, Query(q): Query<StartReq>) -> AppResult<Response> {
     if !a.apollo.allow(ip) {
         return Ok(too_many());
     }
+    if !q.app.is_empty() && !phone::is_challenge(&q.app) {
+        return Err(AppError::Invalid);
+    }
     let p = Pending {
         state: random_hex(),
         verifier: random_hex(),
         return_to: safe_return(&q.return_to).to_owned(),
+        app: q.app,
         expires: now() + 300,
     };
     let raw = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&p).expect("serialisable"));
@@ -317,14 +354,14 @@ async fn callback(
         return too_many();
     }
     let go = |path: &str, session: Option<HeaderValue>| {
-        let mut res = Redirect::to(&format!("{}{path}", a.config.public_url)).into_response();
+        let mut res = Redirect::to(path).into_response();
         let clear = a.set_cookie(STATE_COOKIE, "", "/api/v1/auth", 0);
         for c in [Some(clear), session].into_iter().flatten() {
             res.headers_mut().append(header::SET_COOKIE, c);
         }
         res
     };
-    let fail = |reason: &str| go(&format!("/auth/error?reason={reason}"), None);
+    let site = |path: &str| format!("{}{path}", a.config.public_url);
     let pending = cookie(&headers, STATE_COOKIE)
         .and_then(|c| c.split_once('.'))
         .filter(|(raw, sig)| same(sig.as_bytes(), a.sign(raw).as_bytes()))
@@ -332,7 +369,11 @@ async fn callback(
         .and_then(|b| serde_json::from_slice::<Pending>(&b).ok())
         .filter(|p| p.expires > now() && same(p.state.as_bytes(), q.state.as_bytes()));
     let Some(p) = pending else {
-        return fail("invalid_callback");
+        return go(&site("/auth/error?reason=invalid_callback"), None);
+    };
+    let fail = |reason: &str| match p.app.is_empty() {
+        true => go(&site(&format!("/auth/error?reason={reason}")), None),
+        false => go(&format!("{}?error={reason}", phone::BACK), None),
     };
     if !q.error.is_empty() || q.code.is_empty() {
         return fail("denied");
@@ -341,7 +382,7 @@ async fn callback(
         client: a.config.client_id.clone(),
         code: q.code,
         redirect_uri: a.callback_url(),
-        verifier: p.verifier,
+        verifier: p.verifier.clone(),
     };
     let view = match a.apollo.call::<SsoSession>(wire::SSO_EXCHANGE_ROUTE, &exchange).await {
         Ok(v) => v,
@@ -359,16 +400,38 @@ async fn callback(
     {
         tracing::warn!(error = %e, "default rules were not created");
     }
+    if !p.app.is_empty() {
+        let Ok(me) = owner(&view) else {
+            return fail("invalid_callback");
+        };
+        // 手机用自己的钥匙，这个网页会话用不上，当场还回去
+        let person = person(&view);
+        let req = SsoToken {
+            client: a.config.client_id.clone(),
+            token: view.token,
+        };
+        let _ = a.apollo.call::<Value>(wire::SSO_REVOKE_ROUTE, &req).await;
+        let code = a.codes.issue(me, person, p.app);
+        return go(&format!("{}?code={code}", phone::BACK), None);
+    }
     let session = a.set_cookie(COOKIE, &view.token, "/", left);
-    go(safe_return(&p.return_to), Some(session))
+    go(&site(safe_return(&p.return_to)), Some(session))
+}
+
+fn person(v: &SsoSession) -> Value {
+    json!({ "display_name": v.display_name,
+            "name": { "given": v.given_name, "middle": v.middle_name, "family": v.family_name } })
 }
 
 async fn session(State(a): State<Arc<Argus>>, me: Me) -> hermes::http::Data<Value> {
-    let v = me.view;
+    let (person, csrf) = match &me.how {
+        How::Web(v, _) => (person(v), Some(&v.csrf_token)),
+        How::Phone(p) => (p.person.clone(), None),
+    };
     hermes::http::Data(json!({
-        "display_name": v.display_name,
-        "name": { "given": v.given_name, "middle": v.middle_name, "family": v.family_name },
-        "csrf_token": v.csrf_token,
+        "display_name": person["display_name"],
+        "name": person["name"],
+        "csrf_token": csrf,
         // 前端拼安装命令、决定给不给“指标”这种探测方式与集群的流量
         "agent_url": a.config.agent_url,
         "install_url": a.config.install_url,
@@ -377,11 +440,15 @@ async fn session(State(a): State<Arc<Argus>>, me: Me) -> hermes::http::Data<Valu
 }
 
 async fn logout(State(a): State<Arc<Argus>>, me: Me) -> AppResult<Response> {
-    let key: [u8; 32] = Sha256::digest(&me.token).into();
+    // 手机到不了这里：它的写请求在身份那一关就挡下了，退出走 /api/v1/phone
+    let How::Web(_, token) = me.how else {
+        return Err(AppError::Forbidden);
+    };
+    let key: [u8; 32] = Sha256::digest(&token).into();
     a.apollo.sessions.lock().expect("not poisoned").remove(&key);
     let req = SsoToken {
         client: a.config.client_id.clone(),
-        token: me.token,
+        token,
     };
     a.apollo.call::<Value>(wire::SSO_REVOKE_ROUTE, &req).await?;
     let clear = a.set_cookie(COOKIE, "", "/", 0);

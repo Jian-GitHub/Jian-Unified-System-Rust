@@ -6,10 +6,13 @@
 //!
 //! 本文件：配置、内存里的世界（[`World`]）、从库里装载、后台的节拍。
 //! `session`：登录；`fleet`：服务器、探针上报、实时推送与历史；
-//! `services`：服务探测与可用率；`traffic`：流量图（Istio 的指标 + k8s 的 Pod）；`web`：图里 nginx 的那一段；`alerts`：规则、事件、通知。独立服务的组合根是 `main.rs`。
+//! `services`：服务探测与可用率；`traffic`：流量图（Istio 的指标 + k8s 的 Pod）；`web`：图里 nginx 的那一段；`alerts`：规则、事件、通知（文字在 `note`）；
+//! `phone`：手机应用的登录与响铃。独立服务的组合根是 `main.rs`。
 
 pub mod alerts;
 pub mod fleet;
+mod note;
+pub mod phone;
 pub mod services;
 pub mod session;
 pub mod traffic;
@@ -56,7 +59,7 @@ pub struct Config {
     pub metrics_url: Option<String>,
     /// k8s API 的地址。在集群里跑时不用写，按 ServiceAccount 自动连；写了是为了在外面调试（不带凭据）。
     pub kubernetes_url: Option<String>,
-    /// 通知用的语言：`zh` 或 `en`。
+    /// Webhook 与邮件用的语言：zh en ja ko。手机按应用自己的。
     #[serde(default = "default_language")]
     pub language: String,
     /// 通知里的时刻按这个时区写（相对 UTC 的分钟数）。
@@ -84,6 +87,7 @@ pub struct Argus {
     pub(crate) prober: argus_agent::Prober,
     pub(crate) outside_prober: argus_agent::Prober,
     pub(crate) mesh: traffic::Mesh,
+    pub(crate) codes: phone::Codes,
     world: Mutex<World>,
     /// 每个节拍的时刻；打开着的浏览器各自据此取自己那一帧。
     pub(crate) live: watch::Sender<i64>,
@@ -98,6 +102,7 @@ pub(crate) struct World {
     pub services: BTreeMap<i64, services::Service>,
     pub rules: BTreeMap<i64, alerts::Rule>,
     pub channels: Vec<alerts::Channel>,
+    pub phones: BTreeMap<i64, phone::Phone>,
     /// (规则, 服务器) → 持续判定。
     pub watches: HashMap<(i64, i64), Watch>,
     /// 探测任务表的版本；从启动时刻起步，重启后探针手里的旧表一定对不上。
@@ -149,6 +154,7 @@ impl Argus {
             prober: argus_agent::Prober::new()?,
             outside_prober: argus_agent::Prober::outside()?,
             mesh: traffic::Mesh::new(config.kubernetes_url.as_deref())?,
+            codes: phone::Codes::default(),
             http: client().build()?,
             outside: argus_agent::public_only(client()).build()?,
             world: Mutex::new(World {
@@ -181,6 +187,7 @@ impl Argus {
         let services = services::load(&self.db).await?;
         let rules = alerts::load(&self.db).await?;
         let channels = alerts::channels(&self.db).await?;
+        let phones = phone::load(&self.db).await?;
         let mut guard = self.world();
         let w = &mut *guard;
         let mut old = std::mem::take(&mut w.servers);
@@ -204,6 +211,7 @@ impl Argus {
         w.watches
             .retain(|(r, s), _| servers.get(s).zip(rules.get(r)).is_some_and(|(s, r)| r.covers(s)));
         w.channels = channels;
+        w.phones = phones.into_iter().map(|p| (p.id, p)).collect();
         w.tasks_rev += 1;
         Ok(())
     }
@@ -215,6 +223,7 @@ impl Argus {
             .merge(services::routes())
             .merge(alerts::routes())
             .merge(traffic::routes())
+            .merge(phone::routes())
             .layer(axum::middleware::from_fn_with_state(self.clone(), session::guard));
         browser
             .merge(fleet::agent_routes())
@@ -285,6 +294,7 @@ impl Argus {
             "DELETE FROM argus.web WHERE at < now() - interval '8 days'",
             "DELETE FROM argus.slot WHERE at < now() - interval '31 days'",
             "DELETE FROM argus.incident WHERE closed_at < now() - interval '180 days'",
+            "DELETE FROM argus.phone WHERE seen_at < now() - interval '90 days'",
         ] {
             sqlx::query(sql).execute(&self.db).await?;
         }

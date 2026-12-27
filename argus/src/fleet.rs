@@ -156,11 +156,16 @@ async fn snapshot(State(a): State<Arc<Argus>>, me: Me) -> Data<Value> {
 
 async fn live(State(a): State<Arc<Argus>>, me: Me) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let frame = move |a: &Argus, t: i64| Ok(Event::default().data(a.frame(me.owner, t).to_string()));
+    let phone = me.phone();
     let first = stream::iter([frame(&a, now())]);
     let mut rx = a.live.subscribe();
     rx.mark_unchanged();
     let rest = stream::unfold((a, rx), move |(a, mut rx)| async move {
         rx.changed().await.ok()?;
+        // 手机一移除，它正看着的画面就停在这里
+        if phone.is_some_and(|id| !a.world().phones.contains_key(&id)) {
+            return None;
+        }
         let t = *rx.borrow_and_update();
         Some((frame(&a, t), (a, rx)))
     });

@@ -2,7 +2,7 @@
 #   /api/v1/…            浏览器（经 Cloudflare Pages 上前端的 /api 代理）
 #   /agent/v1/report     各机器上的探针（直达，密钥认证）
 #
-# 还没有部署过。第一次上线的步骤（每一步都可单独回退）：
+# 从零上线的步骤（每一步都可单独回退）：
 #   1. Apollo 的 [[apollo.sso_clients]] 加 id = "argus"、redirect_uris = ["https://<面板域名>/api/v1/auth/callback"]、scope = 4；
 #   2. NATS：hermes keygen-nkey 给用户 argus 生成种子，公钥进 users.toml，hermes render 重新生成并应用 nats 配置；
 #   3. 应用新的 deploy/istio-authz.yaml（argus → apollo-internal，以及对各服务 /healthz、/readyz 的探测）；

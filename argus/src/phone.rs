@@ -209,15 +209,16 @@ impl FromRequestParts<Arc<Argus>> for Phone {
 struct Register {
     /// 应用界面的语言，通知也用它。
     lang: String,
-    /// Bark 里复制来的网址；空 = 不要通知了。
-    bark: String,
+    /// Bark 里复制来的网址；空 = 不要通知了，不给 = 照旧（只是换了界面语言）。
+    bark: Option<String>,
 }
 
 async fn register(State(a): State<Arc<Argus>>, p: Phone, Body(r): Body<Register>) -> AppResult<Data<Value>> {
     let lang = LANGS.into_iter().find(|l| *l == r.lang).unwrap_or(LANGS[0]);
-    let bark = match r.bark.trim() {
-        "" => None,
-        url => Some(bell(url).ok_or(AppError::Invalid)?),
+    let bark = match r.bark.as_deref().map(str::trim) {
+        None => p.bark,
+        Some("") => None,
+        Some(url) => Some(bell(url).ok_or(AppError::Invalid)?),
     };
     let mut tx = a.db.begin().await?;
     // 重装或换了账户登录：同一个 Bark 只归最后登记的那台，免得一件事响两遍、或响给前一个人
@@ -249,7 +250,7 @@ async fn list(State(a): State<Arc<Argus>>, me: Me) -> Data<Value> {
     let phones: Vec<Value> = mine
         .map(|p| {
             json!({ "id": p.id, "name": p.name, "model": p.model, "created_at": p.created, "seen_at": p.seen,
-                    "bell": p.bark.is_some() })
+                    "bell": p.bark.is_some(), "here": me.phone() == Some(p.id) })
         })
         .collect();
     Data(json!({ "phones": phones }))

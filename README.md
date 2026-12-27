@@ -229,7 +229,7 @@ agent_url = "https://argus-api.example.com"             # 探针直达本服务�
 state_secret = "…"                                      # 至少 32 个字符
 cluster_owner = 1                                       # 这个集群是哪个 Apollo 账户的：只有他看得到集群的流量、能探测内网
 metrics_url = "http://victoria-metrics.observability:8428"   # 可选：开启“指标”探测与流量页
-language = "zh"                                         # 通知的语言
+language = "zh"                                         # Webhook 与邮件的语言（zh en ja ko）；手机按应用自己的
 utc_offset_minutes = 720                                # 通知里的时区
 [bus]                                                   # 可选：邮件通知
 url = "nats://nats.jus.svc:4222"
@@ -311,7 +311,7 @@ Apollo 停机时其他服务的表现：
 |---|---|
 | hephaestus | 已确认过的会话：读请求用缓存到 15 分钟，写请求 60 秒后 503；新登录失败 |
 | jquantum-api | 已缓存的公钥照常验签；吊销快照跟随 NATS KV，不依赖 Apollo，提交与取结果照常；只是拿不到新令牌 |
-| argus | 已确认过的会话可以继续看到 1 小时，改设置 60 秒后 503；探测、告警与 Webhook 照常；新登录失败 |
+| argus | 已确认过的会话可以继续看到 1 小时，改设置 60 秒后 503；探测、告警、Webhook 与手机应用照常；新登录失败 |
 | hermes（管理端） | 取封好的信失败（2 秒超时），信留在账本里按退避重试，72 小时内 Apollo 回来就补发；入账照常 |
 | hermes（发信端） | 无信可发，心跳照常 |
 | jus-server（第 3 步之前） | 它自己承载一份 Apollo，不受影响；第 2 步之后流量不到它 |

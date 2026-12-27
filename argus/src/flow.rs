@@ -614,7 +614,13 @@ async fn the_whole_story() {
     let set = json!({ "lang": "ja", "bark": format!("{bark}/AbCdEf123456/hello") });
     let set = on_phone(&app, &phone, "PUT", "/api/v1/phone", set).await;
     assert_eq!(set.json["data"]["bark"], format!("{bark}/AbCdEf123456"), "{}", set.json);
+    // 只换语言，响铃照旧
+    let kept = on_phone(&app, &phone, "PUT", "/api/v1/phone", json!({ "lang": "ja" })).await;
+    assert_eq!(kept.json["data"], set.json["data"]);
+    let own = on_phone(&app, &phone, "GET", "/api/v1/phones", json!({})).await.json;
+    assert_eq!(own["data"]["phones"][0]["here"], true);
     let listed = b.get("/api/v1/phones").await["phones"][0].clone();
+    assert_eq!(listed["here"], false);
     assert_eq!(
         (&listed["name"], &listed["bell"]),
         (&json!("Jian's iPhone"), &json!(true))

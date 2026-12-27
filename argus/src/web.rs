@@ -121,10 +121,10 @@ impl Places {
 }
 
 impl Argus {
-    pub(crate) fn places(&self, services: Option<ServiceList>, pods: &[Pod]) -> Places {
+    pub(crate) fn places(&self, owner: i64, services: Option<ServiceList>, pods: &[Pod]) -> Places {
         let nodes: BTreeSet<&str> = pods.iter().map(|p| &p.node[..]).filter(|n| !n.is_empty()).collect();
         let w = self.world();
-        let servers = w.servers.values().map(|s| {
+        let servers = w.servers.values().filter(|s| s.owner == owner).map(|s| {
             let inside = s.host.as_ref().is_some_and(|h| nodes.contains(&h.name[..]));
             (s.id, (s.name.clone(), inside))
         });
@@ -175,16 +175,18 @@ impl Argus {
     }
 
     /// `from` 到 `to` 之间的汇总，每 `step` 秒一组。
-    async fn tallies(&self, from: i64, to: i64, step: i64) -> sqlx::Result<Vec<Tally>> {
+    async fn tallies(&self, owner: i64, from: i64, to: i64, step: i64) -> sqlx::Result<Vec<Tally>> {
         let rows = sqlx::query(
             "SELECT floor(extract(epoch FROM at) / $3)::bigint * $3 AS t, server_id, site, target, code,
                     sum(hits)::float8 AS hits, sum(bytes)::float8 AS bytes
-             FROM argus.web WHERE at >= to_timestamp($1) AND at < to_timestamp($2)
+             FROM argus.web JOIN argus.server s ON s.id = server_id
+             WHERE s.owner_id = $4 AND at >= to_timestamp($1) AND at < to_timestamp($2)
              GROUP BY t, server_id, site, target, code",
         )
         .bind(from as f64)
         .bind(to as f64)
         .bind(step)
+        .bind(owner)
         .fetch_all(&self.db)
         .await?;
         rows.iter()
@@ -205,6 +207,7 @@ impl Argus {
     /// 最近 `seconds` 秒的平均，画成图上的线。
     pub(crate) async fn web_edges(
         &self,
+        owner: i64,
         places: &Places,
         pods: &[Pod],
         now: i64,
@@ -212,7 +215,7 @@ impl Argus {
     ) -> sqlx::Result<(BTreeSet<Node>, Vec<Edge>)> {
         let mut edges: BTreeMap<(Node, Node), Edge> = BTreeMap::new();
         // 分组用不着时间：一格盖住整段
-        for t in self.tallies(now - seconds, now + 1, 1 << 40).await? {
+        for t in self.tallies(owner, now - seconds, now + 1, 1 << 40).await? {
             for pair in places.hops(&t, pods) {
                 let e = edges.entry(pair).or_default();
                 let rps = t.hits / seconds as f64;
@@ -236,6 +239,7 @@ impl Argus {
     /// 选中的线随时间的变化，时刻与 Istio 那条曲线的对齐：每一点说的都是它之前那一格。
     pub(crate) async fn web_series(
         &self,
+        owner: i64,
         places: &Places,
         pods: &[Pod],
         (start, end, step): (i64, i64, i64),
@@ -243,7 +247,7 @@ impl Argus {
     ) -> sqlx::Result<Vec<Moment>> {
         let cell = step.max(CELL_S);
         let mut cells: BTreeMap<i64, Moment> = BTreeMap::new();
-        for t in self.tallies(start - 2 * cell, end, cell).await? {
+        for t in self.tallies(owner, start - 2 * cell, end, cell).await? {
             for (a, b) in places.hops(&t, pods) {
                 if keep(&a, &b) {
                     let (m, rps) = (cells.entry(t.at).or_default(), t.hits / cell as f64);

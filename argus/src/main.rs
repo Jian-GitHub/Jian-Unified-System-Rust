@@ -168,7 +168,7 @@ mod tests {
             public_url = "https://argus.example.com"
             agent_url = "https://argus-api.example.com"
             state_secret = "0123456789abcdef0123456789abcdef"
-            admins = [1]
+            cluster_owner = 1
             "#,
         )
         .unwrap();

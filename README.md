@@ -56,7 +56,7 @@ argus-core/         Argus 纯内核（监控面板，规格 spec/argus.md）：�
   watch.rs          告警规则、服务健康、“持续多久才算数”的判定
 argus-agent/        机器上的探针（静态二进制，只上报、不监听、不执行命令）；探测的执行也给面板用
 argus/              Argus 面板的后端；不依赖别的服务（CI 检查）
-  session.rs        经 Apollo SSO 登录、管理员名单
+  session.rs        经 Apollo SSO 登录；每个账户只看得到自己的
   fleet.rs          服务器、探针上报、实时推送（SSE）与历史曲线
   services.rs       服务探测、可用率与延迟
   alerts.rs         规则、事件账本、通知（Webhook 与邮件）
@@ -227,7 +227,7 @@ authorize_url = "https://account.example.com/authorize"
 public_url = "https://argus.example.com"                # 前端；/api 由它代理到本服务
 agent_url = "https://argus-api.example.com"             # 探针直达本服务的地址
 state_secret = "…"                                      # 至少 32 个字符
-admins = [1]                                            # Apollo 账户 id；名单外的人登录时，日志里会写出他的 id
+cluster_owner = 1                                       # 这个集群是哪个 Apollo 账户的：只有他看得到集群的流量、能探测内网
 metrics_url = "http://victoria-metrics.observability:8428"   # 可选：开启“指标”探测与流量页
 language = "zh"                                         # 通知的语言
 utc_offset_minutes = 720                                # 通知里的时区

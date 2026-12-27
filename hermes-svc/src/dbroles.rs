@@ -585,10 +585,12 @@ mod tests {
                             .map_err(err("jquantum outbox"))?;
                     }
                     "argus" => {
-                        sqlx::query("INSERT INTO argus.server (name, key_hash) VALUES ('dbroles', '\\x00')")
-                            .execute(&mut *tx)
-                            .await
-                            .map_err(err("argus server"))?;
+                        sqlx::query(
+                            "INSERT INTO argus.server (owner_id, name, key_hash) VALUES (1, 'dbroles', '\\x00')",
+                        )
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(err("argus server"))?;
                         hermes::outbox::Outbox::new("argus")
                             .enqueue(&mut tx, "events.argus.test.v1", 1, &serde_json::json!({}))
                             .await

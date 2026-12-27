@@ -7,7 +7,7 @@
 #   2. NATS：hermes keygen-nkey 给用户 argus 生成种子，公钥进 users.toml，hermes render 重新生成并应用 nats 配置；
 #   3. 应用新的 deploy/istio-authz.yaml（argus → apollo-internal，以及对各服务 /healthz、/readyz 的探测）；
 #   4. 以 jus 身份迁移 argus schema（一次性跑 argus --migrate-only），再执行 deploy/db-roles.sql，设口令，建 Secret db-argus；
-#   5. 建 Secret argus-config（argus.toml，内容见 README「Argus」；nats.nkey），应用本文件；
+#   5. 建 Secret argus-config（argus.toml，内容见 README「Argus」，cluster_owner 写集群主人的账户 id；nats.nkey），应用本文件；
 #   6. 网关把 API 域名路由到 argus.jus.svc:8080。实时推送是长连接，VirtualService 不要给它设 timeout。
 apiVersion: v1
 kind: ServiceAccount

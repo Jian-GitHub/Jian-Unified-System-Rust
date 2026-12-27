@@ -17,8 +17,9 @@ use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
 use time::OffsetDateTime;
 
-use crate::session::Admin;
-use crate::{Argus, EVENTS, World, now};
+use crate::fleet::Server;
+use crate::session::Me;
+use crate::{Argus, EVENTS, World, now, room};
 
 pub fn routes() -> Router<Arc<Argus>> {
     Router::new()
@@ -44,15 +45,16 @@ pub fn routes() -> Router<Arc<Argus>> {
 
 pub(crate) struct Rule {
     pub id: i64,
+    owner: i64,
     judge: Judge,
-    /// 空 = 全部。
+    /// 空 = 他的全部。
     servers: Vec<i64>,
     enabled: bool,
 }
 
 impl Rule {
-    pub(crate) fn covers(&self, server: i64) -> bool {
-        self.enabled && (self.servers.is_empty() || self.servers.contains(&server))
+    pub(crate) fn covers(&self, s: &Server) -> bool {
+        self.enabled && self.owner == s.owner && (self.servers.is_empty() || self.servers.contains(&s.id))
     }
 
     fn view(&self) -> Value {
@@ -62,7 +64,7 @@ impl Rule {
 }
 
 pub(crate) async fn load(db: &PgPool) -> sqlx::Result<Vec<Rule>> {
-    let rows = sqlx::query("SELECT id, metric, above, for_s, servers, enabled FROM argus.rule")
+    let rows = sqlx::query("SELECT id, owner_id, metric, above, for_s, servers, enabled FROM argus.rule")
         .fetch_all(db)
         .await?;
     let mut rules = Vec::new();
@@ -73,6 +75,7 @@ pub(crate) async fn load(db: &PgPool) -> sqlx::Result<Vec<Rule>> {
         };
         rules.push(Rule {
             id: r.try_get("id")?,
+            owner: r.try_get("owner_id")?,
             judge: Judge {
                 metric,
                 above: r.try_get("above")?,
@@ -98,6 +101,8 @@ pub(crate) enum What {
 /// 一件事开始了或结束了。
 #[derive(Clone, Debug)]
 pub(crate) struct Event {
+    /// 谁的事：记在他名下，通知他的渠道。
+    pub owner: i64,
     pub what: What,
     pub change: Change,
     pub subject_id: i64,
@@ -113,7 +118,7 @@ impl World {
         let mut out = Vec::new();
         let unknown = Host::default();
         for r in self.rules.values() {
-            for s in self.servers.values().filter(|s| r.covers(s.id) && s.last_seen > 0) {
+            for s in self.servers.values().filter(|s| r.covers(s) && s.last_seen > 0) {
                 if r.judge.metric == Metric::Offline && !settled {
                     continue;
                 }
@@ -125,6 +130,7 @@ impl World {
                 let watch = self.watches.entry((r.id, s.id)).or_default();
                 if let Some((change, value)) = r.judge.step(watch, t, &sight) {
                     out.push(Event {
+                        owner: s.owner,
                         what: What::Rule(r.id, r.judge.metric, r.judge.above),
                         change,
                         subject_id: s.id,
@@ -156,6 +162,7 @@ impl World {
             ] {
                 if let Some(change) = change {
                     out.push(Event {
+                        owner: s.owner,
                         what,
                         change,
                         subject_id: s.id,
@@ -177,6 +184,23 @@ impl World {
 }
 
 impl Argus {
+    /// 第一次来的账户：给三条开箱即用的规则（失联两分钟、内存与磁盘将满）。之后他删掉的不会再长回来。
+    pub(crate) async fn welcome(&self, owner: i64) -> sqlx::Result<()> {
+        let made = sqlx::query(
+            "WITH a AS (INSERT INTO argus.account (id) VALUES ($1) ON CONFLICT DO NOTHING RETURNING id)
+             INSERT INTO argus.rule (owner_id, metric, above, for_s)
+             SELECT a.id, r.metric, r.above, r.for_s
+             FROM a, (VALUES ('offline', 0, 120), ('memory', 90, 300), ('disk', 90, 300)) AS r (metric, above, for_s)",
+        )
+        .bind(owner)
+        .execute(&self.db)
+        .await?;
+        if made.rows_affected() > 0 {
+            self.reload().await?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn judge(&self, t: i64) -> Vec<Event> {
         self.world().judge(t, self.settled(t))
     }
@@ -200,8 +224,13 @@ impl Argus {
                         // 第一次探测回来之前不知道天数；先当作仍不足，免得一启动就报“恢复”
                         s.cert_days = Some(0);
                     }
-                    ("rule", _) => match rule.filter(|r| w.rules.get(r).is_some_and(|r| r.covers(subject))) {
-                        Some(r) if w.servers.contains_key(&subject) => {
+                    ("rule", _) => match rule.filter(|r| {
+                        w.servers
+                            .get(&subject)
+                            .zip(w.rules.get(r))
+                            .is_some_and(|(s, r)| r.covers(s))
+                    }) {
+                        Some(r) => {
                             w.watches.insert((r, subject), open);
                         }
                         _ => orphans.push(id),
@@ -225,7 +254,10 @@ impl Argus {
             if e.notify {
                 let note = self.note(e);
                 let channels = self.world().channels.clone();
-                for c in channels.into_iter().filter(|c| c.enabled && c.kind == "webhook") {
+                for c in channels
+                    .into_iter()
+                    .filter(|c| c.owner == e.owner && c.enabled && c.kind == "webhook")
+                {
                     let (a, note) = (self.clone(), note.clone());
                     tokio::spawn(async move {
                         // 再试两次：对端偶尔抽风，不值得漏掉一条告警。
@@ -253,8 +285,8 @@ impl Argus {
         match e.change {
             Change::Opened => {
                 sqlx::query(
-                    "INSERT INTO argus.incident (kind, rule_id, subject_id, subject, metric, above, value, detail, opened_at)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, to_timestamp($9))",
+                    "INSERT INTO argus.incident (kind, rule_id, subject_id, subject, metric, above, value, detail, opened_at, owner_id)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, to_timestamp($9), $10)",
                 )
                 .bind(kind)
                 .bind(rule)
@@ -265,6 +297,7 @@ impl Argus {
                 .bind(e.value)
                 .bind(&e.detail)
                 .bind(e.at as f64)
+                .bind(e.owner)
                 .execute(&mut *tx)
                 .await?;
             }
@@ -282,19 +315,21 @@ impl Argus {
             }
         }
         if e.notify {
-            let mail: bool =
-                sqlx::query_scalar("SELECT EXISTS (SELECT FROM argus.channel WHERE enabled AND kind = 'mail')")
-                    .fetch_one(&mut *tx)
-                    .await?;
+            let mail: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM argus.channel WHERE owner_id = $1 AND enabled AND kind = 'mail')",
+            )
+            .bind(e.owner)
+            .fetch_one(&mut *tx)
+            .await?;
             if mail {
-                self.mail(&mut tx, &self.note(e)).await?;
+                self.mail(&mut tx, e.owner, &self.note(e)).await?;
             }
         }
         tx.commit().await
     }
 
-    async fn mail(&self, conn: &mut sqlx::PgConnection, note: &Note) -> sqlx::Result<()> {
-        let Some(to) = self.config.admins.first().and_then(|a| AccountId::new(*a)) else {
+    async fn mail(&self, conn: &mut sqlx::PgConnection, owner: i64, note: &Note) -> sqlx::Result<()> {
+        let Some(to) = u64::try_from(owner).ok().and_then(AccountId::new) else {
             return Ok(());
         };
         let body: Vec<&str> = [note.detail.as_str(), &note.time]
@@ -314,8 +349,14 @@ impl Argus {
     }
 
     async fn webhook(&self, c: &Channel, note: &Note) -> Result<(), String> {
-        let res = self
-            .http
+        let client = if self.owns_cluster(c.owner) {
+            &self.http
+        } else if argus_agent::may_visit(&c.url) {
+            &self.outside
+        } else {
+            return Err(argus_agent::NOT_PUBLIC.into());
+        };
+        let res = client
             .post(&c.url)
             .header("content-type", "application/json")
             .body(note.fill(&c.body))
@@ -489,30 +530,35 @@ fn view(r: &sqlx::postgres::PgRow) -> sqlx::Result<Value> {
     }))
 }
 
-async fn incident(State(a): State<Arc<Argus>>, _: Admin, Path(id): Path<i64>) -> AppResult<Data<Value>> {
-    let row = sqlx::query(sqlx::AssertSqlSafe(format!("{INCIDENT} WHERE id = $1")))
-        .bind(id)
-        .fetch_optional(&a.db)
-        .await?
-        .ok_or(AppError::NotFound)?;
+async fn incident(State(a): State<Arc<Argus>>, me: Me, Path(id): Path<i64>) -> AppResult<Data<Value>> {
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "{INCIDENT} WHERE id = $1 AND owner_id = $2"
+    )))
+    .bind(id)
+    .bind(me.owner)
+    .fetch_optional(&a.db)
+    .await?
+    .ok_or(AppError::NotFound)?;
     Ok(Data(view(&row)?))
 }
 
-async fn incidents(State(a): State<Arc<Argus>>, _: Admin, Query(q): Query<Page>) -> AppResult<Data<Value>> {
+async fn incidents(State(a): State<Arc<Argus>>, me: Me, Query(q): Query<Page>) -> AppResult<Data<Value>> {
     let open = match q.before {
         None => {
             sqlx::query(sqlx::AssertSqlSafe(format!(
-                "{INCIDENT} WHERE closed_at IS NULL ORDER BY id DESC LIMIT 200"
+                "{INCIDENT} WHERE owner_id = $1 AND closed_at IS NULL ORDER BY id DESC LIMIT 200"
             )))
+            .bind(me.owner)
             .fetch_all(&a.db)
             .await?
         }
         Some(_) => Vec::new(),
     };
     let past = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "{INCIDENT} WHERE closed_at IS NOT NULL AND ($1::bigint IS NULL OR id < $1) ORDER BY id DESC LIMIT 51"
+        "{INCIDENT} WHERE owner_id = $2 AND closed_at IS NOT NULL AND ($1::bigint IS NULL OR id < $1) ORDER BY id DESC LIMIT 51"
     )))
     .bind(q.before)
+    .bind(me.owner)
     .fetch_all(&a.db)
     .await?;
     let list = |rows: &[sqlx::postgres::PgRow]| rows.iter().map(view).collect::<sqlx::Result<Vec<_>>>();
@@ -523,10 +569,16 @@ async fn incidents(State(a): State<Arc<Argus>>, _: Admin, Query(q): Query<Page>)
     })))
 }
 
-async fn settings(State(a): State<Arc<Argus>>, _: Admin) -> Data<Value> {
+async fn settings(State(a): State<Arc<Argus>>, me: Me) -> Data<Value> {
     let w = a.world();
-    let rules: Vec<Value> = w.rules.values().map(Rule::view).collect();
-    Data(json!({ "rules": rules, "channels": w.channels }))
+    let rules: Vec<Value> = w
+        .rules
+        .values()
+        .filter(|r| r.owner == me.owner)
+        .map(Rule::view)
+        .collect();
+    let channels: Vec<&Channel> = w.channels.iter().filter(|c| c.owner == me.owner).collect();
+    Data(json!({ "rules": rules, "channels": channels }))
 }
 
 #[derive(Deserialize)]
@@ -540,27 +592,32 @@ struct RuleDraft {
 }
 
 impl RuleDraft {
-    fn check(&self, a: &Argus) -> AppResult<()> {
+    fn check(&self, a: &Argus, owner: i64) -> AppResult<()> {
         let percent = matches!(self.metric, Metric::Cpu | Metric::Memory | Metric::Disk);
         let range = if percent { 1.0..=100.0 } else { 0.0..=1e9 };
         let w = a.world();
         let ok = (0..=86_400).contains(&self.for_s)
             && (self.metric == Metric::Offline || range.contains(&self.above))
-            && self.servers.iter().all(|s| w.servers.contains_key(s));
+            && self
+                .servers
+                .iter()
+                .all(|s| w.servers.get(s).is_some_and(|s| s.owner == owner));
         ok.then_some(()).ok_or(AppError::Invalid)
     }
 }
 
-async fn add_rule(State(a): State<Arc<Argus>>, _: Admin, Body(d): Body<RuleDraft>) -> AppResult<Data<Value>> {
-    d.check(&a)?;
+async fn add_rule(State(a): State<Arc<Argus>>, me: Me, Body(d): Body<RuleDraft>) -> AppResult<Data<Value>> {
+    d.check(&a, me.owner)?;
+    room(a.world().rules.values().filter(|r| r.owner == me.owner).count())?;
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO argus.rule (metric, above, for_s, servers, enabled) VALUES ($1, $2, $3, $4, $5) RETURNING id",
+        "INSERT INTO argus.rule (metric, above, for_s, servers, enabled, owner_id) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
     )
     .bind(d.metric.name())
     .bind(d.above)
     .bind(d.for_s)
     .bind(&d.servers)
     .bind(d.enabled)
+    .bind(me.owner)
     .fetch_one(&a.db)
     .await?;
     a.reload().await?;
@@ -570,13 +627,13 @@ async fn add_rule(State(a): State<Arc<Argus>>, _: Admin, Body(d): Body<RuleDraft
 /// 改过的规则从头判定：按旧条件报出的事就此了结，新条件若仍成立会重新报。
 async fn edit_rule(
     State(a): State<Arc<Argus>>,
-    _: Admin,
+    me: Me,
     Path(id): Path<i64>,
     Body(d): Body<RuleDraft>,
 ) -> AppResult<Data<Value>> {
-    d.check(&a)?;
+    d.check(&a, me.owner)?;
     let n = sqlx::query(
-        "UPDATE argus.rule SET metric = $2, above = $3, for_s = $4, servers = $5, enabled = $6 WHERE id = $1",
+        "UPDATE argus.rule SET metric = $2, above = $3, for_s = $4, servers = $5, enabled = $6 WHERE id = $1 AND owner_id = $7",
     )
     .bind(id)
     .bind(d.metric.name())
@@ -584,6 +641,7 @@ async fn edit_rule(
     .bind(d.for_s)
     .bind(&d.servers)
     .bind(d.enabled)
+    .bind(me.owner)
     .execute(&a.db)
     .await?
     .rows_affected();
@@ -594,9 +652,10 @@ async fn edit_rule(
     Ok(done())
 }
 
-async fn remove_rule(State(a): State<Arc<Argus>>, _: Admin, Path(id): Path<i64>) -> AppResult<Data<Value>> {
-    let n = sqlx::query("DELETE FROM argus.rule WHERE id = $1")
+async fn remove_rule(State(a): State<Arc<Argus>>, me: Me, Path(id): Path<i64>) -> AppResult<Data<Value>> {
+    let n = sqlx::query("DELETE FROM argus.rule WHERE id = $1 AND owner_id = $2")
         .bind(id)
+        .bind(me.owner)
         .execute(&a.db)
         .await?
         .rows_affected();
@@ -624,6 +683,9 @@ async fn forget_rule(a: &Argus, id: i64) -> AppResult<()> {
 #[derive(Clone, Serialize, sqlx::FromRow)]
 pub(crate) struct Channel {
     id: i64,
+    #[serde(skip)]
+    #[sqlx(rename = "owner_id")]
+    owner: i64,
     name: String,
     kind: String,
     url: String,
@@ -632,7 +694,7 @@ pub(crate) struct Channel {
 }
 
 pub(crate) async fn channels(db: &PgPool) -> sqlx::Result<Vec<Channel>> {
-    sqlx::query_as("SELECT id, name, kind, url, body, enabled FROM argus.channel ORDER BY id")
+    sqlx::query_as("SELECT id, owner_id, name, kind, url, body, enabled FROM argus.channel ORDER BY id")
         .fetch_all(db)
         .await
 }
@@ -673,16 +735,18 @@ impl ChannelDraft {
     }
 }
 
-async fn add_channel(State(a): State<Arc<Argus>>, _: Admin, Body(mut d): Body<ChannelDraft>) -> AppResult<Data<Value>> {
+async fn add_channel(State(a): State<Arc<Argus>>, me: Me, Body(mut d): Body<ChannelDraft>) -> AppResult<Data<Value>> {
     d.check()?;
+    room(a.world().channels.iter().filter(|c| c.owner == me.owner).count())?;
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO argus.channel (name, kind, url, body, enabled) VALUES ($1, $2, $3, $4, $5) RETURNING id",
+        "INSERT INTO argus.channel (name, kind, url, body, enabled, owner_id) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
     )
     .bind(&d.name)
     .bind(&d.kind)
     .bind(&d.url)
     .bind(&d.body)
     .bind(d.enabled)
+    .bind(me.owner)
     .fetch_one(&a.db)
     .await?;
     a.reload().await?;
@@ -691,19 +755,20 @@ async fn add_channel(State(a): State<Arc<Argus>>, _: Admin, Body(mut d): Body<Ch
 
 async fn edit_channel(
     State(a): State<Arc<Argus>>,
-    _: Admin,
+    me: Me,
     Path(id): Path<i64>,
     Body(mut d): Body<ChannelDraft>,
 ) -> AppResult<Data<Value>> {
     d.check()?;
     let n =
-        sqlx::query("UPDATE argus.channel SET name = $2, kind = $3, url = $4, body = $5, enabled = $6 WHERE id = $1")
+        sqlx::query("UPDATE argus.channel SET name = $2, kind = $3, url = $4, body = $5, enabled = $6 WHERE id = $1 AND owner_id = $7")
             .bind(id)
             .bind(&d.name)
             .bind(&d.kind)
             .bind(&d.url)
             .bind(&d.body)
             .bind(d.enabled)
+            .bind(me.owner)
             .execute(&a.db)
             .await?
             .rows_affected();
@@ -714,9 +779,10 @@ async fn edit_channel(
     Ok(done())
 }
 
-async fn remove_channel(State(a): State<Arc<Argus>>, _: Admin, Path(id): Path<i64>) -> AppResult<Data<Value>> {
-    let n = sqlx::query("DELETE FROM argus.channel WHERE id = $1")
+async fn remove_channel(State(a): State<Arc<Argus>>, me: Me, Path(id): Path<i64>) -> AppResult<Data<Value>> {
+    let n = sqlx::query("DELETE FROM argus.channel WHERE id = $1 AND owner_id = $2")
         .bind(id)
+        .bind(me.owner)
         .execute(&a.db)
         .await?
         .rows_affected();
@@ -728,12 +794,12 @@ async fn remove_channel(State(a): State<Arc<Argus>>, _: Admin, Path(id): Path<i6
 }
 
 /// 真的发一条，把对端的回答原样告诉人。
-async fn test_channel(State(a): State<Arc<Argus>>, _: Admin, Path(id): Path<i64>) -> AppResult<Data<Value>> {
+async fn test_channel(State(a): State<Arc<Argus>>, me: Me, Path(id): Path<i64>) -> AppResult<Data<Value>> {
     let c = a
         .world()
         .channels
         .iter()
-        .find(|c| c.id == id)
+        .find(|c| c.id == id && c.owner == me.owner)
         .cloned()
         .ok_or(AppError::NotFound)?;
     let zh = a.config.language != "en";
@@ -749,7 +815,7 @@ async fn test_channel(State(a): State<Arc<Argus>>, _: Admin, Path(id): Path<i64>
     };
     let error = if c.kind == "mail" {
         let mut conn = a.db.acquire().await?;
-        a.mail(&mut conn, &note).await?;
+        a.mail(&mut conn, me.owner, &note).await?;
         None
     } else {
         a.webhook(&c, &note).await.err()

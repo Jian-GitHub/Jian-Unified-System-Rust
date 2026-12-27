@@ -1,10 +1,11 @@
 //! Argus：服务器与服务监控面板的后端。规格见 `spec/argus.md`，判定规则都在 `argus-core`。
 //!
 //! 机器上的探针（`argus-agent`）每 3 秒主动上报；面板把最新读数留在内存里推给浏览器，每分钟的平均值落库。
+//! 每样东西都归一个 Apollo 账户（`owner_id`），谁登录看到谁的；集群（流量图、指标、内网地址）只属于 `cluster_owner`。
 //! 实时状态在内存里，所以只能跑一个副本；重启后几秒内由探针重新填满，已经报过的事从账本里恢复，不会重报。
 //!
 //! 本文件：配置、内存里的世界（[`World`]）、从库里装载、后台的节拍。
-//! `session`：登录与管理员名单；`fleet`：服务器、探针上报、实时推送与历史；
+//! `session`：登录；`fleet`：服务器、探针上报、实时推送与历史；
 //! `services`：服务探测与可用率；`traffic`：流量图（Istio 的指标 + k8s 的 Pod）；`web`：图里 nginx 的那一段；`alerts`：规则、事件、通知。独立服务的组合根是 `main.rs`。
 
 pub mod alerts;
@@ -43,8 +44,9 @@ pub struct Config {
     pub public_url: String,
     /// 签名登录 Cookie 的密钥，至少 32 个字符。
     pub state_secret: String,
-    /// 能进面板的 Apollo 账户 id。告警邮件发给第一个。
-    pub admins: Vec<u64>,
+    /// 本服务所在的集群是谁的（Apollo 账户 id）。只有他看得到 Istio 的流量与 k8s 的 Pod、能查指标库、
+    /// 能让面板去探测内网地址；别人的探测与 Webhook 只能去公网。不写 = 谁都不行。
+    pub cluster_owner: Option<u64>,
     /// 探针上报的地址（直达本服务，不经前端的代理）。
     pub agent_url: String,
     /// 安装脚本的地址，拼进“添加服务器”的命令里。
@@ -77,11 +79,14 @@ pub struct Argus {
     pub(crate) config: Config,
     pub(crate) apollo: session::ApolloLink,
     pub(crate) http: reqwest::Client,
+    /// 只到得了公网的那一个：替集群主人以外的人发 Webhook。
+    pub(crate) outside: reqwest::Client,
     pub(crate) prober: argus_agent::Prober,
+    pub(crate) outside_prober: argus_agent::Prober,
     pub(crate) mesh: traffic::Mesh,
     world: Mutex<World>,
-    /// 最新一帧，推给所有打开着的浏览器。
-    pub(crate) live: watch::Sender<Arc<str>>,
+    /// 每个节拍的时刻；打开着的浏览器各自据此取自己那一帧。
+    pub(crate) live: watch::Sender<i64>,
     reloading: tokio::sync::Mutex<()>,
     started: i64,
 }
@@ -103,6 +108,17 @@ pub(crate) fn now() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
 }
 
+fn client() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+}
+
+/// 一个账户最多有多少样同类的东西。没有人手工加到这么多；拦的是拿面板当仓库的。
+pub(crate) fn room(count: usize) -> hermes::http::AppResult<()> {
+    (count < 200).then_some(()).ok_or(hermes::http::AppError::Conflict)
+}
+
 pub(crate) fn random_hex() -> String {
     let mut b = [0u8; 32];
     OsRng.fill_bytes(&mut b);
@@ -122,9 +138,6 @@ impl Argus {
         if config.state_secret.len() < 32 {
             anyhow::bail!("argus.state_secret needs at least 32 characters");
         }
-        if config.admins.is_empty() {
-            anyhow::bail!("argus.admins is empty: nobody could sign in");
-        }
         for u in [&config.authorize_url, &config.public_url, &config.agent_url] {
             url::Url::parse(u)?;
         }
@@ -134,16 +147,15 @@ impl Argus {
             db,
             apollo: session::ApolloLink::new(apollo_url)?,
             prober: argus_agent::Prober::new()?,
+            outside_prober: argus_agent::Prober::outside()?,
             mesh: traffic::Mesh::new(config.kubernetes_url.as_deref())?,
-            http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(10))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?,
+            http: client().build()?,
+            outside: argus_agent::public_only(client()).build()?,
             world: Mutex::new(World {
                 tasks_rev: now() as u64 * 1000,
                 ..World::default()
             }),
-            live: watch::Sender::new("".into()),
+            live: watch::Sender::new(0),
             reloading: tokio::sync::Mutex::new(()),
             started: now(),
             config,
@@ -151,6 +163,10 @@ impl Argus {
         a.reload().await?;
         a.restore_watches().await?;
         Ok(a)
+    }
+
+    pub(crate) fn owns_cluster(&self, owner: i64) -> bool {
+        self.config.cluster_owner.is_some_and(|o| i64::try_from(o) == Ok(owner))
     }
 
     pub(crate) fn world(&self) -> MutexGuard<'_, World> {
@@ -186,7 +202,7 @@ impl Argus {
         w.rules = rules.into_iter().map(|r| (r.id, r)).collect();
         let (rules, servers) = (&w.rules, &w.servers);
         w.watches
-            .retain(|(r, s), _| servers.contains_key(s) && rules.get(r).is_some_and(|r| r.covers(*s)));
+            .retain(|(r, s), _| servers.get(s).zip(rules.get(r)).is_some_and(|(s, r)| r.covers(s)));
         w.channels = channels;
         w.tasks_rev += 1;
         Ok(())
@@ -220,7 +236,7 @@ impl Argus {
                 tick.tick().await;
                 let t = now();
                 let events = a.judge(t);
-                a.push(t);
+                a.live.send_replace(t);
                 a.announce(&events);
                 for e in events {
                     let _ = jobs.send(Job::Book(e));

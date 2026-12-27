@@ -1,6 +1,7 @@
 //! 流量：谁在找谁、多快、错了多少。图与曲线来自 Istio 边车的指标（经 Prometheus 兼容的查询接口，和 Kiali 同源），
 //! 副本、重启次数、镜像来自 k8s 的 Pod 列表。两边都只读；拼图的规则在 `argus_core::mesh`。nginx 的那一段在 `web.rs`。
 //!
+//! 集群只给它的主人看（`cluster_owner`）；别人的图里只有自己机器上的 nginx。
 //! 没配置 `metrics_url` 就只有 nginx 的那一段；k8s 连不上时图照样有，只是没有副本那几项。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -15,7 +16,7 @@ use hermes::http::{AppError, AppResult, Data, activity};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::session::Admin;
+use crate::session::Me;
 use crate::web::{Places, ServiceList};
 use crate::{Argus, now};
 
@@ -61,6 +62,9 @@ impl Span {
 
 /// 图、归并用的服务表与 Pod，都是一次查询的结果。
 struct View {
+    owner: i64,
+    /// 看的人是不是集群的主人；不是就一条指标也不查。
+    cluster: bool,
     at: i64,
     nodes: BTreeSet<Node>,
     edges: Vec<Edge>,
@@ -72,7 +76,7 @@ struct View {
 
 pub struct Mesh {
     kube: Option<Kube>,
-    views: Mutex<HashMap<Span, (Instant, Arc<View>)>>,
+    views: Mutex<HashMap<(i64, Span), (Instant, Arc<View>)>>,
     turn: tokio::sync::Mutex<()>,
 }
 
@@ -174,11 +178,11 @@ impl Argus {
         })
     }
 
-    async fn view(&self, span: Span) -> AppResult<Arc<View>> {
+    async fn view(&self, owner: i64, span: Span) -> AppResult<Arc<View>> {
         let cached = || {
             let views = self.mesh.views.lock().expect("not poisoned");
             views
-                .get(&span)
+                .get(&(owner, span))
                 .filter(|(at, _)| at.elapsed() < FRESH)
                 .map(|(_, v)| v.clone())
         };
@@ -190,24 +194,18 @@ impl Argus {
             return Ok(v);
         }
         let seconds = span.span_and_step().0;
+        let cluster = self.owns_cluster(owner);
+        let kube = || self.mesh.kube.as_ref().filter(|_| cluster);
         let warn = |what: &'static str| move |e: &anyhow::Error| tracing::warn!(error = %e, "listing {what} failed");
         let (raw, pods, services) = tokio::join!(
             async {
                 match self.config.metrics_url {
-                    Some(_) => self.raw("", seconds, None).await,
-                    None => Ok(Raw::default()),
+                    Some(_) if cluster => self.raw("", seconds, None).await,
+                    _ => Ok(Raw::default()),
                 }
             },
-            async { self.mesh.kube.as_ref()?.pods().await.inspect_err(warn("pods")).ok() },
-            async {
-                self.mesh
-                    .kube
-                    .as_ref()?
-                    .services()
-                    .await
-                    .inspect_err(warn("services"))
-                    .ok()
-            },
+            async { kube()?.pods().await.inspect_err(warn("pods")).ok() },
+            async { kube()?.services().await.inspect_err(warn("services")).ok() },
         );
         let raw = raw.map_err(unreachable)?;
         let mut known = mesh::aliases(&[&raw.requests[..], &raw.bytes].concat());
@@ -220,11 +218,13 @@ impl Argus {
         }
         let (mut nodes, mut edges) = mesh::graph(&raw, &known);
         let (at, seen) = (now(), pods.as_deref().unwrap_or_default());
-        let places = self.places(services, seen);
-        let web = self.web_edges(&places, seen, at, seconds).await?;
+        let places = self.places(owner, services, seen);
+        let web = self.web_edges(owner, &places, seen, at, seconds).await?;
         nodes.extend(web.0);
         edges.extend(web.1);
         let v = Arc::new(View {
+            owner,
+            cluster,
             at,
             places,
             nodes,
@@ -233,7 +233,8 @@ impl Argus {
             pods,
         });
         let mut views = self.mesh.views.lock().expect("not poisoned");
-        views.insert(span, (Instant::now(), v.clone()));
+        views.retain(|_, (at, _)| at.elapsed() < FRESH);
+        views.insert((owner, span), (Instant::now(), v.clone()));
         Ok(v)
     }
 }
@@ -486,10 +487,11 @@ struct GraphReq {
     range: Span,
 }
 
-async fn overview(State(a): State<Arc<Argus>>, _: Admin, Query(q): Query<GraphReq>) -> AppResult<Data<Value>> {
-    let v = a.view(q.range).await?;
+async fn overview(State(a): State<Arc<Argus>>, me: Me, Query(q): Query<GraphReq>) -> AppResult<Data<Value>> {
+    let v = a.view(me.owner, q.range).await?;
     Ok(Data(json!({
-        "at": v.at, "configured": a.config.metrics_url.is_some() || !v.edges.is_empty(), "kubernetes": v.pods.is_some(),
+        "at": v.at, "configured": (v.cluster && a.config.metrics_url.is_some()) || !v.edges.is_empty(),
+        "cluster": v.cluster, "kubernetes": v.pods.is_some(),
         "nodes": v.all_nodes().iter().map(|n| v.describe(n)).collect::<Vec<_>>(),
         "edges": v.edges,
     })))
@@ -543,7 +545,7 @@ impl Argus {
         let end = v.at / step * step;
         let window = Some((end - seconds, end, step));
         let any = || vec![String::new()];
-        let metered = self.config.metrics_url.is_some();
+        let metered = v.cluster && self.config.metrics_url.is_some();
         let sources = from.map_or_else(any, |n| matchers(n, "source", &v.known));
         let targets = to.map_or_else(any, |n| matchers(n, "destination", &v.known));
         let mut raw = Raw::default();
@@ -563,7 +565,7 @@ impl Argus {
         let mut points = mesh::series(&raw, &v.known, keep);
         let seen = v.pods.as_deref().unwrap_or_default();
         let web = self
-            .web_series(&v.places, seen, (end - seconds, end, step), keep)
+            .web_series(v.owner, &v.places, seen, (end - seconds, end, step), keep)
             .await?;
         for m in web {
             match points.iter_mut().find(|p| p.at == m.at) {
@@ -594,7 +596,7 @@ impl Argus {
         let Node::Workload(ns, name) = n else {
             return Ok(Value::Null);
         };
-        if self.config.metrics_url.is_none() {
+        if !v.cluster || self.config.metrics_url.is_none() {
             return Ok(Value::Null);
         }
         let (seconds, step) = span.span_and_step();
@@ -626,8 +628,8 @@ struct NodeReq {
 }
 
 /// 一个点：它自己、与它相连的线、进来的流量（没有进来的就画出去的）、CPU 与内存、每个 Pod。
-async fn node(State(a): State<Arc<Argus>>, _: Admin, Query(q): Query<NodeReq>) -> AppResult<Data<Value>> {
-    let v = a.view(q.range).await?;
+async fn node(State(a): State<Arc<Argus>>, me: Me, Query(q): Query<NodeReq>) -> AppResult<Data<Value>> {
+    let v = a.view(me.owner, q.range).await?;
     let n = Node::parse(&q.id).ok_or(AppError::NotFound)?;
     // 入口网关这样的，进来的多半看不见（没有边车的来客），只看得见出去的：只有 nginx 转来的那点，不足以代表它
     let gate = |e: &&Edge| e.to == q.id && !e.from.starts_with("web:");
@@ -659,8 +661,8 @@ struct EdgeReq {
     range: Span,
 }
 
-async fn edge(State(a): State<Arc<Argus>>, _: Admin, Query(q): Query<EdgeReq>) -> AppResult<Data<Value>> {
-    let v = a.view(q.range).await?;
+async fn edge(State(a): State<Arc<Argus>>, me: Me, Query(q): Query<EdgeReq>) -> AppResult<Data<Value>> {
+    let v = a.view(me.owner, q.range).await?;
     let (from, to) = Node::parse(&q.from).zip(Node::parse(&q.to)).ok_or(AppError::NotFound)?;
     let curve = a.curve(&v, Some(&from), Some(&to), q.range).await?;
     Ok(Data(json!({

@@ -1,7 +1,8 @@
 //! 端到端测试：真实的 Apollo（同一个 Postgres，内部接口走真 HTTP）登录 → 加服务器 → 探针上报 → 实时画面与历史
 //! → 服务探测 → 告警开合与通知 → 重启恢复 → 流量图。需要 `JUS_TEST_DATABASE_URL`；没有就跳过。
 //!
-//! argus 的表只有一份、不分所有者，所以整条流程放在一个测试里，开头清空。
+//! 另有一个外人从头跟到尾：什么也看不到、改不动，他自己的探测与通知也到不了内网。
+//! 后台的判定看的是全部账户，所以整条流程放在一个测试里，开头清空。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -133,6 +134,15 @@ struct Browser {
 }
 
 impl Browser {
+    async fn open(app: &Router, apollo: &Router, token: &str) -> Self {
+        let back = login(app, apollo, token).await;
+        Self {
+            cookie: cookie(&back, "argus_session").unwrap(),
+            csrf: String::new(),
+            app: app.clone(),
+        }
+    }
+
     async fn call(&self, method: &str, path: &str, body: Option<Value>) -> Reply {
         let r = Request::builder()
             .method(method)
@@ -155,6 +165,133 @@ impl Browser {
         assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.json);
         r.json["data"].clone()
     }
+}
+
+/// 外人眼里的面板是空的；他猜得到编号也没用。他自己加的东西照常能用，但只到得了公网，也不会惊动别人。
+async fn not_theirs(a: &Arc<Argus>, s: &Browser, server: i64, service: i64, channel: i64, rule: i64) {
+    assert_eq!(s.get("/api/v1/session").await["metrics"], false);
+    let blank = |v: &Value| (v["servers"].clone(), v["services"].clone(), v["open_incidents"].clone());
+    let nothing = (json!([]), json!([]), json!(0));
+    assert_eq!(blank(&s.get("/api/v1/snapshot").await), nothing);
+    let r = Request::get("/api/v1/live").header(header::COOKIE, &s.cookie);
+    let live = s.app.clone().oneshot(r.body(HttpBody::empty()).unwrap()).await.unwrap();
+    let mut live = live.into_body();
+    for _ in 0..2 {
+        let frame = live.frame().await.unwrap().unwrap().into_data().unwrap();
+        let text = String::from_utf8(frame.to_vec()).unwrap();
+        let v: Value = serde_json::from_str(text.trim().strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(blank(&v), nothing, "后续的推送也只有自己的");
+        a.live.send_replace(now());
+    }
+    let ledger = s.get("/api/v1/incidents").await;
+    assert_eq!((&ledger["open"], &ledger["past"]), (&json!([]), &json!([])));
+    assert_eq!(s.get("/api/v1/services/uptime").await, json!({}));
+    for q in [format!("service={service}"), format!("server={server}")] {
+        let lines = s.get(&format!("/api/v1/services/latency?range=1d&{q}")).await;
+        assert_eq!(lines["series"], json!([]));
+    }
+    let g = s.get("/api/v1/traffic?range=1h").await;
+    assert_eq!(
+        (&g["nodes"], &g["edges"], &g["configured"], &g["cluster"]),
+        (&json!([]), &json!([]), &json!(false), &json!(false)),
+        "集群与别人机器上的 nginx 都不给看"
+    );
+    let shop = s.get("/api/v1/traffic/node?id=jus/shop&range=1h").await;
+    assert_eq!(
+        (&shop["pods"], &shop["usage"], &shop["edges"]),
+        (&json!([]), &json!(null), &json!([]))
+    );
+    assert_eq!(shop["curve"]["points"], json!([]));
+    let line = s.get("/api/v1/traffic/edge?from=edge/gate&to=jus/shop&range=1h").await;
+    assert_eq!((&line["edge"], &line["curve"]["points"]), (&json!(null), &json!([])));
+
+    let incident: i64 = sqlx::query_scalar("SELECT max(id) FROM argus.incident")
+        .fetch_one(&a.db)
+        .await
+        .unwrap();
+    let probe = |servers: Value, panel: bool, kind: &str, target: &str| {
+        json!({ "name": "x", "kind": kind, "target": target,
+        "every_s": 60, "timeout_s": 5, "tolerance": 1, "panel": panel, "servers": servers, "notify": true, "paused": false })
+    };
+    let web = probe(json!([]), true, "http", "http://localhost:1/");
+    let watch =
+        |servers: Value| json!({ "metric": "cpu", "above": 1, "for_s": 0, "servers": servers, "enabled": true });
+    let hook = |url: &str| json!({ "name": "h", "kind": "webhook", "url": url, "enabled": true });
+    for (method, path, body) in [
+        ("GET", format!("/api/v1/servers/{server}/history?range=live"), None),
+        ("GET", format!("/api/v1/servers/{server}/history?range=1d"), None),
+        ("GET", format!("/api/v1/incidents/{incident}"), None),
+        (
+            "PUT",
+            format!("/api/v1/servers/{server}"),
+            Some(json!({ "name": "mine now" })),
+        ),
+        ("POST", format!("/api/v1/servers/{server}/key"), Some(json!({}))),
+        ("DELETE", format!("/api/v1/servers/{server}"), None),
+        ("PUT", format!("/api/v1/services/{service}"), Some(web.clone())),
+        ("DELETE", format!("/api/v1/services/{service}"), None),
+        ("PUT", format!("/api/v1/rules/{rule}"), Some(watch(json!([])))),
+        ("DELETE", format!("/api/v1/rules/{rule}"), None),
+        (
+            "PUT",
+            format!("/api/v1/channels/{channel}"),
+            Some(hook("https://example.com")),
+        ),
+        ("DELETE", format!("/api/v1/channels/{channel}"), None),
+        ("POST", format!("/api/v1/channels/{channel}/test"), Some(json!({}))),
+    ] {
+        assert_eq!(
+            s.call(method, &path, body).await.status,
+            StatusCode::NOT_FOUND,
+            "{method} {path}"
+        );
+    }
+    for (path, body) in [
+        (
+            "/api/v1/services",
+            probe(json!([server]), false, "http", "https://example.com"),
+        ),
+        ("/api/v1/services", probe(json!([]), true, "metric", "up")),
+        ("/api/v1/rules", watch(json!([server]))),
+    ] {
+        assert_eq!(
+            s.call("POST", path, Some(body)).await.status,
+            StatusCode::BAD_REQUEST,
+            "{path}"
+        );
+    }
+
+    settle(a, now()).await; // 别人攒着没判的事先了结，下面数的只剩他的
+    let own = s.put_new("/api/v1/services", web).await["id"].as_i64().unwrap();
+    a.probe_due(now());
+    let mut seen = Value::Null;
+    for _ in 0..100 {
+        seen = s.get("/api/v1/snapshot").await["services"][0].clone();
+        if seen["health"] != "waiting" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        (&seen["health"], &seen["eyes"][0]["detail"]),
+        (&json!("down"), &json!(argus_agent::NOT_PUBLIC))
+    );
+    for inside in ["http://127.0.0.1:1/", "http://localhost:1/"] {
+        let id = s.put_new("/api/v1/channels", hook(inside)).await["id"].clone();
+        let told = s.put_new(&format!("/api/v1/channels/{id}/test"), json!({})).await;
+        assert_eq!(told["ok"], false, "{told}");
+    }
+    let mails = "SELECT count(*) FROM argus.event_outbox";
+    let before: i64 = sqlx::query_scalar(mails).fetch_one(&a.db).await.unwrap();
+    let events = settle(a, now()).await;
+    assert_eq!(events, [(Change::Opened, "x".to_owned())]);
+    let after: i64 = sqlx::query_scalar(mails).fetch_one(&a.db).await.unwrap();
+    assert_eq!(before, after, "他的事不发到别人的邮箱");
+    assert_eq!(s.get("/api/v1/incidents").await["open"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        s.call("DELETE", &format!("/api/v1/services/{own}"), None).await.status,
+        StatusCode::OK
+    );
 }
 
 /// 浏览器走一遍登录，返回回调的结果。`apollo` 是账户站的对外接口。
@@ -234,14 +371,13 @@ async fn the_whole_story() {
     let db = PgPool::connect(&url).await.unwrap();
     hermes::db::migrate_all(&db).await.unwrap();
     sqlx::raw_sql(
-        "TRUNCATE argus.server, argus.rule, argus.service, argus.channel, argus.incident, argus.slot, argus.event_outbox CASCADE;
-         INSERT INTO argus.rule (metric, above, for_s) VALUES ('memory', 90, 300)",
+        "TRUNCATE argus.server, argus.rule, argus.service, argus.channel, argus.incident, argus.slot, argus.event_outbox, argus.account CASCADE",
     )
     .execute(&db)
     .await
     .unwrap();
 
-    // ── 登录：名单里的进得来，别人不行 ──
+    // ── 登录：谁都进得来，各看各的 ──
     let mut ac = apollo::Config::ephemeral("https://id.test");
     ac.sso_clients.push(apollo::sso::ClientConfig {
         id: "argus".into(),
@@ -259,7 +395,7 @@ async fn the_whole_story() {
         authorize_url: "https://id.test/authorize".into(),
         public_url: "https://a.test".into(),
         state_secret: "x".repeat(32),
-        admins: vec![me],
+        cluster_owner: Some(me),
         agent_url: "https://api.a.test".into(),
         install_url: "https://a.test/install.sh".into(),
         metrics_url: Some(prometheus),
@@ -269,12 +405,11 @@ async fn the_whole_story() {
     };
     let a = Argus::new(db.clone(), &internal, config.clone()).await.unwrap();
     let app = a.router();
-    let stranger = login(&app, &site, &theirs).await;
-    assert_eq!(
-        stranger.headers[header::LOCATION],
-        "https://a.test/auth/error?reason=not_admin"
-    );
-    assert!(cookie(&stranger, "argus_session").is_none());
+    let mut stranger = Browser::open(&app, &site, &theirs).await;
+    stranger.csrf = stranger.get("/api/v1/session").await["csrf_token"]
+        .as_str()
+        .unwrap()
+        .into();
     let back = login(&app, &site, &mine).await;
     assert_eq!(back.headers[header::LOCATION], "https://a.test/servers/1");
     let mut b = Browser {
@@ -287,6 +422,24 @@ async fn the_whole_story() {
     let no_csrf = b.call("POST", "/api/v1/servers", Some(json!({ "name": "x" }))).await;
     assert_eq!(no_csrf.status, StatusCode::FORBIDDEN);
     b.csrf = b.get("/api/v1/session").await["csrf_token"].as_str().unwrap().into();
+    // 每个账户第一次来都有三条默认规则，删掉的再登录也不会长回来；本文只留内存那一条
+    for metric in ["offline", "disk"] {
+        let rules = b.get("/api/v1/alerts").await["rules"].clone();
+        let gone = rules
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["metric"] == metric)
+            .unwrap()["id"]
+            .clone();
+        let path = format!("/api/v1/rules/{gone}");
+        assert_eq!(stranger.call("DELETE", &path, None).await.status, StatusCode::NOT_FOUND);
+        assert_eq!(b.call("DELETE", &path, None).await.status, StatusCode::OK);
+    }
+    login(&app, &site, &mine).await;
+    assert_eq!(b.get("/api/v1/alerts").await["rules"].as_array().unwrap().len(), 1);
+    let theirs = stranger.get("/api/v1/alerts").await;
+    assert_eq!(theirs["rules"].as_array().unwrap().len(), 3);
     let foreign = Request::get("/api/v1/snapshot")
         .header(header::COOKIE, &b.cookie)
         .header(header::ORIGIN, "https://evil.test");
@@ -515,6 +668,9 @@ async fn the_whole_story() {
     assert_eq!(line["edge"]["codes"], json!({ "200": 9.0, "503": 1.0 }));
     let bad = b.call("GET", "/api/v1/traffic/node?id=jus/a%22b&range=1h", None).await;
     assert_eq!(bad.status, StatusCode::NOT_FOUND);
+
+    // ── 外人：看不到、改不动，也不能借面板伸手进内网 ──
+    not_theirs(&a, &stranger, server, service, channel, rule).await;
 
     // ── 换密钥、删除 ──
     let new = b.put_new(&format!("/api/v1/servers/{server}/key"), json!({})).await;

@@ -17,8 +17,8 @@ use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
 
 use crate::fleet::Range;
-use crate::session::Admin;
-use crate::{Argus, now};
+use crate::session::Me;
+use crate::{Argus, now, room};
 
 /// 面板自己作为探测点时的编号。
 pub(crate) const PANEL: i64 = 0;
@@ -42,6 +42,7 @@ pub fn routes() -> Router<Arc<Argus>> {
 
 pub(crate) struct Service {
     pub id: i64,
+    pub owner: i64,
     pub name: String,
     task: Task,
     tolerance: u32,
@@ -66,6 +67,7 @@ pub(crate) async fn load(db: &PgPool) -> sqlx::Result<Vec<Service>> {
             let n = |c: &str| r.try_get::<i32, _>(c).map(|v| v.max(0) as u32);
             Ok(Service {
                 id,
+                owner: r.try_get("owner_id")?,
                 name: r.try_get("name")?,
                 task: Task {
                     service: id,
@@ -172,22 +174,24 @@ impl Service {
 impl Argus {
     /// 面板自己到点的探测，各跑各的，慢的不拖累别人。
     pub(crate) fn probe_due(self: &Arc<Self>, t: i64) {
-        let due: Vec<Task> = self
+        let due: Vec<(i64, Task)> = self
             .world()
             .services
             .values_mut()
             .filter(|s| s.watched_by(PANEL) && s.due <= t)
             .map(|s| {
                 s.due = t + i64::from(s.task.every_s);
-                s.task.clone()
+                (s.owner, s.task.clone())
             })
             .collect();
-        for task in due {
+        for (owner, task) in due {
             let a = self.clone();
             tokio::spawn(async move {
-                let probe = match task.kind {
-                    Kind::Metric => a.query(&task).await,
-                    _ => a.prober.run(&task).await,
+                let probe = match (task.kind, a.owns_cluster(owner)) {
+                    (Kind::Metric, true) => a.query(&task).await,
+                    (_, true) => a.prober.run(&task).await,
+                    // 面板在集群里，替别人探测时只去公网
+                    (_, false) => a.outside_prober.run(&task).await,
                 };
                 if let Err(e) = a.record(PANEL, vec![probe], now()).await {
                     tracing::error!(error = %e, service = task.service, "probe result was not saved");
@@ -286,16 +290,18 @@ struct UptimeReq {
 }
 
 /// 每项服务最近 30 天，每天一格：`[几天前, 成功, 失败, 平均毫秒]`，没有数据的日子不列。
-async fn uptime(State(a): State<Arc<Argus>>, _: Admin, Query(q): Query<UptimeReq>) -> AppResult<Data<Value>> {
+async fn uptime(State(a): State<Arc<Argus>>, me: Me, Query(q): Query<UptimeReq>) -> AppResult<Data<Value>> {
     let shift = q.offset.clamp(-14 * 60, 14 * 60) * 60;
     let today = (now() + shift).div_euclid(86_400);
     let rows: Vec<(i64, i64, i64, i64, f64)> = sqlx::query_as(
         "SELECT service_id, floor((extract(epoch FROM at) + $1) / 86400)::bigint AS day,
                 sum(ok)::bigint, sum(bad)::bigint, sum(latency) / greatest(sum(ok), 1)
-         FROM argus.slot WHERE at >= to_timestamp($2) GROUP BY service_id, day ORDER BY day",
+         FROM argus.slot JOIN argus.service v ON v.id = service_id
+         WHERE v.owner_id = $3 AND at >= to_timestamp($2) GROUP BY service_id, day ORDER BY day",
     )
     .bind(shift as f64)
     .bind(((today - 29) * 86_400 - shift) as f64)
+    .bind(me.owner)
     .fetch_all(&a.db)
     .await?;
     let mut out: BTreeMap<String, Vec<Value>> = BTreeMap::new();
@@ -315,7 +321,7 @@ struct LatencyReq {
 }
 
 /// 延迟曲线：给定服务时每个探测点一条，给定服务器时每项服务一条。点是 `[时刻, 平均毫秒或 null, 失败的比例]`。
-async fn latency(State(a): State<Arc<Argus>>, _: Admin, Query(q): Query<LatencyReq>) -> AppResult<Data<Value>> {
+async fn latency(State(a): State<Arc<Argus>>, me: Me, Query(q): Query<LatencyReq>) -> AppResult<Data<Value>> {
     if q.service.is_none() && q.server.is_none() {
         return Err(AppError::Invalid);
     }
@@ -323,14 +329,15 @@ async fn latency(State(a): State<Arc<Argus>>, _: Admin, Query(q): Query<LatencyR
     let rows: Vec<(i64, i64, i64, i64, i64, f64)> = sqlx::query_as(
         "SELECT service_id, prober, floor(extract(epoch FROM at) / $4)::bigint * $4 AS t,
                 sum(ok)::bigint, sum(bad)::bigint, sum(latency)
-         FROM argus.slot
-         WHERE ($1::bigint IS NULL OR service_id = $1) AND ($2::bigint IS NULL OR prober = $2) AND at >= to_timestamp($3)
+         FROM argus.slot JOIN argus.service v ON v.id = service_id
+         WHERE v.owner_id = $5 AND ($1::bigint IS NULL OR service_id = $1) AND ($2::bigint IS NULL OR prober = $2) AND at >= to_timestamp($3)
          GROUP BY service_id, prober, t ORDER BY service_id, prober, t",
     )
     .bind(q.service)
     .bind(q.server)
     .bind((now() - span) as f64)
     .bind(step)
+    .bind(me.owner)
     .fetch_all(&a.db)
     .await?;
     let mut series: BTreeMap<(i64, i64), Vec<Value>> = BTreeMap::new();
@@ -367,7 +374,7 @@ struct Draft {
 }
 
 impl Draft {
-    fn check(&mut self, a: &Argus) -> AppResult<()> {
+    fn check(&mut self, a: &Argus, owner: i64) -> AppResult<()> {
         self.name = self.name.trim().to_owned();
         self.target = self.target.trim().to_owned();
         self.expect = self.expect.trim().to_owned();
@@ -381,7 +388,8 @@ impl Draft {
         }
         let known = {
             let w = a.world();
-            self.servers.iter().all(|s| w.servers.contains_key(s))
+            let mine = |s| w.servers.get(s).is_some_and(|s| s.owner == owner);
+            self.servers.iter().all(mine)
         };
         let ok = !self.name.is_empty()
             && self.name.chars().count() <= 60
@@ -391,21 +399,22 @@ impl Draft {
             && (1..=60).contains(&self.timeout_s)
             && (1..=100).contains(&self.tolerance)
             && (self.panel || !self.servers.is_empty())
-            && known;
+            && known
+            && (kind != Kind::Metric || a.owns_cluster(owner));
         ok.then_some(()).ok_or(AppError::Invalid)
     }
 }
 
-async fn save(a: &Argus, id: Option<i64>, d: &Draft) -> AppResult<i64> {
+async fn save(a: &Argus, owner: i64, id: Option<i64>, d: &Draft) -> AppResult<i64> {
     let sql = match id {
         None => {
-            "INSERT INTO argus.service (name, kind, target, expect, every_s, timeout_s, tolerance, panel, servers, notify, paused, sort)
-             VALUES ($2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING COALESCE($1, id)"
+            "INSERT INTO argus.service (name, kind, target, expect, every_s, timeout_s, tolerance, panel, servers, notify, paused, sort, owner_id)
+             VALUES ($2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING COALESCE($1, id)"
         }
         Some(_) => {
             "UPDATE argus.service SET name = $2, kind = $3, target = $4, expect = $5, every_s = $6, timeout_s = $7,
                     tolerance = $8, panel = $9, servers = $10, notify = $11, paused = $12, sort = $13
-             WHERE id = $1 RETURNING id"
+             WHERE id = $1 AND owner_id = $14 RETURNING id"
         }
     };
     let id = sqlx::query_scalar(sql)
@@ -422,25 +431,27 @@ async fn save(a: &Argus, id: Option<i64>, d: &Draft) -> AppResult<i64> {
         .bind(d.notify)
         .bind(d.paused)
         .bind(d.sort)
+        .bind(owner)
         .fetch_one(&a.db)
         .await?;
     a.reload().await?;
     Ok(id)
 }
 
-async fn add(State(a): State<Arc<Argus>>, _: Admin, Body(mut d): Body<Draft>) -> AppResult<Data<Value>> {
-    d.check(&a)?;
-    Ok(Data(json!({ "id": save(&a, None, &d).await? })))
+async fn add(State(a): State<Arc<Argus>>, me: Me, Body(mut d): Body<Draft>) -> AppResult<Data<Value>> {
+    d.check(&a, me.owner)?;
+    room(a.world().services.values().filter(|s| s.owner == me.owner).count())?;
+    Ok(Data(json!({ "id": save(&a, me.owner, None, &d).await? })))
 }
 
 async fn edit(
     State(a): State<Arc<Argus>>,
-    _: Admin,
+    me: Me,
     Path(id): Path<i64>,
     Body(mut d): Body<Draft>,
 ) -> AppResult<Data<Value>> {
-    d.check(&a)?;
-    save(&a, Some(id), &d).await?;
+    d.check(&a, me.owner)?;
+    save(&a, me.owner, Some(id), &d).await?;
     // 换了目标或停了之后，不再有判定能替那件事收尾
     let (down, expiring) = a
         .world()
@@ -459,7 +470,7 @@ async fn edit(
     Ok(done())
 }
 
-async fn remove(State(a): State<Arc<Argus>>, _: Admin, Path(id): Path<i64>) -> AppResult<Data<Value>> {
+async fn remove(State(a): State<Arc<Argus>>, me: Me, Path(id): Path<i64>) -> AppResult<Data<Value>> {
     let mut tx = a.db.begin().await?;
     sqlx::query(
         "UPDATE argus.incident SET closed_at = now()
@@ -468,8 +479,9 @@ async fn remove(State(a): State<Arc<Argus>>, _: Admin, Path(id): Path<i64>) -> A
     .bind(id)
     .execute(&mut *tx)
     .await?;
-    let n = sqlx::query("DELETE FROM argus.service WHERE id = $1")
+    let n = sqlx::query("DELETE FROM argus.service WHERE id = $1 AND owner_id = $2")
         .bind(id)
+        .bind(me.owner)
         .execute(&mut *tx)
         .await?
         .rows_affected();

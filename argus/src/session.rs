@@ -1,7 +1,6 @@
 //! 登录：经 Apollo SSO（授权码 + PKCE）换来会话，之后每个请求向 Apollo 的内部接口内省。
 //!
-//! 任何人都能注册 Apollo 账户，所以登录之后还要在 `[argus] admins` 名单里；名单外一律 403。
-//! 面板能让集群里的进程去访问任意地址，这道门不能省。
+//! 任何 Apollo 账户都能进来，看到的只有自己的东西；第一次来的是空的。每个接口都拿 [`Me::owner`] 去限定范围。
 //!
 //! Apollo 出事时恰恰最需要这个面板，所以内省成功的会话在内存里留着（只留令牌的 SHA-256）：
 //! 60 秒内直接用；之后重新内省；Apollo 不可达时，读再宽限到 1 小时，写不宽限。
@@ -154,10 +153,16 @@ fn seconds_left(s: &SsoSession) -> i64 {
 
 // ───────────────────────────── 请求的身份 ─────────────────────────────
 
-/// 一个已登录的管理员。写请求同时验过 CSRF。
-pub struct Admin {
+/// 已登录的这个人。写请求同时验过 CSRF。
+pub struct Me {
+    /// 他的 Apollo 账户 id：只能碰 `owner_id` 等于它的东西。
+    pub owner: i64,
     view: SsoSession,
     token: String,
+}
+
+fn owner(view: &SsoSession) -> AppResult<i64> {
+    i64::try_from(view.account).map_err(|_| AppError::Credentials)
 }
 
 fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -171,7 +176,7 @@ fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         .map(|(_, v)| v)
 }
 
-impl FromRequestParts<Arc<Argus>> for Admin {
+impl FromRequestParts<Arc<Argus>> for Me {
     type Rejection = AppError;
 
     async fn from_request_parts(parts: &mut Parts, a: &Arc<Argus>) -> AppResult<Self> {
@@ -189,10 +194,11 @@ impl FromRequestParts<Arc<Argus>> for Admin {
         }
         let account = AccountId::new(view.account).ok_or(AppError::Credentials)?;
         hermes::http::record_user(account);
-        if !a.config.admins.contains(&view.account) {
-            return Err(AppError::Forbidden);
-        }
-        Ok(Self { view, token })
+        Ok(Self {
+            owner: owner(&view)?,
+            view,
+            token,
+        })
     }
 }
 
@@ -347,39 +353,35 @@ async fn callback(
     if left <= 0 || view.token.is_empty() {
         return fail("invalid_callback");
     }
-    if !a.config.admins.contains(&view.account) {
-        // 要加进名单的正是这个数，写进日志省得去查库。
-        tracing::warn!(account = view.account, "signed in, but not listed in [argus] admins");
-        let req = SsoToken {
-            client: a.config.client_id.clone(),
-            token: view.token,
-        };
-        let _ = a.apollo.call::<Value>(wire::SSO_REVOKE_ROUTE, &req).await;
-        return fail("not_admin");
+    // 默认规则没给成不该挡住登录：库坏了的时候也要进得来，下次登录会再给
+    if let Ok(me) = owner(&view)
+        && let Err(e) = a.welcome(me).await
+    {
+        tracing::warn!(error = %e, "default rules were not created");
     }
     let session = a.set_cookie(COOKIE, &view.token, "/", left);
     go(safe_return(&p.return_to), Some(session))
 }
 
-async fn session(State(a): State<Arc<Argus>>, admin: Admin) -> hermes::http::Data<Value> {
-    let v = admin.view;
+async fn session(State(a): State<Arc<Argus>>, me: Me) -> hermes::http::Data<Value> {
+    let v = me.view;
     hermes::http::Data(json!({
         "display_name": v.display_name,
         "name": { "given": v.given_name, "middle": v.middle_name, "family": v.family_name },
         "csrf_token": v.csrf_token,
-        // 前端拼安装命令、决定给不给“指标”这种探测方式
+        // 前端拼安装命令、决定给不给“指标”这种探测方式与集群的流量
         "agent_url": a.config.agent_url,
         "install_url": a.config.install_url,
-        "metrics": a.config.metrics_url.is_some(),
+        "metrics": a.config.metrics_url.is_some() && a.owns_cluster(me.owner),
     }))
 }
 
-async fn logout(State(a): State<Arc<Argus>>, admin: Admin) -> AppResult<Response> {
-    let key: [u8; 32] = Sha256::digest(&admin.token).into();
+async fn logout(State(a): State<Arc<Argus>>, me: Me) -> AppResult<Response> {
+    let key: [u8; 32] = Sha256::digest(&me.token).into();
     a.apollo.sessions.lock().expect("not poisoned").remove(&key);
     let req = SsoToken {
         client: a.config.client_id.clone(),
-        token: admin.token,
+        token: me.token,
     };
     a.apollo.call::<Value>(wire::SSO_REVOKE_ROUTE, &req).await?;
     let clear = a.set_cookie(COOKIE, "", "/", 0);

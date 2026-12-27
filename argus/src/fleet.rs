@@ -21,8 +21,8 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 use time::{Date, OffsetDateTime};
 
-use crate::session::Admin;
-use crate::{Argus, now, random_hex};
+use crate::session::Me;
+use crate::{Argus, now, random_hex, room};
 
 /// 内存里留的实时点数：每 3 秒一个，约 10 分钟。
 const RECENT: usize = 200;
@@ -54,6 +54,7 @@ pub fn agent_routes() -> Router<Arc<Argus>> {
 /// 一台服务器：库里的设置，加上只在内存里的实时状态。
 pub(crate) struct Server {
     pub id: i64,
+    pub owner: i64,
     pub name: String,
     sort: i32,
     region: String,
@@ -69,14 +70,16 @@ pub(crate) struct Server {
 }
 
 pub(crate) async fn load(db: &PgPool) -> sqlx::Result<Vec<Server>> {
-    let rows =
-        sqlx::query("SELECT id, name, sort, region, plan, expires_on, key_hash, host, last_seen FROM argus.server")
-            .fetch_all(db)
-            .await?;
+    let rows = sqlx::query(
+        "SELECT id, owner_id, name, sort, region, plan, expires_on, key_hash, host, last_seen FROM argus.server",
+    )
+    .fetch_all(db)
+    .await?;
     rows.iter()
         .map(|r| {
             Ok(Server {
                 id: r.try_get("id")?,
+                owner: r.try_get("owner_id")?,
                 name: r.try_get("name")?,
                 sort: r.try_get("sort")?,
                 region: r.try_get("region")?,
@@ -128,14 +131,16 @@ impl Server {
 // ───────────────────────────── 实时画面 ─────────────────────────────
 
 impl Argus {
-    pub(crate) fn frame(&self, t: i64) -> Value {
+    /// `owner` 此刻看到的一切。
+    pub(crate) fn frame(&self, owner: i64, t: i64) -> Value {
         let w = self.world();
-        let mut servers: Vec<_> = w.servers.values().collect();
+        let mut servers: Vec<_> = w.servers.values().filter(|s| s.owner == owner).collect();
         servers.sort_by_key(|s| (std::cmp::Reverse(s.sort), s.id));
-        let mut services: Vec<_> = w.services.values().collect();
+        let mut services: Vec<_> = w.services.values().filter(|s| s.owner == owner).collect();
         services.sort_by_key(|s| (std::cmp::Reverse(s.sort), s.id));
-        let open =
-            w.watches.values().filter(|x| x.open).count() + services.iter().map(|s| s.open_incidents()).sum::<usize>();
+        let mine = |(_, s): &(i64, i64)| w.servers.get(s).is_some_and(|s| s.owner == owner);
+        let open = w.watches.iter().filter(|(k, x)| x.open && mine(k)).count()
+            + services.iter().map(|s| s.open_incidents()).sum::<usize>();
         json!({
             "now": t,
             "servers": servers.iter().map(|s| s.view(t)).collect::<Vec<_>>(),
@@ -143,28 +148,21 @@ impl Argus {
             "open_incidents": open,
         })
     }
-
-    /// 有人在看才做这一帧，所有人共用同一份字节。
-    pub(crate) fn push(&self, t: i64) {
-        if self.live.receiver_count() > 0 {
-            self.live.send_replace(self.frame(t).to_string().into());
-        }
-    }
 }
 
-async fn snapshot(State(a): State<Arc<Argus>>, _: Admin) -> Data<Value> {
-    Data(a.frame(now()))
+async fn snapshot(State(a): State<Arc<Argus>>, me: Me) -> Data<Value> {
+    Data(a.frame(me.owner, now()))
 }
 
-async fn live(State(a): State<Arc<Argus>>, _: Admin) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let event = |frame: &str| Ok(Event::default().data(frame));
-    let first = stream::iter([event(&a.frame(now()).to_string())]);
+async fn live(State(a): State<Arc<Argus>>, me: Me) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let frame = move |a: &Argus, t: i64| Ok(Event::default().data(a.frame(me.owner, t).to_string()));
+    let first = stream::iter([frame(&a, now())]);
     let mut rx = a.live.subscribe();
     rx.mark_unchanged();
-    let rest = stream::unfold(rx, move |mut rx| async move {
+    let rest = stream::unfold((a, rx), move |(a, mut rx)| async move {
         rx.changed().await.ok()?;
-        let frame = rx.borrow_and_update().clone();
-        Some((event(&frame), rx))
+        let t = *rx.borrow_and_update();
+        Some((frame(&a, t), (a, rx)))
     });
     let stream = first.chain(rest).take_until(tokio::time::sleep(STREAM_FOR));
     Sse::new(stream).keep_alive(KeepAlive::default())
@@ -304,17 +302,20 @@ struct History {
 
 async fn history(
     State(a): State<Arc<Argus>>,
-    _: Admin,
+    me: Me,
     Path(id): Path<i64>,
     Query(q): Query<HistoryReq>,
 ) -> AppResult<Data<History>> {
-    if q.range == Range::Live {
+    {
         let w = a.world();
-        let s = w.servers.get(&id).ok_or(AppError::NotFound)?;
-        return Ok(Data(History {
-            step: argus_core::REPORT_EVERY_S as i64,
-            points: s.recent.iter().copied().collect(),
-        }));
+        let s = w.servers.get(&id).filter(|s| s.owner == me.owner);
+        let s = s.ok_or(AppError::NotFound)?;
+        if q.range == Range::Live {
+            return Ok(Data(History {
+                step: argus_core::REPORT_EVERY_S as i64,
+                points: s.recent.iter().copied().collect(),
+            }));
+        }
     }
     let (span, step) = q.range.span_and_step();
     let rows = sqlx::query(
@@ -388,12 +389,13 @@ impl Draft {
     }
 }
 
-async fn add(State(a): State<Arc<Argus>>, _: Admin, Body(mut d): Body<Draft>) -> AppResult<Data<Value>> {
+async fn add(State(a): State<Arc<Argus>>, me: Me, Body(mut d): Body<Draft>) -> AppResult<Data<Value>> {
     let expires = d.check()?;
+    room(a.world().servers.values().filter(|s| s.owner == me.owner).count())?;
     let key = random_hex();
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO argus.server (name, sort, region, plan, expires_on, key_hash)
-         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+        "INSERT INTO argus.server (name, sort, region, plan, expires_on, key_hash, owner_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
     )
     .bind(&d.name)
     .bind(d.sort)
@@ -401,6 +403,7 @@ async fn add(State(a): State<Arc<Argus>>, _: Admin, Body(mut d): Body<Draft>) ->
     .bind(&d.plan)
     .bind(expires)
     .bind(hash(&key))
+    .bind(me.owner)
     .fetch_one(&a.db)
     .await?;
     a.reload().await?;
@@ -409,13 +412,14 @@ async fn add(State(a): State<Arc<Argus>>, _: Admin, Body(mut d): Body<Draft>) ->
 
 async fn edit(
     State(a): State<Arc<Argus>>,
-    _: Admin,
+    me: Me,
     Path(id): Path<i64>,
     Body(mut d): Body<Draft>,
 ) -> AppResult<Data<Value>> {
     let expires = d.check()?;
     let n = sqlx::query(
-        "UPDATE argus.server SET name = $2, sort = $3, region = $4, plan = $5, expires_on = $6 WHERE id = $1",
+        "UPDATE argus.server SET name = $2, sort = $3, region = $4, plan = $5, expires_on = $6
+         WHERE id = $1 AND owner_id = $7",
     )
     .bind(id)
     .bind(&d.name)
@@ -423,6 +427,7 @@ async fn edit(
     .bind(&d.region)
     .bind(&d.plan)
     .bind(expires)
+    .bind(me.owner)
     .execute(&a.db)
     .await?
     .rows_affected();
@@ -434,11 +439,12 @@ async fn edit(
 }
 
 /// 换一把密钥；旧的立即失效，那台机器在重装探针之前会显示离线。
-async fn rekey(State(a): State<Arc<Argus>>, _: Admin, Path(id): Path<i64>) -> AppResult<Data<Value>> {
+async fn rekey(State(a): State<Arc<Argus>>, me: Me, Path(id): Path<i64>) -> AppResult<Data<Value>> {
     let key = random_hex();
-    let n = sqlx::query("UPDATE argus.server SET key_hash = $2 WHERE id = $1")
+    let n = sqlx::query("UPDATE argus.server SET key_hash = $2 WHERE id = $1 AND owner_id = $3")
         .bind(id)
         .bind(hash(&key))
+        .bind(me.owner)
         .execute(&a.db)
         .await?
         .rows_affected();
@@ -450,7 +456,7 @@ async fn rekey(State(a): State<Arc<Argus>>, _: Admin, Path(id): Path<i64>) -> Ap
 }
 
 /// 删除服务器连同它的历史；从探测它的服务与只盯着它的规则里一并去掉。
-async fn remove(State(a): State<Arc<Argus>>, _: Admin, Path(id): Path<i64>) -> AppResult<Data<Value>> {
+async fn remove(State(a): State<Arc<Argus>>, me: Me, Path(id): Path<i64>) -> AppResult<Data<Value>> {
     let mut tx = a.db.begin().await?;
     for sql in [
         // 规则的名单空了就是“全部”：只盯着这一台的规则随它一起删，不能变成盯着所有机器。
@@ -463,8 +469,10 @@ async fn remove(State(a): State<Arc<Argus>>, _: Admin, Path(id): Path<i64>) -> A
     ] {
         sqlx::query(sql).bind(id).execute(&mut *tx).await?;
     }
-    let n = sqlx::query("DELETE FROM argus.server WHERE id = $1")
+    // 不是他的就删不到行，上面几条随事务一起作废
+    let n = sqlx::query("DELETE FROM argus.server WHERE id = $1 AND owner_id = $2")
         .bind(id)
+        .bind(me.owner)
         .execute(&mut *tx)
         .await?
         .rows_affected();

@@ -57,6 +57,8 @@ argus-core/         Argus 纯内核（监控面板，规格 spec/argus.md）：�
 argus-agent/        机器上的探针（静态二进制，只上报、不监听、不执行命令）；探测的执行也给面板用
 argus/              Argus 面板的后端；不依赖别的服务（CI 检查）
   session.rs        经 Apollo SSO 登录；每个账户只看得到自己的
+  enroll.rs         一行命令登记机器：Apollo 令牌换这台机器的密钥
+  ssh.rs            经 SSH 代装探针
   fleet.rs          服务器、探针上报、实时推送（SSE）与历史曲线
   services.rs       服务探测、可用率与延迟
   alerts.rs         规则、事件账本、通知（Webhook 与邮件）
@@ -239,9 +241,11 @@ name = "argus"
 otlp_endpoint = "http://otel-collector.observability:4318"
 ```
 
-机器上的探针：在面板里“添加服务器”，复制给出的命令到那台机器上执行（`deploy/argus-agent/install.sh`，要求 systemd）。
-二进制由 `.github/workflows/argus-agent.yml` 构建，x86_64 与 aarch64，静态链接。同一条脚本不带密钥再跑一次就是升级，
-`--uninstall` 卸载干净。机器上有 nginx 时，加 `ARGUS_NGINX=yes` 把它的站点画进流量图（多一项读文件的权限，见规格 §4）。
+机器上的探针：`curl -fsSL <agent_url>/install.sh | sudo sh`，每台机器都是这一条，要求 systemd。它会要一枚 Apollo 令牌
+（作用域含 Argus）；命令与去生成令牌的链接都在面板的“添加服务器”里，那里也能改用 SSH 代装（鉴权见规格 §2）。脚本是
+`deploy/argus-agent/install.sh`，编进 argus 的镜像；二进制由 `.github/workflows/argus-agent.yml` 构建，x86_64 与 aarch64，静态链接。
+再跑一次就是升级，`| sudo sh -s -- --uninstall` 卸载干净。机器上有 nginx 时，脚本会问要不要把它的站点画进流量图
+（多一项读文件的权限，见规格 §4）。
 
 ## Apollo 独立部署
 

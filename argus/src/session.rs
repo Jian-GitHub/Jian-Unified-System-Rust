@@ -73,7 +73,7 @@ impl ApolloLink {
         })
     }
 
-    async fn call<R: DeserializeOwned>(&self, path: &str, body: &impl Serialize) -> AppResult<R> {
+    pub(crate) async fn call<R: DeserializeOwned>(&self, path: &str, body: &impl Serialize) -> AppResult<R> {
         let fail = |e: reqwest::Error| AppError::unavailable(format!("apollo: {}", e.without_url()));
         let res = self
             .http
@@ -434,7 +434,7 @@ async fn session(State(a): State<Arc<Argus>>, me: Me) -> hermes::http::Data<Valu
         "csrf_token": csrf,
         // 前端拼安装命令、决定给不给“指标”这种探测方式与集群的流量
         "agent_url": a.config.agent_url,
-        "install_url": a.config.install_url,
+        "install_url": format!("{}/install.sh", a.config.agent_url),
         "metrics": a.config.metrics_url.is_some() && a.owns_cluster(me.owner),
     }))
 }

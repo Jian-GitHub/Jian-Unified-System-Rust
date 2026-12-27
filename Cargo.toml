@@ -47,6 +47,8 @@ futures-util = "0.3"
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
 thiserror = "2"
 zeroize = "1"
+# 面板替人经 SSH 装探针（argus::enroll）。不开 kex-mlkem：它要的 kem 0.3 与 apollo 的 ml-kem 0.2 装不到一起。
+russh = { version = "0.67.1", default-features = false, features = ["aws-lc-rs", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption"] }
 proptest = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
 axum = { version = "0.8", features = ["multipart"] }

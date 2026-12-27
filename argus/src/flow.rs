@@ -19,13 +19,13 @@ use tower::ServiceExt;
 
 use crate::{Argus, Config, now, random_hex};
 
-struct Reply {
-    status: StatusCode,
+pub(crate) struct Reply {
+    pub status: StatusCode,
     headers: axum::http::HeaderMap,
-    json: Value,
+    pub json: Value,
 }
 
-async fn send(app: &Router, req: Request<HttpBody>) -> Reply {
+pub(crate) async fn send(app: &Router, req: Request<HttpBody>) -> Reply {
     let res = app.clone().oneshot(req).await.unwrap();
     let (status, headers) = (res.status(), res.headers().clone());
     let bytes = res.into_body().collect().await.unwrap().to_bytes();
@@ -127,7 +127,7 @@ fn kubernetes() -> Router {
         .route("/api/v1/services", get(move || async move { axum::Json(services) }))
 }
 
-struct Browser {
+pub(crate) struct Browser {
     app: Router,
     cookie: String,
     csrf: String,
@@ -143,7 +143,7 @@ impl Browser {
         }
     }
 
-    async fn call(&self, method: &str, path: &str, body: Option<Value>) -> Reply {
+    pub(crate) async fn call(&self, method: &str, path: &str, body: Option<Value>) -> Reply {
         let r = Request::builder()
             .method(method)
             .uri(path)
@@ -154,7 +154,7 @@ impl Browser {
         send(&self.app, r.body(body).unwrap()).await
     }
 
-    async fn get(&self, path: &str) -> Value {
+    pub(crate) async fn get(&self, path: &str) -> Value {
         let r = self.call("GET", path, None).await;
         assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.json);
         r.json["data"].clone()
@@ -370,7 +370,7 @@ async fn register(apollo: &Router, db: &PgPool) -> (String, u64) {
     (token, id as u64)
 }
 
-fn report(rev: u64, mem: u64, probes: Value) -> Value {
+pub(crate) fn report(rev: u64, mem: u64, probes: Value) -> Value {
     json!({
         "host": { "name": "n1", "os": "Debian 13", "kernel": "6.12", "arch": "arm64", "cpu": "Neoverse", "cores": 2,
                   "mem_total": 1000, "swap_total": 0, "disk_total": 1000, "boot": 1, "agent": "0.1.0" },
@@ -380,7 +380,7 @@ fn report(rev: u64, mem: u64, probes: Value) -> Value {
     })
 }
 
-async fn agent(app: &Router, key: &str, body: Value) -> Reply {
+pub(crate) async fn agent(app: &Router, key: &str, body: Value) -> Reply {
     let r = Request::post(argus_core::REPORT_ROUTE)
         .header("content-type", "application/json")
         .header("authorization", format!("Bearer {key}"))
@@ -422,7 +422,7 @@ async fn the_whole_story() {
     let id = apollo::Apollo::new(db.clone(), ac).unwrap();
     let (site, internal) = (id.router(), serve(id.internal_router()).await);
     let (mine, me) = register(&site, &db).await;
-    let (theirs, _) = register(&site, &db).await;
+    let (theirs, them) = register(&site, &db).await;
     let (prometheus, kubernetes) = (serve(prometheus()).await, serve(kubernetes()).await);
     let config = Config {
         client_id: "argus".into(),
@@ -431,7 +431,6 @@ async fn the_whole_story() {
         state_secret: "x".repeat(32),
         cluster_owner: Some(me),
         agent_url: "https://api.a.test".into(),
-        install_url: "https://a.test/install.sh".into(),
         metrics_url: Some(prometheus),
         kubernetes_url: Some(kubernetes),
         language: "zh".into(),
@@ -479,6 +478,12 @@ async fn the_whole_story() {
         .header(header::ORIGIN, "https://evil.test");
     let foreign = send(&app, foreign.body(HttpBody::empty()).unwrap()).await;
     assert_eq!(foreign.status, StatusCode::FORBIDDEN);
+
+    crate::enroll::tests::by_token(&app, &a, &site, (&b, &mine, me), &stranger).await;
+    crate::ssh::tests::by_ssh(&a, me as i64, them as i64).await;
+    for s in b.get("/api/v1/snapshot").await["servers"].as_array().unwrap() {
+        b.call("DELETE", &format!("/api/v1/servers/{}", s["id"]), None).await;
+    }
 
     // ── 服务器与上报 ──
     let made = b

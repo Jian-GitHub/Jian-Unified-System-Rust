@@ -48,7 +48,8 @@ fn is_public(ip: IpAddr) -> bool {
     }
 }
 
-async fn lookup(target: impl tokio::net::ToSocketAddrs, public: bool) -> Result<Vec<SocketAddr>, String> {
+/// 解析；`public` 时只留公网地址，一个不剩就是 [`NOT_PUBLIC`]。
+pub async fn lookup(target: impl tokio::net::ToSocketAddrs, public: bool) -> Result<Vec<SocketAddr>, String> {
     let found = tokio::net::lookup_host(target).await.map_err(|e| e.to_string())?;
     let found: Vec<_> = found.filter(|a| !public || is_public(a.ip())).collect();
     match found.is_empty() {

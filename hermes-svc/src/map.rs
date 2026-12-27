@@ -674,6 +674,7 @@ mod tests {
             wire::SSO_EXCHANGE_ROUTE,
             wire::SSO_INTROSPECT_ROUTE,
             wire::SSO_REVOKE_ROUTE,
+            wire::GRANT_ROUTE,
         ]
         .into_iter()
         .chain(sheets.iter().map(String::as_str))

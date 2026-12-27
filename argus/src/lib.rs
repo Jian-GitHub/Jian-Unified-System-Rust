@@ -5,16 +5,18 @@
 //! 实时状态在内存里，所以只能跑一个副本；重启后几秒内由探针重新填满，已经报过的事从账本里恢复，不会重报。
 //!
 //! 本文件：配置、内存里的世界（[`World`]）、从库里装载、后台的节拍。
-//! `session`：登录；`fleet`：服务器、探针上报、实时推送与历史；
+//! `session`：登录；`enroll`：一条命令登记机器；`ssh`：经 SSH 代装；`fleet`：服务器、探针上报、实时推送与历史；
 //! `services`：服务探测与可用率；`traffic`：流量图（Istio 的指标 + k8s 的 Pod）；`web`：图里 nginx 的那一段；`alerts`：规则、事件、通知（文字在 `note`）；
 //! `phone`：手机应用的登录与响铃。独立服务的组合根是 `main.rs`。
 
 pub mod alerts;
+pub mod enroll;
 pub mod fleet;
 mod note;
 pub mod phone;
 pub mod services;
 pub mod session;
+pub mod ssh;
 pub mod traffic;
 pub mod web;
 
@@ -50,11 +52,8 @@ pub struct Config {
     /// 本服务所在的集群是谁的（Apollo 账户 id）。只有他看得到 Istio 的流量与 k8s 的 Pod、能查指标库、
     /// 能让面板去探测内网地址；别人的探测与 Webhook 只能去公网。不写 = 谁都不行。
     pub cluster_owner: Option<u64>,
-    /// 探针上报的地址（直达本服务，不经前端的代理）。
+    /// 机器直达本服务的地址（不经前端的代理）：探针上报、登记，也从这里取安装脚本。
     pub agent_url: String,
-    /// 安装脚本的地址，拼进“添加服务器”的命令里。
-    #[serde(default = "default_install")]
-    pub install_url: String,
     /// Prometheus 兼容的查询地址；给了才有“指标”这种探测，也才有流量图。
     pub metrics_url: Option<String>,
     /// k8s API 的地址。在集群里跑时不用写，按 ServiceAccount 自动连；写了是为了在外面调试（不带凭据）。
@@ -73,9 +72,6 @@ fn default_client() -> String {
 fn default_language() -> String {
     "zh".into()
 }
-fn default_install() -> String {
-    "https://raw.githubusercontent.com/Jian-GitHub/Jian-Unified-System-Rust/main/deploy/argus-agent/install.sh".into()
-}
 
 pub struct Argus {
     pub(crate) db: PgPool,
@@ -88,6 +84,7 @@ pub struct Argus {
     pub(crate) outside_prober: argus_agent::Prober,
     pub(crate) mesh: traffic::Mesh,
     pub(crate) codes: phone::Codes,
+    pub(crate) tries: ssh::Tries,
     world: Mutex<World>,
     /// 每个节拍的时刻；打开着的浏览器各自据此取自己那一帧。
     pub(crate) live: watch::Sender<i64>,
@@ -146,6 +143,9 @@ impl Argus {
         for u in [&config.authorize_url, &config.public_url, &config.agent_url] {
             url::Url::parse(u)?;
         }
+        if !enroll::plain_url(&config.agent_url) {
+            anyhow::bail!("argus.agent_url goes into a shell script: plain characters only");
+        }
         config.public_url = config.public_url.trim_end_matches('/').to_owned();
         config.agent_url = config.agent_url.trim_end_matches('/').to_owned();
         let a = Arc::new(Self {
@@ -155,6 +155,7 @@ impl Argus {
             outside_prober: argus_agent::Prober::outside()?,
             mesh: traffic::Mesh::new(config.kubernetes_url.as_deref())?,
             codes: phone::Codes::default(),
+            tries: ssh::Tries::default(),
             http: client().build()?,
             outside: argus_agent::public_only(client()).build()?,
             world: Mutex::new(World {
@@ -224,9 +225,11 @@ impl Argus {
             .merge(alerts::routes())
             .merge(traffic::routes())
             .merge(phone::routes())
+            .merge(ssh::routes())
             .layer(axum::middleware::from_fn_with_state(self.clone(), session::guard));
         browser
             .merge(fleet::agent_routes())
+            .merge(enroll::agent_routes())
             .layer(axum::extract::DefaultBodyLimit::max(1 << 20))
             .with_state(self.clone())
     }

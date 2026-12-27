@@ -49,6 +49,7 @@ pub fn routes() -> Router<Arc<Apollo>> {
             wire::SSO_REVOKE_ROUTE,
             activity("apollo.internal.sso.revoke", post(sso_revoke)),
         )
+        .route(wire::GRANT_ROUTE, activity("apollo.internal.grant", post(grant)))
         .route(wire::SHEETS_ROUTE, activity("apollo.internal.sheets", post(sheets)))
         .layer(DefaultBodyLimit::max(64 * 1024))
 }
@@ -192,6 +193,16 @@ async fn sso_revoke(
     Ok(axum::Json(json!({})))
 }
 
+async fn grant(
+    State(apollo): State<Arc<Apollo>>,
+    Wire(req): Wire<wire::GrantToken>,
+) -> Result<axum::Json<wire::GrantAccount>, Fail> {
+    let scope = apollo_core::values::Scope::from_bits(req.scope).ok_or(AppError::Invalid)?;
+    let account = apollo.check_grant(&req.token, scope).await?;
+    hermes::http::record_user(account);
+    Ok(axum::Json(wire::GrantAccount { account: account.get() }))
+}
+
 /// Sheets：先内省会话得到账户，再代它操作。
 async fn sheets(
     State(apollo): State<Arc<Apollo>>,
@@ -240,6 +251,11 @@ mod tests {
     use http_body_util::BodyExt;
     use serde_json::Value;
     use tower::ServiceExt;
+
+    #[test]
+    fn contracts_name_the_same_scope() {
+        assert_eq!(wire::GRANT_ARGUS, apollo_core::values::Scope::ARGUS.bits());
+    }
 
     async fn post_json(router: &Router, path: &str, body: Value) -> (StatusCode, String) {
         let req = Request::post(path)

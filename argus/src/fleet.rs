@@ -8,7 +8,7 @@ use std::time::Duration;
 use argus_core::watch::online;
 use argus_core::{Host, Mean, Point, REPORT_ROUTE, Reply, Report, State as Reading};
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, header};
+use axum::http::HeaderMap;
 use axum::response::Sse;
 use axum::response::sse::{Event, KeepAlive};
 use axum::routing::{get, post, put};
@@ -60,7 +60,7 @@ pub(crate) struct Server {
     region: String,
     plan: String,
     expires_on: Option<Date>,
-    key_hash: Vec<u8>,
+    pub key_hash: Vec<u8>,
     pub host: Option<Host>,
     pub state: Reading,
     /// 0 = 从未上报。
@@ -175,7 +175,7 @@ async fn live(State(a): State<Arc<Argus>>, me: Me) -> Sse<impl Stream<Item = Res
 
 // ───────────────────────────── 探针上报 ─────────────────────────────
 
-fn hash(key: &str) -> Vec<u8> {
+pub(crate) fn hash(key: &str) -> Vec<u8> {
     Sha256::digest(key).to_vec()
 }
 
@@ -186,11 +186,7 @@ fn country(headers: &HeaderMap) -> Option<&str> {
 }
 
 async fn report(State(a): State<Arc<Argus>>, headers: HeaderMap, Body(r): Body<Report>) -> AppResult<Json<Reply>> {
-    let key = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok()?.strip_prefix("Bearer "))
-        .ok_or(AppError::Credentials)?;
-    let key = hash(key);
+    let key = hash(crate::enroll::bearer(&headers)?);
     let t = now();
     let (id, reply, host, region) = {
         let mut guard = a.world();

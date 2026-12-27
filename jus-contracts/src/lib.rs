@@ -223,6 +223,10 @@ pub mod internal {
     pub const SSO_INTROSPECT_ROUTE: &str = "/internal/v1/sso/introspect";
     /// 结束会话并吊销它背后的授权：请求 [`SsoToken`]，`200` 回 `{}`；令牌本来就无效也是 `200`。
     pub const SSO_REVOKE_ROUTE: &str = "/internal/v1/sso/revoke";
+    /// 在线校验一枚子系统令牌（用户自己在 Apollo 里生成的）：请求 [`GrantToken`]，`200` 回 [`GrantAccount`]；
+    /// 无效或已吊销是 `401` + [`CREDENTIALS`]，权限不够是 `403` + [`FORBIDDEN`]。给不常发生、要吊销当场生效的事用；
+    /// 高频的校验用 `apollo-guard` 在本地做。
+    pub const GRANT_ROUTE: &str = "/internal/v1/sso/grant";
     /// Google Sheets 的一次操作（axum 路由模板），`{action}` 是 [`SHEETS_ACTIONS`] 之一：
     /// 请求 [`SheetsRequest`]，`200` 回 [`SheetsReply`]。账户取自会话令牌，调用方不能替别人操作。
     pub const SHEETS_ROUTE: &str = "/internal/v1/sheets/{action}";
@@ -245,6 +249,22 @@ pub mod internal {
     pub struct SsoToken {
         pub client: String,
         pub token: String,
+    }
+
+    /// Argus 的权限位（`apollo_core::values::Scope::ARGUS`；`apollo::internal` 的测试核对两边一致）。
+    pub const GRANT_ARGUS: u8 = 2;
+
+    #[derive(Debug, Serialize, Deserialize)]
+    pub struct GrantToken {
+        pub token: String,
+        /// 需要的权限位。
+        pub scope: u8,
+    }
+
+    /// 令牌是谁的。
+    #[derive(Debug, Serialize, Deserialize)]
+    pub struct GrantAccount {
+        pub account: u64,
     }
 
     /// 一个有效的会话。字段与 Apollo 的 `sso::SessionView` 相同，另加数字形式的 `account`。

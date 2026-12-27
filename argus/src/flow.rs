@@ -155,8 +155,8 @@ async fn the_whole_story() {
     let db = PgPool::connect(&url).await.unwrap();
     hermes::db::migrate_all(&db).await.unwrap();
     sqlx::raw_sql(
-        "TRUNCATE argus.server, argus.service, argus.channel, argus.incident, argus.slot, argus.event_outbox CASCADE;
-         DELETE FROM argus.rule WHERE metric <> 'memory' OR id > 3",
+        "TRUNCATE argus.server, argus.rule, argus.service, argus.channel, argus.incident, argus.slot, argus.event_outbox CASCADE;
+         INSERT INTO argus.rule (metric, above, for_s) VALUES ('memory', 90, 300)",
     )
     .execute(&db)
     .await

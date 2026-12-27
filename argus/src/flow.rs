@@ -82,12 +82,17 @@ fn prometheus() -> Router {
                 rows.push(row(hop("source", true, http("200")), 9.0));
                 rows.push(row(hop("destination", true, http("200")), 9.0));
             }
-            if missed || whole {
+            if missed && query.contains("shop-api") || whole {
                 rows.push(row(hop("source", false, http("503")), 1.0));
             }
         } else if query.contains("duration_milliseconds_bucket") && !missed {
             rows.push(row(hop("source", true, json!({ "le": "10" })), 9.0));
             rows.push(row(hop("source", true, json!({ "le": "+Inf" })), 9.0));
+        } else if query.contains("istio_tcp") && whole {
+            // 队列没有边车，发起方只说得出服务名
+            let l = json!({ "reporter": "source", "source_workload": "shop", "source_workload_namespace": "jus",
+                "destination_workload": "unknown", "destination_service_name": "queue", "destination_service_namespace": "jus", "wire": "tcp" });
+            rows.push(row(l, 50.0));
         } else if query.contains("container_cpu") {
             rows.push(row(json!({ "pod": "shop-6f9c-abcde" }), 0.02));
         }
@@ -112,6 +117,7 @@ fn kubernetes() -> Router {
     let list = json!({ "items": [
         pod("shop-6f9c-abcde", "ReplicaSet", "shop-6f9c", true),
         pod("queue-0", "StatefulSet", "queue", false),
+        pod("quiet-0", "StatefulSet", "quiet", true),
     ] });
     Router::new().route("/api/v1/pods", get(move || async move { axum::Json(list) }))
 }
@@ -444,8 +450,13 @@ async fn the_whole_story() {
 
     // ── 流量图 ──
     let g = b.get("/api/v1/traffic?range=1h").await;
-    let e = &g["edges"][0];
-    assert_eq!(g["edges"].as_array().unwrap().len(), 1, "{g}");
+    let edges = g["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 2, "{g}");
+    assert!(
+        edges.iter().any(|e| e["to"] == "jus/queue"),
+        "按服务名认出同名的工作负载"
+    );
+    let e = edges.iter().find(|e| e["from"] == "edge/gate").unwrap();
     assert_eq!((&e["from"], &e["to"]), (&json!("edge/gate"), &json!("jus/shop")));
     assert_eq!(
         (&e["rps"], &e["failed"], &e["secure"]),
@@ -464,7 +475,8 @@ async fn the_whole_story() {
         (&node("jus/shop")["replicas"], &node("jus/shop")["health"]),
         (&json!([1, 1]), &json!("down"))
     );
-    assert_eq!(node("jus/queue")["health"], "down", "没有流量的也在，且说得出它没起来");
+    assert_eq!(node("jus/queue")["health"], "down", "没起来的说得出来");
+    node("jus/quiet"); // 没有流量的也在
     let shop = b.get("/api/v1/traffic/node?id=jus/shop&range=1h").await;
     assert_eq!(shop["curve"]["points"][0]["ok"], 9.0);
     assert_eq!(shop["curve"]["points"][0]["failed"], 1.0, "没连上的那些也在曲线里");

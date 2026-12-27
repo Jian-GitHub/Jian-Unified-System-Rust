@@ -199,7 +199,14 @@ impl Argus {
             }
         });
         let raw = raw.map_err(unreachable)?;
-        let known = mesh::aliases(&[&raw.requests[..], &raw.bytes].concat());
+        let mut known = mesh::aliases(&[&raw.requests[..], &raw.bytes].concat());
+        // 没有边车的一方，发送方往往只报得出服务名；k8s 里有同名的工作负载，那就是它
+        for p in pods.iter().flatten().filter(|p| p.live) {
+            let key = (p.ns.clone(), p.workload.clone());
+            known
+                .entry(key)
+                .or_insert_with(|| Node::Workload(p.ns.clone(), p.workload.clone()));
+        }
         let (nodes, edges) = mesh::graph(&raw, &known);
         let v = Arc::new(View {
             at: now(),

@@ -55,7 +55,6 @@ pub fn agent_routes() -> Router<Arc<Argus>> {
 pub(crate) struct Server {
     pub id: i64,
     pub name: String,
-    team: String,
     sort: i32,
     region: String,
     plan: String,
@@ -70,17 +69,15 @@ pub(crate) struct Server {
 }
 
 pub(crate) async fn load(db: &PgPool) -> sqlx::Result<Vec<Server>> {
-    let rows = sqlx::query(
-        "SELECT id, name, team, sort, region, plan, expires_on, key_hash, host, last_seen FROM argus.server",
-    )
-    .fetch_all(db)
-    .await?;
+    let rows =
+        sqlx::query("SELECT id, name, sort, region, plan, expires_on, key_hash, host, last_seen FROM argus.server")
+            .fetch_all(db)
+            .await?;
     rows.iter()
         .map(|r| {
             Ok(Server {
                 id: r.try_get("id")?,
                 name: r.try_get("name")?,
-                team: r.try_get("team")?,
                 sort: r.try_get("sort")?,
                 region: r.try_get("region")?,
                 plan: r.try_get("plan")?,
@@ -119,7 +116,7 @@ impl Server {
     fn view(&self, t: i64) -> Value {
         let on = online(t, self.last_seen);
         json!({
-            "id": self.id, "name": self.name, "team": self.team, "sort": self.sort, "region": self.region,
+            "id": self.id, "name": self.name, "sort": self.sort, "region": self.region,
             "plan": self.plan, "expires_on": self.expires_on.map(|d| d.to_string()),
             "online": on, "last_seen": self.last_seen, "host": self.host,
             // 离线的机器没有“此刻”
@@ -359,8 +356,6 @@ async fn history(
 struct Draft {
     name: String,
     #[serde(default)]
-    team: String,
-    #[serde(default)]
     sort: i32,
     #[serde(default)]
     region: String,
@@ -373,19 +368,14 @@ struct Draft {
 impl Draft {
     /// 去掉首尾空白并校验，给出续费日。
     fn check(&mut self) -> AppResult<Option<Date>> {
-        for s in [&mut self.name, &mut self.team, &mut self.region, &mut self.plan] {
+        for s in [&mut self.name, &mut self.region, &mut self.plan] {
             *s = s.trim().to_owned();
         }
         self.region.make_ascii_uppercase();
         let region =
             self.region.is_empty() || (self.region.len() == 2 && self.region.bytes().all(|b| b.is_ascii_uppercase()));
         let short = |s: &str, max: usize| s.chars().count() <= max;
-        if self.name.is_empty()
-            || !short(&self.name, 60)
-            || !short(&self.team, 30)
-            || !short(&self.plan, 120)
-            || !region
-        {
+        if self.name.is_empty() || !short(&self.name, 60) || !short(&self.plan, 120) || !region {
             return Err(AppError::Invalid);
         }
         let format = time::macros::format_description!("[year]-[month]-[day]");
@@ -401,11 +391,10 @@ async fn add(State(a): State<Arc<Argus>>, _: Admin, Body(mut d): Body<Draft>) ->
     let expires = d.check()?;
     let key = random_hex();
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO argus.server (name, team, sort, region, plan, expires_on, key_hash)
-         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
+        "INSERT INTO argus.server (name, sort, region, plan, expires_on, key_hash)
+         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
     )
     .bind(&d.name)
-    .bind(&d.team)
     .bind(d.sort)
     .bind(&d.region)
     .bind(&d.plan)
@@ -425,11 +414,10 @@ async fn edit(
 ) -> AppResult<Data<Value>> {
     let expires = d.check()?;
     let n = sqlx::query(
-        "UPDATE argus.server SET name = $2, team = $3, sort = $4, region = $5, plan = $6, expires_on = $7 WHERE id = $1",
+        "UPDATE argus.server SET name = $2, sort = $3, region = $4, plan = $5, expires_on = $6 WHERE id = $1",
     )
     .bind(id)
     .bind(&d.name)
-    .bind(&d.team)
     .bind(d.sort)
     .bind(&d.region)
     .bind(&d.plan)

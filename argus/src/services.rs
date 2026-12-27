@@ -335,7 +335,7 @@ async fn latency(State(a): State<Arc<Argus>>, _: Admin, Query(q): Query<LatencyR
     .await?;
     let mut series: BTreeMap<(i64, i64), Vec<Value>> = BTreeMap::new();
     for (service, prober, t, ok, bad, sum) in rows {
-        let ms = (ok > 0).then(|| sum / ok as f64);
+        let ms = (ok > 0).then_some(sum / ok as f64);
         let loss = bad as f64 / (ok + bad).max(1) as f64;
         series.entry((service, prober)).or_default().push(json!([t, ms, loss]));
     }

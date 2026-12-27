@@ -93,7 +93,7 @@ impl Metric {
 
     /// 从一台在线机器的指标里读出；没有这项读数（没有传感器、不知道容量）时是 None，规则对它不作判断。
     pub fn read(self, host: &Host, s: &State) -> Option<f64> {
-        let share = |used: u64, total: u64| (total > 0).then(|| used as f64 / total as f64 * 100.0);
+        let share = |used: u64, total: u64| (total > 0).then_some(used as f64 / total as f64 * 100.0);
         match self {
             Self::Offline => None,
             Self::Cpu => Some(s.cpu),

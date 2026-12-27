@@ -199,7 +199,7 @@ pub async fn exchange(
     let (grant, _) = crate::grant::issue(
         apollo,
         a.account,
-        Label::parse("Hephaestus browser").map_err(invalid)?,
+        Label::parse(&browser_label(client)).map_err(invalid)?,
         scope,
     )
     .await?;
@@ -221,6 +221,17 @@ pub async fn exchange(
     let mut view = introspect(apollo, client, &token).await?;
     view.token = token;
     Ok(view)
+}
+
+/// 这次登录在“受信任的令牌”里叫什么：`argus` → `Argus browser`。
+fn browser_label(client: &str) -> String {
+    let mut c = client.chars();
+    let first = c.next().map(char::to_uppercase);
+    format!(
+        "{}{} browser",
+        first.into_iter().flatten().collect::<String>(),
+        c.as_str()
+    )
 }
 
 /// 会话是否仍然有效：未过期、认证版本未变、背后的子系统授权未被吊销且权限覆盖客户端。

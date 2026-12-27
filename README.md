@@ -228,7 +228,7 @@ public_url = "https://argus.example.com"                # 前端；/api 由它�
 agent_url = "https://argus-api.example.com"             # 探针直达本服务的地址
 state_secret = "…"                                      # 至少 32 个字符
 admins = [1]                                            # Apollo 账户 id；名单外的人登录时，日志里会写出他的 id
-metrics_url = "http://victoria-metrics.observability:8428"   # 可选：开启“指标”探测
+metrics_url = "http://victoria-metrics.observability:8428"   # 可选：开启“指标”探测与流量页
 language = "zh"                                         # 通知的语言
 utc_offset_minutes = 720                                # 通知里的时区
 [bus]                                                   # 可选：邮件通知

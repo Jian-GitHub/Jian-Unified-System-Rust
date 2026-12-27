@@ -1,5 +1,5 @@
 //! 端到端测试：真实的 Apollo（同一个 Postgres，内部接口走真 HTTP）登录 → 加服务器 → 探针上报 → 实时画面与历史
-//! → 服务探测 → 告警开合与通知 → 重启恢复。需要 `JUS_TEST_DATABASE_URL`；没有就跳过。
+//! → 服务探测 → 告警开合与通知 → 重启恢复 → 流量图。需要 `JUS_TEST_DATABASE_URL`；没有就跳过。
 //!
 //! argus 的表只有一份、不分所有者，所以整条流程放在一个测试里，开头清空。
 
@@ -10,6 +10,7 @@ use argus_core::watch::Change;
 use axum::Router;
 use axum::body::Body as HttpBody;
 use axum::http::{Request, StatusCode, header};
+use axum::routing::{get, post};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -45,6 +46,74 @@ async fn serve(app: Router) -> String {
     let at = format!("http://{}", l.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(l, app).await });
     at
+}
+
+/// Prometheus 的替身：网关 → 某服务每秒 9 次，另有 1 次没连上（只有发起方知道，且说不出对方是谁）。
+/// 同一批请求接收方也报了一遍，不能算两次。
+fn prometheus() -> Router {
+    async fn answer(uri: axum::http::Uri, body: String) -> axum::Json<Value> {
+        let q: HashMap<String, String> = url::form_urlencoded::parse(body.as_bytes()).into_owned().collect();
+        let (query, ranged) = (&q["query"], uri.path().ends_with("query_range"));
+        let row = |labels: Value, v: f64| match ranged {
+            true => json!({ "metric": labels, "values": [[1000, v.to_string()], [1030, v.to_string()]] }),
+            false => json!({ "metric": labels, "value": [1000.5, v.to_string()] }),
+        };
+        let hop = |by: &str, reached: bool, extra: Value| {
+            let to = if reached {
+                ("shop", "jus")
+            } else {
+                ("unknown", "unknown")
+            };
+            let mut l = json!({
+                "reporter": by, "source_workload": "gate", "source_workload_namespace": "edge",
+                "destination_workload": to.0, "destination_workload_namespace": to.1,
+                "destination_service_name": "shop-api", "destination_service_namespace": "jus",
+                "connection_security_policy": if by == "source" { "unknown" } else { "mutual_tls" },
+            });
+            l.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            l
+        };
+        let missed = query.contains("destination_workload=\"unknown\"");
+        let whole = !query.contains("destination_workload=");
+        let mut rows = vec![];
+        if query.contains("istio_requests_total") {
+            let http = |code: &str| json!({ "request_protocol": "http", "response_code": code });
+            if !missed {
+                rows.push(row(hop("source", true, http("200")), 9.0));
+                rows.push(row(hop("destination", true, http("200")), 9.0));
+            }
+            if missed || whole {
+                rows.push(row(hop("source", false, http("503")), 1.0));
+            }
+        } else if query.contains("duration_milliseconds_bucket") && !missed {
+            rows.push(row(hop("source", true, json!({ "le": "10" })), 9.0));
+            rows.push(row(hop("source", true, json!({ "le": "+Inf" })), 9.0));
+        } else if query.contains("container_cpu") {
+            rows.push(row(json!({ "pod": "shop-6f9c-abcde" }), 0.02));
+        }
+        axum::Json(json!({ "status": "success", "data": { "resultType": "x", "result": rows } }))
+    }
+    Router::new()
+        .route("/api/v1/query", post(answer))
+        .route("/api/v1/query_range", post(answer))
+}
+
+fn kubernetes() -> Router {
+    let pod = |name: &str, kind: &str, owner: &str, ready: bool| {
+        json!({
+            "metadata": { "name": name, "namespace": "jus", "labels": { "pod-template-hash": "6f9c" },
+                          "ownerReferences": [{ "kind": kind, "name": owner }] },
+            "spec": { "nodeName": "n1", "containers": [
+                { "name": "app", "image": "shop:1", "env": [{ "name": "TOKEN", "value": "hush" }] }, { "name": "istio-proxy" }] },
+            "status": { "phase": "Running", "startTime": "2026-12-01T00:00:00Z", "containerStatuses": [
+                { "ready": ready, "restartCount": 3, "state": if ready { json!({}) } else { json!({ "waiting": { "reason": "CrashLoopBackOff" } }) } }] },
+        })
+    };
+    let list = json!({ "items": [
+        pod("shop-6f9c-abcde", "ReplicaSet", "shop-6f9c", true),
+        pod("queue-0", "StatefulSet", "queue", false),
+    ] });
+    Router::new().route("/api/v1/pods", get(move || async move { axum::Json(list) }))
 }
 
 struct Browser {
@@ -174,6 +243,7 @@ async fn the_whole_story() {
     let (site, internal) = (id.router(), serve(id.internal_router()).await);
     let (mine, me) = register(&site, &db).await;
     let (theirs, _) = register(&site, &db).await;
+    let (prometheus, kubernetes) = (serve(prometheus()).await, serve(kubernetes()).await);
     let config = Config {
         client_id: "argus".into(),
         authorize_url: "https://id.test/authorize".into(),
@@ -182,7 +252,8 @@ async fn the_whole_story() {
         admins: vec![me],
         agent_url: "https://api.a.test".into(),
         install_url: "https://a.test/install.sh".into(),
-        metrics_url: None,
+        metrics_url: Some(prometheus),
+        kubernetes_url: Some(kubernetes),
         language: "zh".into(),
         utc_offset_minutes: 780,
     };
@@ -362,6 +433,48 @@ async fn the_whole_story() {
         texts.iter().any(|t| t.starts_with("tokyo 内存占用恢复正常")),
         "{texts:?}"
     );
+
+    // ── 事件的详情 ──
+    let first = b.get("/api/v1/incidents").await["past"][0].clone();
+    assert_eq!(b.get(&format!("/api/v1/incidents/{}", first["id"])).await, first);
+    assert_eq!(
+        b.call("GET", "/api/v1/incidents/0", None).await.status,
+        StatusCode::NOT_FOUND
+    );
+
+    // ── 流量图 ──
+    let g = b.get("/api/v1/traffic?range=1h").await;
+    let e = &g["edges"][0];
+    assert_eq!(g["edges"].as_array().unwrap().len(), 1, "{g}");
+    assert_eq!((&e["from"], &e["to"]), (&json!("edge/gate"), &json!("jus/shop")));
+    assert_eq!(
+        (&e["rps"], &e["failed"], &e["secure"]),
+        (&json!(10.0), &json!(1.0), &json!(true))
+    );
+    let node = |id: &str| {
+        g["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        (&node("jus/shop")["replicas"], &node("jus/shop")["health"]),
+        (&json!([1, 1]), &json!("down"))
+    );
+    assert_eq!(node("jus/queue")["health"], "down", "没有流量的也在，且说得出它没起来");
+    let shop = b.get("/api/v1/traffic/node?id=jus/shop&range=1h").await;
+    assert_eq!(shop["curve"]["points"][0]["ok"], 9.0);
+    assert_eq!(shop["curve"]["points"][0]["failed"], 1.0, "没连上的那些也在曲线里");
+    assert_eq!(shop["pods"][0]["restarts"], 3);
+    assert_eq!(shop["usage"]["cpu"][0]["pod"], "shop-6f9c-abcde");
+    assert!(!shop.to_string().contains("hush"), "Pod 的环境变量不外传");
+    let line = b.get("/api/v1/traffic/edge?from=edge/gate&to=jus/shop&range=1h").await;
+    assert_eq!(line["edge"]["codes"], json!({ "200": 9.0, "503": 1.0 }));
+    let bad = b.call("GET", "/api/v1/traffic/node?id=jus/a%22b&range=1h", None).await;
+    assert_eq!(bad.status, StatusCode::NOT_FOUND);
 
     // ── 换密钥、删除 ──
     let new = b.put_new(&format!("/api/v1/servers/{server}/key"), json!({})).await;

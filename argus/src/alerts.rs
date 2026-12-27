@@ -24,6 +24,7 @@ pub fn routes() -> Router<Arc<Argus>> {
     Router::new()
         .route("/api/v1/alerts", activity("argus.alert.read", get(settings)))
         .route("/api/v1/incidents", activity("argus.incident.read", get(incidents)))
+        .route("/api/v1/incidents/{id}", activity("argus.incident.one", get(incident)))
         .route("/api/v1/rules", activity("argus.rule.add", post(add_rule)))
         .route(
             "/api/v1/rules/{id}",
@@ -469,28 +470,39 @@ struct Page {
 }
 
 /// 事件，未结束的在最前，其余新的在前；每页 50 条，用最后一条的 id 翻页。
+const INCIDENT: &str = "SELECT id, kind, subject_id, subject, metric, above, value, detail,
+    extract(epoch FROM opened_at)::bigint AS opened, extract(epoch FROM closed_at)::bigint AS closed
+    FROM argus.incident";
+
+fn view(r: &sqlx::postgres::PgRow) -> sqlx::Result<Value> {
+    Ok(json!({
+        "id": r.try_get::<i64, _>("id")?,
+        "kind": r.try_get::<String, _>("kind")?,
+        "subject_id": r.try_get::<i64, _>("subject_id")?,
+        "subject": r.try_get::<String, _>("subject")?,
+        "metric": r.try_get::<String, _>("metric")?,
+        "above": r.try_get::<Option<f64>, _>("above")?,
+        "value": r.try_get::<Option<f64>, _>("value")?,
+        "detail": r.try_get::<String, _>("detail")?,
+        "opened_at": r.try_get::<i64, _>("opened")?,
+        "closed_at": r.try_get::<Option<i64>, _>("closed")?,
+    }))
+}
+
+async fn incident(State(a): State<Arc<Argus>>, _: Admin, Path(id): Path<i64>) -> AppResult<Data<Value>> {
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!("{INCIDENT} WHERE id = $1")))
+        .bind(id)
+        .fetch_optional(&a.db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    Ok(Data(view(&row)?))
+}
+
 async fn incidents(State(a): State<Arc<Argus>>, _: Admin, Query(q): Query<Page>) -> AppResult<Data<Value>> {
-    let select = "SELECT id, kind, subject_id, subject, metric, above, value, detail,
-                         extract(epoch FROM opened_at)::bigint AS opened, extract(epoch FROM closed_at)::bigint AS closed
-                  FROM argus.incident";
-    let view = |r: &sqlx::postgres::PgRow| -> sqlx::Result<Value> {
-        Ok(json!({
-            "id": r.try_get::<i64, _>("id")?,
-            "kind": r.try_get::<String, _>("kind")?,
-            "subject_id": r.try_get::<i64, _>("subject_id")?,
-            "subject": r.try_get::<String, _>("subject")?,
-            "metric": r.try_get::<String, _>("metric")?,
-            "above": r.try_get::<Option<f64>, _>("above")?,
-            "value": r.try_get::<Option<f64>, _>("value")?,
-            "detail": r.try_get::<String, _>("detail")?,
-            "opened_at": r.try_get::<i64, _>("opened")?,
-            "closed_at": r.try_get::<Option<i64>, _>("closed")?,
-        }))
-    };
     let open = match q.before {
         None => {
             sqlx::query(sqlx::AssertSqlSafe(format!(
-                "{select} WHERE closed_at IS NULL ORDER BY id DESC LIMIT 200"
+                "{INCIDENT} WHERE closed_at IS NULL ORDER BY id DESC LIMIT 200"
             )))
             .fetch_all(&a.db)
             .await?
@@ -498,7 +510,7 @@ async fn incidents(State(a): State<Arc<Argus>>, _: Admin, Query(q): Query<Page>)
         Some(_) => Vec::new(),
     };
     let past = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "{select} WHERE closed_at IS NOT NULL AND ($1::bigint IS NULL OR id < $1) ORDER BY id DESC LIMIT 51"
+        "{INCIDENT} WHERE closed_at IS NOT NULL AND ($1::bigint IS NULL OR id < $1) ORDER BY id DESC LIMIT 51"
     )))
     .bind(q.before)
     .fetch_all(&a.db)

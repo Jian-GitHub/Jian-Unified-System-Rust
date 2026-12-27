@@ -5,12 +5,13 @@
 //!
 //! 本文件：配置、内存里的世界（[`World`]）、从库里装载、后台的节拍。
 //! `session`：登录与管理员名单；`fleet`：服务器、探针上报、实时推送与历史；
-//! `services`：服务探测与可用率；`alerts`：规则、事件、通知。独立服务的组合根是 `main.rs`。
+//! `services`：服务探测与可用率；`traffic`：流量图（Istio 的指标 + k8s 的 Pod）；`alerts`：规则、事件、通知。独立服务的组合根是 `main.rs`。
 
 pub mod alerts;
 pub mod fleet;
 pub mod services;
 pub mod session;
+pub mod traffic;
 
 #[cfg(test)]
 mod flow;
@@ -48,8 +49,10 @@ pub struct Config {
     /// 安装脚本的地址，拼进“添加服务器”的命令里。
     #[serde(default = "default_install")]
     pub install_url: String,
-    /// Prometheus 兼容的查询地址；给了才有“指标”这种探测。
+    /// Prometheus 兼容的查询地址；给了才有“指标”这种探测，也才有流量图。
     pub metrics_url: Option<String>,
+    /// k8s API 的地址。在集群里跑时不用写，按 ServiceAccount 自动连；写了是为了在外面调试（不带凭据）。
+    pub kubernetes_url: Option<String>,
     /// 通知用的语言：`zh` 或 `en`。
     #[serde(default = "default_language")]
     pub language: String,
@@ -74,6 +77,7 @@ pub struct Argus {
     pub(crate) apollo: session::ApolloLink,
     pub(crate) http: reqwest::Client,
     pub(crate) prober: argus_agent::Prober,
+    pub(crate) mesh: traffic::Mesh,
     world: Mutex<World>,
     /// 最新一帧，推给所有打开着的浏览器。
     pub(crate) live: watch::Sender<Arc<str>>,
@@ -127,9 +131,9 @@ impl Argus {
         config.agent_url = config.agent_url.trim_end_matches('/').to_owned();
         let a = Arc::new(Self {
             db,
-            config,
             apollo: session::ApolloLink::new(apollo_url)?,
             prober: argus_agent::Prober::new()?,
+            mesh: traffic::Mesh::new(config.kubernetes_url.as_deref())?,
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
                 .redirect(reqwest::redirect::Policy::none())
@@ -141,6 +145,7 @@ impl Argus {
             live: watch::Sender::new("".into()),
             reloading: tokio::sync::Mutex::new(()),
             started: now(),
+            config,
         });
         a.reload().await?;
         a.restore_watches().await?;
@@ -192,6 +197,7 @@ impl Argus {
             .merge(fleet::routes())
             .merge(services::routes())
             .merge(alerts::routes())
+            .merge(traffic::routes())
             .layer(axum::middleware::from_fn_with_state(self.clone(), session::guard));
         browser
             .merge(fleet::agent_routes())

@@ -2,7 +2,9 @@
 //!
 //! 本文件：探针 → 面板的线上契约（一次上报、一次回应）与运行指标的滚动平均。
 //! `watch`：告警规则、服务状态，以及“持续多久才算数”的判定。时间一律是调用方传入的 Unix 秒。
+//! `mesh`：把 Istio 的指标拼成流量图。
 
+pub mod mesh;
 pub mod watch;
 
 use serde::{Deserialize, Serialize};

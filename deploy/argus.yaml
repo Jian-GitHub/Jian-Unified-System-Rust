@@ -13,6 +13,20 @@ apiVersion: v1
 kind: ServiceAccount
 metadata: { name: argus, namespace: jus }
 ---
+# 流量页要知道每个工作负载有几个副本、重启过几次、跑的什么镜像：只给列出 Pod 这一个权限，不能看日志、不能进容器、读不到 Secret。
+# Pod 的定义里可能写着明文环境变量，后端不解析也不外传（argus/src/traffic.rs 的 Pod）。
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: argus-pods }
+rules:
+  - { apiGroups: [""], resources: [pods], verbs: [list] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: argus-pods }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: argus-pods }
+subjects: [{ kind: ServiceAccount, name: argus, namespace: jus }]
+---
 apiVersion: v1
 kind: Service
 metadata:

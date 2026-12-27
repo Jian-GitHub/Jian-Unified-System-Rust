@@ -199,23 +199,8 @@ impl Argus {
     /// 查一次 Prometheus：有结果且每条都不为 0 就是好的。
     async fn query(&self, task: &Task) -> Probe {
         let result = tokio::time::timeout(Duration::from_secs(u64::from(task.timeout_s)), async {
-            let base = self.config.metrics_url.as_deref().ok_or("metrics are not configured")?;
-            let res = self
-                .http
-                .get(format!("{}/api/v1/query", base.trim_end_matches('/')))
-                .query(&[("query", &task.target)])
-                .send()
-                .await
-                .map_err(|e| e.without_url().to_string())?;
-            let body: Value = res.json().await.map_err(|e| e.without_url().to_string())?;
-            if let Some(e) = body["error"].as_str() {
-                return Err(e.chars().take(200).collect());
-            }
-            let rows = body["data"]["result"].as_array().cloned().unwrap_or_default();
-            let values: Vec<f64> = rows
-                .iter()
-                .filter_map(|r| r["value"][1].as_str()?.parse().ok())
-                .collect();
+            let rows = self.prom(&task.target, None).await?;
+            let values: Vec<f64> = rows.iter().flat_map(|r| r.points.iter().map(|p| p.1)).collect();
             match values.iter().find(|v| **v == 0.0 || v.is_nan()) {
                 _ if values.is_empty() => Err("no data".to_owned()),
                 Some(v) => Err(format!("value is {v}")),

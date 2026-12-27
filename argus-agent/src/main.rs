@@ -4,11 +4,14 @@
 //!   argus-agent --once      采集一次，打印成 JSON 就退出（看看它会上报什么）
 //!   argus-agent --version
 //!
-//! 只有两项配置，用环境变量给（命令行参数会出现在进程列表里）：
+//! 两项必填、一项可选，用环境变量给（命令行参数会出现在进程列表里）：
 //!   ARGUS_URL  面板 API 的地址，例如 https://argus.example.com
 //!   ARGUS_KEY  这台机器的密钥，添加服务器时面板给出，只显示一次
+//!   ARGUS_NGINX  可选：nginx.conf 的路径。给了就汇总各站点的访问日志（只报次数与字节，不报访客与路径）
 //!
 //! 只往外连，不监听端口；面板派来的只有“探测这个地址”，没有执行命令的能力，密钥泄漏也换不来一个 shell。
+
+mod nginx;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -57,6 +60,13 @@ async fn main() -> anyhow::Result<()> {
 
     let mut machine = Machine::new();
     let mut desk = Desk::new()?;
+    let mut web = match std::env::var("ARGUS_NGINX").ok().filter(|p| !p.trim().is_empty()) {
+        // 读不了 nginx 不该连累这台机器的监控
+        Some(path) => nginx::Nginx::new(path.trim())
+            .inspect_err(|e| eprintln!("nginx is not watched: {e:#}"))
+            .ok(),
+        None => None,
+    };
     let (mut want_host, mut failures) = (true, 0u32);
     let mut tick = tokio::time::interval(Duration::from_secs(REPORT_EVERY_S));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -71,6 +81,7 @@ async fn main() -> anyhow::Result<()> {
             host: want_host.then(|| machine.host()),
             state: machine.state(),
             probes: desk.outgoing(),
+            web: web.as_mut().map(nginx::Nginx::collect).unwrap_or_default(),
             tasks_rev: desk.rev,
         };
         match send(&http, &url, &key, &report).await {
@@ -81,6 +92,9 @@ async fn main() -> anyhow::Result<()> {
                 failures = 0;
                 want_host = reply.want_host;
                 desk.sent(report.probes.len());
+                if let Some(w) = &mut web {
+                    w.sent();
+                }
                 desk.assign(reply);
             }
             Err(e) => {
@@ -225,6 +239,7 @@ impl Machine {
         let cpu = self.sys.cpus().first().map(|c| c.brand().trim().to_owned());
         let (_, disk_total) = self.disk();
         Host {
+            name: System::host_name().unwrap_or_default(),
             os: System::long_os_version().unwrap_or_default(),
             kernel: System::kernel_version().unwrap_or_default(),
             arch: System::cpu_arch(),

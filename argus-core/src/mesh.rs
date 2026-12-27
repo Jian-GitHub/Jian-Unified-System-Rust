@@ -40,6 +40,12 @@ pub enum Node {
     Outside(String),
     /// 没有边车的来客。
     Unknown,
+    /// 某台机器（面板里的编号）上 nginx 的一个站点。
+    Site(i64, String),
+    /// 某台机器本机的一个端口：nginx 把请求转给了它，但说不出那是谁。
+    Port(i64, String),
+    /// nginx 前面的来客。
+    Visitors,
 }
 
 impl Node {
@@ -49,6 +55,9 @@ impl Node {
             Self::Service(ns, n) => format!("svc:{ns}/{n}"),
             Self::Outside(h) => format!("out:{h}"),
             Self::Unknown => "unknown".into(),
+            Self::Site(at, n) => format!("web:{at}/{n}"),
+            Self::Port(at, n) => format!("port:{at}/{n}"),
+            Self::Visitors => "visitors".into(),
         }
     }
 
@@ -61,6 +70,16 @@ impl Node {
         let pair = |s: &str| s.split_once('/').and_then(|(ns, n)| Some((name(ns)?, name(n)?)));
         if id == "unknown" {
             return Some(Self::Unknown);
+        }
+        if id == "visitors" {
+            return Some(Self::Visitors);
+        }
+        let local = |s: &str| pair(s).and_then(|(at, n)| Some((at.parse().ok()?, n)));
+        if let Some(s) = id.strip_prefix("web:") {
+            return local(s).map(|(at, n)| Self::Site(at, n));
+        }
+        if let Some(s) = id.strip_prefix("port:") {
+            return local(s).map(|(at, n)| Self::Port(at, n));
         }
         if let Some(h) = id.strip_prefix("out:") {
             return name(h).map(Self::Outside);
@@ -77,14 +96,17 @@ impl Node {
             Self::Service(..) => "service",
             Self::Outside(_) => "outside",
             Self::Unknown => "unknown",
+            Self::Site(..) => "site",
+            Self::Port(..) => "port",
+            Self::Visitors => "visitors",
         }
     }
 
     pub fn place(&self) -> (&str, &str) {
         match self {
             Self::Workload(ns, n) | Self::Service(ns, n) => (ns, n),
-            Self::Outside(h) => ("", h),
-            Self::Unknown => ("", ""),
+            Self::Outside(h) | Self::Site(_, h) | Self::Port(_, h) => ("", h),
+            Self::Unknown | Self::Visitors => ("", ""),
         }
     }
 }

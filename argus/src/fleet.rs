@@ -230,6 +230,7 @@ async fn report(State(a): State<Arc<Argus>>, headers: HeaderMap, Body(r): Body<R
             .await?;
     }
     a.record(id, r.probes, t).await?;
+    a.record_web(id, r.web, t).await?;
     Ok(Json(reply))
 }
 

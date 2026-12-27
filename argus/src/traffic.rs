@@ -1,7 +1,7 @@
 //! 流量：谁在找谁、多快、错了多少。图与曲线来自 Istio 边车的指标（经 Prometheus 兼容的查询接口，和 Kiali 同源），
-//! 副本、重启次数、镜像来自 k8s 的 Pod 列表。两边都只读；拼图的规则在 `argus_core::mesh`。
+//! 副本、重启次数、镜像来自 k8s 的 Pod 列表。两边都只读；拼图的规则在 `argus_core::mesh`。nginx 的那一段在 `web.rs`。
 //!
-//! 没配置 `metrics_url` 就没有这一页；k8s 连不上时图照样有，只是没有副本那几项。
+//! 没配置 `metrics_url` 就只有 nginx 的那一段；k8s 连不上时图照样有，只是没有副本那几项。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
@@ -16,6 +16,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::session::Admin;
+use crate::web::{Places, ServiceList};
 use crate::{Argus, now};
 
 /// 同一时段的图在这段时间里共用一份：开着几个窗口都只查一遍。
@@ -66,6 +67,7 @@ struct View {
     known: Aliases,
     /// k8s 答不上来就是 None。
     pods: Option<Vec<Pod>>,
+    places: Places,
 }
 
 pub struct Mesh {
@@ -188,16 +190,25 @@ impl Argus {
             return Ok(v);
         }
         let seconds = span.span_and_step().0;
-        let (raw, pods) = tokio::join!(self.raw("", seconds, None), async {
-            match &self.mesh.kube {
-                Some(k) => k
-                    .pods()
+        let warn = |what: &'static str| move |e: &anyhow::Error| tracing::warn!(error = %e, "listing {what} failed");
+        let (raw, pods, services) = tokio::join!(
+            async {
+                match self.config.metrics_url {
+                    Some(_) => self.raw("", seconds, None).await,
+                    None => Ok(Raw::default()),
+                }
+            },
+            async { self.mesh.kube.as_ref()?.pods().await.inspect_err(warn("pods")).ok() },
+            async {
+                self.mesh
+                    .kube
+                    .as_ref()?
+                    .services()
                     .await
-                    .map_err(|e| tracing::warn!(error = %e, "listing pods failed"))
-                    .ok(),
-                None => None,
-            }
-        });
+                    .inspect_err(warn("services"))
+                    .ok()
+            },
+        );
         let raw = raw.map_err(unreachable)?;
         let mut known = mesh::aliases(&[&raw.requests[..], &raw.bytes].concat());
         // 没有边车的一方，发送方往往只报得出服务名；k8s 里有同名的工作负载，那就是它
@@ -207,9 +218,15 @@ impl Argus {
                 .entry(key)
                 .or_insert_with(|| Node::Workload(p.ns.clone(), p.workload.clone()));
         }
-        let (nodes, edges) = mesh::graph(&raw, &known);
+        let (mut nodes, mut edges) = mesh::graph(&raw, &known);
+        let (at, seen) = (now(), pods.as_deref().unwrap_or_default());
+        let places = self.places(services, seen);
+        let web = self.web_edges(&places, seen, at, seconds).await?;
+        nodes.extend(web.0);
+        edges.extend(web.1);
         let v = Arc::new(View {
-            at: now(),
+            at,
+            places,
             nodes,
             edges,
             known,
@@ -228,7 +245,7 @@ fn unreachable(e: String) -> AppError {
 
 // ───────────────────────────── 查 k8s ─────────────────────────────
 
-/// 只读的 k8s 客户端，只会一件事：列出 Pod。
+/// 只读的 k8s 客户端，只会两件事：列出 Pod、列出 Service。
 struct Kube {
     http: reqwest::Client,
     base: String,
@@ -237,17 +254,18 @@ struct Kube {
 }
 
 /// 一个 Pod 里我们关心的几件事；环境变量、挂载这些不解析，也就不会漏出去。
-struct Pod {
-    ns: String,
+pub(crate) struct Pod {
+    pub ns: String,
     name: String,
-    workload: String,
+    pub workload: String,
+    pub labels: BTreeMap<String, String>,
     phase: String,
     /// 正在删的、已经跑完的不算副本。
-    live: bool,
+    pub live: bool,
     ready: bool,
     restarts: u64,
     since: i64,
-    node: String,
+    pub node: String,
     images: Vec<String>,
     meshed: bool,
     /// 没起来的原因，例如 `CrashLoopBackOff`。
@@ -281,15 +299,22 @@ impl Kube {
 
     async fn pods(&self) -> anyhow::Result<Vec<Pod>> {
         // 跑完的 Pod 记录会越积越多，在服务器那边就滤掉
-        let mut req = self
-            .http
-            .get(format!("{}/api/v1/pods", self.base))
-            .query(&[("fieldSelector", "status.phase!=Succeeded,status.phase!=Failed")]);
+        let list: PodList = self
+            .list("pods?fieldSelector=status.phase!%3DSucceeded,status.phase!%3DFailed")
+            .await?;
+        Ok(list.items.into_iter().map(Pod::from).collect())
+    }
+
+    async fn services(&self) -> anyhow::Result<ServiceList> {
+        self.list("services").await
+    }
+
+    async fn list<T: serde::de::DeserializeOwned>(&self, what: &str) -> anyhow::Result<T> {
+        let mut req = self.http.get(format!("{}/api/v1/{what}", self.base));
         if let Some(path) = self.token {
             req = req.bearer_auth(tokio::fs::read_to_string(path).await?.trim());
         }
-        let list: PodList = req.send().await?.error_for_status()?.json().await?;
-        Ok(list.items.into_iter().map(Pod::from).collect())
+        Ok(req.send().await?.error_for_status()?.json().await?)
     }
 }
 
@@ -399,6 +424,7 @@ impl From<RawPod> for Pod {
             node: p.spec.node_name,
             ns: m.namespace,
             name: m.name,
+            labels: m.labels,
             workload,
             images,
             meshed,
@@ -426,18 +452,26 @@ impl View {
     fn describe(&self, n: &Node) -> Value {
         let id = n.id();
         let (ns, name) = n.place();
+        // 站点与本机端口没有命名空间，归在它们所在的机器名下
+        let server = match n {
+            Node::Site(at, _) | Node::Port(at, _) => Some(*at),
+            _ => None,
+        };
+        let ns = server.map_or(ns, |at| self.places.name(at));
+        // nginx 转进网格的请求，接收方的边车也报了一遍（算在没有边车的来客名下）；有它报的就不加 nginx 这边的
+        let told = self.edges.iter().any(|e| e.to == id && !e.from.starts_with("web:"));
         let sum = |inward: bool, f: fn(&Edge) -> f64| -> f64 {
-            let mine = self
-                .edges
-                .iter()
-                .filter(|e| if inward { e.to == id } else { e.from == id });
+            let mine = self.edges.iter().filter(|e| match inward {
+                true => e.to == id && !(told && e.from.starts_with("web:")),
+                false => e.from == id,
+            });
             mine.map(f).sum()
         };
         let pods: Vec<&Pod> = self.pods_of(n).collect();
         let replicas = (!pods.is_empty()).then(|| (pods.iter().filter(|p| p.ready).count(), pods.len()));
         let (rps, failed) = (sum(true, |e| e.rps), sum(true, |e| e.failed));
         json!({
-            "id": id, "kind": n.kind(), "ns": ns, "name": name,
+            "id": id, "kind": n.kind(), "ns": ns, "name": name, "server": server,
             "rps_in": rps, "failed_in": failed, "refused_in": sum(true, |e| e.refused), "bytes_in": sum(true, |e| e.bytes),
             "rps_out": sum(false, |e| e.rps), "failed_out": sum(false, |e| e.failed), "bytes_out": sum(false, |e| e.bytes),
             "replicas": replicas, "restarts": pods.iter().map(|p| p.restarts).sum::<u64>(),
@@ -453,14 +487,9 @@ struct GraphReq {
 }
 
 async fn overview(State(a): State<Arc<Argus>>, _: Admin, Query(q): Query<GraphReq>) -> AppResult<Data<Value>> {
-    if a.config.metrics_url.is_none() {
-        return Ok(Data(
-            json!({ "at": now(), "configured": false, "kubernetes": false, "nodes": [], "edges": [] }),
-        ));
-    }
     let v = a.view(q.range).await?;
     Ok(Data(json!({
-        "at": v.at, "configured": true, "kubernetes": v.pods.is_some(),
+        "at": v.at, "configured": a.config.metrics_url.is_some() || !v.edges.is_empty(), "kubernetes": v.pods.is_some(),
         "nodes": v.all_nodes().iter().map(|n| v.describe(n)).collect::<Vec<_>>(),
         "edges": v.edges,
     })))
@@ -500,6 +529,8 @@ fn matchers(n: &Node, side: &str, known: &Aliases) -> Vec<String> {
         }
         Node::Service(_, s) | Node::Outside(s) => vec![service(s)],
         Node::Unknown if side == "source" => vec!["source_workload=\"unknown\"".into()],
+        // 不在 Istio 的指标里
+        Node::Site(..) | Node::Port(..) | Node::Visitors => vec![],
         Node::Unknown => vec!["destination_workload=\"unknown\", destination_service_name=~\"unknown|\"".into()],
     }
 }
@@ -512,10 +543,11 @@ impl Argus {
         let end = v.at / step * step;
         let window = Some((end - seconds, end, step));
         let any = || vec![String::new()];
+        let metered = self.config.metrics_url.is_some();
         let sources = from.map_or_else(any, |n| matchers(n, "source", &v.known));
         let targets = to.map_or_else(any, |n| matchers(n, "destination", &v.known));
         let mut raw = Raw::default();
-        for s in &sources {
+        for s in sources.iter().filter(|_| metered) {
             for t in &targets {
                 let only: Vec<&str> = [&s[..], t].into_iter().filter(|m| !m.is_empty()).collect();
                 let part = self
@@ -529,6 +561,19 @@ impl Argus {
         }
         let keep = |a: &Node, b: &Node| from.is_none_or(|n| n == a) && to.is_none_or(|n| n == b);
         let mut points = mesh::series(&raw, &v.known, keep);
+        let seen = v.pods.as_deref().unwrap_or_default();
+        let web = self
+            .web_series(&v.places, seen, (end - seconds, end, step), keep)
+            .await?;
+        for m in web {
+            match points.iter_mut().find(|p| p.at == m.at) {
+                Some(p) => {
+                    (p.ok, p.refused) = (p.ok + m.ok, p.refused + m.refused);
+                    (p.failed, p.bytes) = (p.failed + m.failed, p.bytes + m.bytes);
+                }
+                None => points.push(m),
+            }
+        }
         if !points.is_empty() {
             // 没有请求的时刻指标里没有点，补成 0：没人来也是一种事实，不该断线。延迟仍空着
             let told: BTreeSet<i64> = points.iter().map(|p| p.at).collect();
@@ -549,6 +594,9 @@ impl Argus {
         let Node::Workload(ns, name) = n else {
             return Ok(Value::Null);
         };
+        if self.config.metrics_url.is_none() {
+            return Ok(Value::Null);
+        }
         let (seconds, step) = span.span_and_step();
         let end = v.at / step * step;
         let window = Some((end - seconds.max(3600), end, step));
@@ -581,7 +629,9 @@ struct NodeReq {
 async fn node(State(a): State<Arc<Argus>>, _: Admin, Query(q): Query<NodeReq>) -> AppResult<Data<Value>> {
     let v = a.view(q.range).await?;
     let n = Node::parse(&q.id).ok_or(AppError::NotFound)?;
-    let inward = v.edges.iter().any(|e| e.to == q.id);
+    // 入口网关这样的，进来的多半看不见（没有边车的来客），只看得见出去的：只有 nginx 转来的那点，不足以代表它
+    let gate = |e: &&Edge| e.to == q.id && !e.from.starts_with("web:");
+    let inward = v.edges.iter().any(|e| gate(&e)) || !v.edges.iter().any(|e| e.from == q.id);
     let (from, to) = if inward { (None, Some(&n)) } else { (Some(&n), None) };
     let (curve, usage) = tokio::try_join!(a.curve(&v, from, to, q.range), a.usage(&v, &n, q.range))?;
     let pods: Vec<Value> = v

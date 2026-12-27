@@ -119,7 +119,11 @@ fn kubernetes() -> Router {
         pod("queue-0", "StatefulSet", "queue", false),
         pod("quiet-0", "StatefulSet", "quiet", true),
     ] });
-    Router::new().route("/api/v1/pods", get(move || async move { axum::Json(list) }))
+    let services = json!({ "items": [{ "metadata": { "name": "shop-api", "namespace": "jus" }, "spec": {
+        "clusterIP": "10.96.0.7", "ports": [{ "port": 80, "nodePort": 30080 }], "selector": { "pod-template-hash": "6f9c" } } }] });
+    Router::new()
+        .route("/api/v1/pods", get(move || async move { axum::Json(list) }))
+        .route("/api/v1/services", get(move || async move { axum::Json(services) }))
 }
 
 struct Browser {
@@ -197,7 +201,7 @@ async fn register(apollo: &Router, db: &PgPool) -> (String, u64) {
 
 fn report(rev: u64, mem: u64, probes: Value) -> Value {
     json!({
-        "host": { "os": "Debian 13", "kernel": "6.12", "arch": "arm64", "cpu": "Neoverse", "cores": 2,
+        "host": { "name": "n1", "os": "Debian 13", "kernel": "6.12", "arch": "arm64", "cpu": "Neoverse", "cores": 2,
                   "mem_total": 1000, "swap_total": 0, "disk_total": 1000, "boot": 1, "agent": "0.1.0" },
         "state": { "cpu": 12.5, "mem": mem, "swap": 0, "disk": 400, "load": [0.5, 0.4, 0.3], "net_in": 10, "net_out": 20,
                    "net_in_speed": 5, "net_out_speed": 6, "tcp": 7, "udp": 8, "procs": 9, "temp": null },
@@ -448,10 +452,28 @@ async fn the_whole_story() {
         StatusCode::NOT_FOUND
     );
 
-    // ── 流量图 ──
+    // ── 流量图：nginx 的一段由探针上报，Istio 的一段查指标 ──
+    let hit = |target: &str, code: u16, n: u64| json!({ "site": "shop.test", "target": target, "code": code, "n": n, "bytes": 3600 });
+    let mut body = report(0, 500, json!([]));
+    body["web"] = json!([hit("shop.test:30080", 200, 3600), hit("localhost:3000", 502, 7200), hit("", 404, 36),
+                         hit("bad\"target", 404, 36), { "site": "a b", "code": 200, "n": 1, "bytes": 1 }]);
+    assert_eq!(agent(&app, &key, body).await.status, StatusCode::OK);
     let g = b.get("/api/v1/traffic?range=1h").await;
     let edges = g["edges"].as_array().unwrap();
-    assert_eq!(edges.len(), 2, "{g}");
+    assert_eq!(edges.len(), 5, "{g}");
+    let find = |from: &str, to: &str| edges.iter().find(|e| e["from"] == from && e["to"] == to).unwrap();
+    let (site, port) = (
+        format!("web:{server}/shop.test"),
+        format!("port:{server}/localhost:3000"),
+    );
+    let came = find("visitors", &site);
+    assert_eq!(
+        came["codes"],
+        json!({ "200": 1.0, "404": 0.02, "502": 2.0 }),
+        "写不进网址的去向不认，次数照算"
+    );
+    assert_eq!(find(&site, "jus/shop")["rps"], 1.0, "NodePort 背后的工作负载");
+    assert_eq!(find(&site, &port)["failed"], 2.0);
     assert!(
         edges.iter().any(|e| e["to"] == "jus/queue"),
         "按服务名认出同名的工作负载"
@@ -483,6 +505,12 @@ async fn the_whole_story() {
     assert_eq!(shop["pods"][0]["restarts"], 3);
     assert_eq!(shop["usage"]["cpu"][0]["pod"], "shop-6f9c-abcde");
     assert!(!shop.to_string().contains("hush"), "Pod 的环境变量不外传");
+    let web = b.get(&format!("/api/v1/traffic/node?id={site}&range=1h")).await;
+    assert_eq!(
+        (&web["node"]["ns"], &web["node"]["health"]),
+        (&json!("tokyo"), &json!("down")),
+        "{web}"
+    );
     let line = b.get("/api/v1/traffic/edge?from=edge/gate&to=jus/shop&range=1h").await;
     assert_eq!(line["edge"]["codes"], json!({ "200": 9.0, "503": 1.0 }));
     let bad = b.call("GET", "/api/v1/traffic/node?id=jus/a%22b&range=1h", None).await;

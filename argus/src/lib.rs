@@ -5,13 +5,14 @@
 //!
 //! 本文件：配置、内存里的世界（[`World`]）、从库里装载、后台的节拍。
 //! `session`：登录与管理员名单；`fleet`：服务器、探针上报、实时推送与历史；
-//! `services`：服务探测与可用率；`traffic`：流量图（Istio 的指标 + k8s 的 Pod）；`alerts`：规则、事件、通知。独立服务的组合根是 `main.rs`。
+//! `services`：服务探测与可用率；`traffic`：流量图（Istio 的指标 + k8s 的 Pod）；`web`：图里 nginx 的那一段；`alerts`：规则、事件、通知。独立服务的组合根是 `main.rs`。
 
 pub mod alerts;
 pub mod fleet;
 pub mod services;
 pub mod session;
 pub mod traffic;
+pub mod web;
 
 #[cfg(test)]
 mod flow;
@@ -265,6 +266,7 @@ impl Argus {
     async fn prune(&self) -> sqlx::Result<()> {
         for sql in [
             "DELETE FROM argus.sample WHERE at < now() - interval '30 days'",
+            "DELETE FROM argus.web WHERE at < now() - interval '8 days'",
             "DELETE FROM argus.slot WHERE at < now() - interval '31 days'",
             "DELETE FROM argus.incident WHERE closed_at < now() - interval '180 days'",
         ] {

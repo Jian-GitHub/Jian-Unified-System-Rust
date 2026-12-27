@@ -241,7 +241,7 @@ otlp_endpoint = "http://otel-collector.observability:4318"
 
 机器上的探针：在面板里“添加服务器”，复制给出的命令到那台机器上执行（`deploy/argus-agent/install.sh`，要求 systemd）。
 二进制由 `.github/workflows/argus-agent.yml` 构建，x86_64 与 aarch64，静态链接。同一条脚本不带密钥再跑一次就是升级，
-`--uninstall` 卸载干净。
+`--uninstall` 卸载干净。机器上有 nginx 时，加 `ARGUS_NGINX=yes` 把它的站点画进流量图（多一项读文件的权限，见规格 §4）。
 
 ## Apollo 独立部署
 

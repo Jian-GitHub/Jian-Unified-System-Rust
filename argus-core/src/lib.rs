@@ -3,8 +3,10 @@
 //! 本文件：探针 → 面板的线上契约（一次上报、一次回应）与运行指标的滚动平均。
 //! `watch`：告警规则、服务状态，以及“持续多久才算数”的判定。时间一律是调用方传入的 Unix 秒。
 //! `mesh`：把 Istio 的指标拼成流量图。
+//! `nginx`：从 nginx 的配置与日志里读出站点、去向与次数。
 
 pub mod mesh;
+pub mod nginx;
 pub mod watch;
 
 use serde::{Deserialize, Serialize};
@@ -20,6 +22,8 @@ pub const REPORT_ROUTE: &str = "/agent/v1/report";
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Host {
+    /// 主机名；和 k8s 的节点名对得上，就知道这台机器在集群里。
+    pub name: String,
     pub os: String,
     pub kernel: String,
     pub arch: String,
@@ -147,6 +151,8 @@ pub struct Report {
     pub host: Option<Host>,
     pub state: State,
     pub probes: Vec<Probe>,
+    /// 上次上报以来 nginx 接待了谁；没有开启就一直是空的。
+    pub web: Vec<nginx::Hits>,
     /// 手里这份任务表的版本；面板据此决定要不要重发。
     pub tasks_rev: u64,
 }

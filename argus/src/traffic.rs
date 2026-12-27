@@ -62,6 +62,7 @@ impl Span {
 
 /// 图、归并用的服务表与 Pod，都是一次查询的结果。
 struct View {
+    made: Instant,
     owner: i64,
     /// 看的人是不是集群的主人；不是就一条指标也不查。
     cluster: bool,
@@ -76,7 +77,7 @@ struct View {
 
 pub struct Mesh {
     kube: Option<Kube>,
-    views: Mutex<HashMap<(i64, Span), (Instant, Arc<View>)>>,
+    views: Mutex<HashMap<(i64, Span), Arc<View>>>,
     turn: tokio::sync::Mutex<()>,
 }
 
@@ -181,10 +182,7 @@ impl Argus {
     async fn view(&self, owner: i64, span: Span) -> AppResult<Arc<View>> {
         let cached = || {
             let views = self.mesh.views.lock().expect("not poisoned");
-            views
-                .get(&(owner, span))
-                .filter(|(at, _)| at.elapsed() < FRESH)
-                .map(|(_, v)| v.clone())
+            views.get(&(owner, span)).filter(|v| v.made.elapsed() < FRESH).cloned()
         };
         if let Some(v) = cached() {
             return Ok(v);
@@ -223,6 +221,7 @@ impl Argus {
         nodes.extend(web.0);
         edges.extend(web.1);
         let v = Arc::new(View {
+            made: Instant::now(),
             owner,
             cluster,
             at,
@@ -233,8 +232,8 @@ impl Argus {
             pods,
         });
         let mut views = self.mesh.views.lock().expect("not poisoned");
-        views.retain(|_, (at, _)| at.elapsed() < FRESH);
-        views.insert((owner, span), (Instant::now(), v.clone()));
+        views.retain(|_, v| v.made.elapsed() < FRESH);
+        views.insert((owner, span), v.clone());
         Ok(v)
     }
 }

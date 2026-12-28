@@ -3,8 +3,9 @@
 //! 探针在本机做完这些，只上报汇总：[`Hits`] 是站点、去向、状态码、次数、字节；[`Callers`] 是来客所在的网段与次数，
 //! 面板拿它查出国家与城市后就丢掉。完整的地址、路径、来源、Cookie 都不离开那台机器。
 
+// core::net 只有地址的类型，没有套接字：这里照旧不碰网络。
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};
 

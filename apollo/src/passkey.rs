@@ -418,8 +418,8 @@ async fn bind_finish(
 // ───────────────────────────── 列出与删除 ─────────────────────────────
 
 #[derive(Deserialize)]
-pub(crate) struct PageReq {
-    pub page: i64,
+struct PageReq {
+    page: i64,
 }
 
 async fn list(State(apollo): State<Arc<Apollo>>, s: Session, Body(req): Body<PageReq>) -> AppResult<Data<Value>> {

@@ -23,7 +23,6 @@ use sqlx::{PgConnection, Row};
 use crate::Apollo;
 use crate::account::date_json;
 use crate::http::{Session, invalid};
-use crate::passkey::PageReq;
 use crate::store::{self, from_time, to_time};
 use hermes::http::{AppError, AppResult, Body, Data, activity, done};
 use hermes::outbox::Outbox;
@@ -148,6 +147,8 @@ fn view(g: &Grant, value: String) -> Value {
         "value": value,
         "name": g.name().as_str(),
         "date": date_json(Some(to_time(g.issued_at()))),
+        "expires": date_json(Some(to_time(g.expires_at()))),
+        "scope": (0..8).map(|n| 1u8 << n).filter(|b| g.scope().bits() & b != 0).collect::<Vec<_>>(),
     })
 }
 
@@ -165,17 +166,26 @@ fn restore(r: &PgRow) -> AppResult<Grant> {
     ))
 }
 
+#[derive(Deserialize)]
+struct ListReq {
+    page: i64,
+    /// 只要带这个作用域的；不写就是全部。子系统的应用只看自己的那些。
+    scope: Option<u8>,
+}
+
 /// 列表不再返回令牌本身：令牌只在签发时出现一次，库里也不保存。`value` 字段保留为空串以兼容前端。
-async fn list(State(apollo): State<Arc<Apollo>>, s: Session, Body(req): Body<PageReq>) -> AppResult<Data<Value>> {
+async fn list(State(apollo): State<Arc<Apollo>>, s: Session, Body(req): Body<ListReq>) -> AppResult<Data<Value>> {
     if !(1..=100_000).contains(&req.page) {
         return Err(AppError::Invalid);
     }
     let rows = sqlx::query(
         "SELECT * FROM apollo.grant_token WHERE account_id = $1 AND NOT revoked AND expires_at > now()
+           AND ($3::smallint IS NULL OR scope & $3 <> 0)
          ORDER BY issued_at DESC, id DESC LIMIT 10 OFFSET $2",
     )
     .bind(s.account.get() as i64)
     .bind((req.page - 1) * 10)
+    .bind(req.scope.map(i16::from))
     .fetch_all(&apollo.db)
     .await?;
     let tokens = rows
@@ -341,6 +351,31 @@ mod tests {
     use apollo_guard::{self as verify, GrantPrincipal, Revocations, Verifier};
     use async_nats::jetstream;
     use jus_contracts::revocation::{AUTH_VERSIONS, REVOKED_GRANTS};
+
+    /// 子系统的应用只列自己作用域的；一枚令牌带着几个作用域，也如实说出来。
+    #[tokio::test]
+    async fn an_app_lists_only_its_own_scope() {
+        let Some(c) = flow::Client::new(Config::ephemeral("https://id.test")).await else {
+            return;
+        };
+        let body = json!({"email": flow::unique_email(), "password": "Correct-Horse-9", "confirm_password": "Correct-Horse-9"});
+        let reg = c.ok("/v1/account/registration", None, body).await;
+        let session = reg["token"].as_str();
+        for scope in [json!([1]), json!([2]), json!([1, 2])] {
+            let ask = json!({"name": "t", "scope": scope});
+            c.ok("/v1/account/security/GenerateSubsystemToken", session, ask).await;
+        }
+        let list = "/v1/account/security/GetTenSubsystemTokens";
+        let scopes = |v: Value| -> Vec<Value> {
+            let all = v["tokens"].as_array().unwrap().iter();
+            all.map(|t| t["scope"].clone()).collect()
+        };
+        let mine = c.ok(list, session, json!({"page": 1, "scope": 2})).await;
+        assert_eq!(mine["tokens"][0]["value"], "");
+        assert!(mine["tokens"][0]["expires"]["year"].as_i64().unwrap() > 2000);
+        assert_eq!(scopes(mine), [json!([1, 2]), json!([2])]);
+        assert_eq!(scopes(c.ok(list, session, json!({"page": 1})).await).len(), 3);
+    }
 
     /// Apollo 签发的授权，其他服务只凭 HTTP 提供的 JWKS 就能本地验签；吊销与认证版本的前进
     /// 经发件箱送达 [`Revocations`]。配置了 `JUS_TEST_NATS_URL` 时走真实链路：发件箱 → 转发 → KV → 监听。

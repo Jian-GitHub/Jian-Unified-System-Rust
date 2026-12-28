@@ -10,6 +10,7 @@
 //! `phone`：手机应用的登录与响铃。独立服务的组合根是 `main.rs`。
 
 pub mod alerts;
+mod alias;
 pub mod enroll;
 pub mod fleet;
 mod note;
@@ -102,6 +103,7 @@ pub(crate) struct World {
     pub phones: BTreeMap<i64, phone::Phone>,
     /// (规则, 服务器) → 持续判定。
     pub watches: HashMap<(i64, i64), Watch>,
+    pub aliases: alias::Aliases,
     /// 探测任务表的版本；从启动时刻起步，重启后探针手里的旧表一定对不上。
     pub tasks_rev: u64,
 }
@@ -189,6 +191,7 @@ impl Argus {
         let rules = alerts::load(&self.db).await?;
         let channels = alerts::channels(&self.db).await?;
         let phones = phone::load(&self.db).await?;
+        let aliases = alias::load(&self.db).await?;
         let mut guard = self.world();
         let w = &mut *guard;
         let mut old = std::mem::take(&mut w.servers);
@@ -211,6 +214,8 @@ impl Argus {
         let (rules, servers) = (&w.rules, &w.servers);
         w.watches
             .retain(|(r, s), _| servers.get(s).zip(rules.get(r)).is_some_and(|(s, r)| r.covers(s)));
+        w.aliases = aliases;
+        w.apply_aliases();
         w.channels = channels;
         w.phones = phones.into_iter().map(|p| (p.id, p)).collect();
         w.tasks_rev += 1;
@@ -224,6 +229,7 @@ impl Argus {
             .merge(services::routes())
             .merge(alerts::routes())
             .merge(traffic::routes())
+            .merge(alias::routes())
             .merge(phone::routes())
             .merge(ssh::routes())
             .layer(axum::middleware::from_fn_with_state(self.clone(), session::guard));

@@ -17,8 +17,8 @@ const CELL_S: i64 = 60;
 /// 判断一个去向是谁要知道的事。
 #[derive(Default)]
 pub(crate) struct Places {
-    /// 服务器编号 → (名字, 是不是集群里的节点)。
-    servers: BTreeMap<i64, (String, bool)>,
+    /// 服务器编号 → 它在集群里的节点名；不是节点就是空的。
+    servers: BTreeMap<i64, Option<String>>,
     services: Vec<Service>,
 }
 
@@ -76,15 +76,17 @@ impl Tally {
 }
 
 impl Places {
-    pub(crate) fn name(&self, server: i64) -> &str {
-        self.servers.get(&server).map_or("", |s| &s.0)
+    /// 集群的这个节点是面板里的哪台机器。
+    pub(crate) fn at_node(&self, node: &str) -> Option<i64> {
+        let mut all = self.servers.iter();
+        all.find(|(_, n)| n.as_deref() == Some(node)).map(|(id, _)| *id)
     }
 
     /// 去向是谁。集群的节点上，转给集群 IP 或 NodePort 的，就是那个服务背后的工作负载。
     fn who(&self, server: i64, target: &str, pods: &[Pod]) -> Option<Node> {
         let (host, port) = target.rsplit_once(':')?;
         let port: u16 = port.parse().ok()?;
-        if self.servers.get(&server).is_some_and(|s| s.1) {
+        if self.servers.get(&server).is_some_and(Option::is_some) {
             let mine = |s: &&Service| {
                 let ip = s.spec.cluster_ip == host;
                 s.spec
@@ -125,8 +127,8 @@ impl Argus {
         let nodes: BTreeSet<&str> = pods.iter().map(|p| &p.node[..]).filter(|n| !n.is_empty()).collect();
         let w = self.world();
         let servers = w.servers.values().filter(|s| s.owner == owner).map(|s| {
-            let inside = s.host.as_ref().is_some_and(|h| nodes.contains(&h.name[..]));
-            (s.id, (s.name.clone(), inside))
+            let node = s.host.as_ref().map(|h| h.name.clone());
+            (s.id, node.filter(|n| nodes.contains(&n[..])))
         });
         Places {
             servers: servers.collect(),

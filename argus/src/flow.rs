@@ -17,11 +17,13 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use tower::ServiceExt;
 
+use crate::alias::tests::aliases_show_everywhere;
+use crate::phone::tests::{on_phone, phone_edits, sign_in, sign_in_here};
 use crate::{Argus, Config, now, random_hex};
 
 pub(crate) struct Reply {
     pub status: StatusCode,
-    headers: axum::http::HeaderMap,
+    pub headers: axum::http::HeaderMap,
     pub json: Value,
 }
 
@@ -33,7 +35,7 @@ pub(crate) async fn send(app: &Router, req: Request<HttpBody>) -> Reply {
     Reply { status, headers, json }
 }
 
-fn cookie(r: &Reply, name: &str) -> Option<String> {
+pub(crate) fn cookie(r: &Reply, name: &str) -> Option<String> {
     r.headers
         .get_all(header::SET_COOKIE)
         .iter()
@@ -165,36 +167,6 @@ impl Browser {
         assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.json);
         r.json["data"].clone()
     }
-}
-
-/// 手机应用登录：网页那一套走完，拿一次性的码换一把长期钥匙。
-async fn sign_in(app: &Router, apollo: &Router, token: &str) -> String {
-    use base64::Engine;
-    use sha2::Digest;
-    let verifier = random_hex();
-    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(&verifier));
-    let back = login_to(app, apollo, token, &format!("app={challenge}")).await;
-    assert_eq!(cookie(&back, "argus_session"), None, "手机不留网页会话");
-    let to = back.headers[header::LOCATION].to_str().unwrap();
-    let code = to.strip_prefix("argus://signed-in?code=").unwrap();
-    let claim = |verifier: &str| {
-        let body = json!({ "code": code, "verifier": verifier, "name": " Jian's iPhone ", "model": "iPhone17,1" });
-        let r = Request::post("/api/v1/phone/claim").header("content-type", "application/json");
-        send(app, r.body(HttpBody::from(body.to_string())).unwrap())
-    };
-    let made = claim(&verifier).await;
-    assert_eq!(made.status, StatusCode::OK, "{}", made.json);
-    assert_eq!(claim(&verifier).await.status, StatusCode::UNAUTHORIZED, "码只能用一次");
-    made.json["data"]["token"].as_str().unwrap().to_owned()
-}
-
-async fn on_phone(app: &Router, key: &str, method: &str, path: &str, body: Value) -> Reply {
-    let r = Request::builder()
-        .method(method)
-        .uri(path)
-        .header("content-type", "application/json");
-    let r = r.header("authorization", format!("Bearer {key}"));
-    send(app, r.body(HttpBody::from(body.to_string())).unwrap()).await
 }
 
 /// 外人眼里的面板是空的；他猜得到编号也没用。他自己加的东西照常能用，但只到得了公网，也不会惊动别人。
@@ -329,7 +301,7 @@ async fn login(app: &Router, apollo: &Router, token: &str) -> Reply {
     login_to(app, apollo, token, "return_to=/servers/1").await
 }
 
-async fn login_to(app: &Router, apollo: &Router, token: &str, how: &str) -> Reply {
+pub(crate) async fn login_to(app: &Router, apollo: &Router, token: &str, how: &str) -> Reply {
     let start = Request::get(format!("/api/v1/auth/start?{how}"));
     let start = send(app, start.body(HttpBody::empty()).unwrap()).await;
     let to = url::Url::parse(start.headers[header::LOCATION].to_str().unwrap()).unwrap();
@@ -595,7 +567,7 @@ async fn the_whole_story() {
         }),
     ))
     .await;
-    let phone = sign_in(&app, &site, &mine).await;
+    let (phone, edit) = sign_in(&app, &site, &mine).await;
     let seen = on_phone(&app, &phone, "GET", "/api/v1/snapshot", json!({})).await;
     assert_eq!(seen.json["data"]["servers"][0]["name"], "tokyo");
     let who = on_phone(&app, &phone, "GET", "/api/v1/session", json!({})).await;
@@ -607,6 +579,7 @@ async fn the_whole_story() {
     assert!(!shown.to_string().contains("/hook"), "网址里的令牌不给手机：{shown}");
     let denied = on_phone(&app, &phone, "POST", "/api/v1/servers", json!({ "name": "x" })).await;
     assert_eq!(denied.status, StatusCode::FORBIDDEN);
+    phone_edits(&app, &phone, &edit).await;
     let bad = on_phone(
         &app,
         &phone,
@@ -712,7 +685,7 @@ async fn the_whole_story() {
     assert_eq!(b.call("DELETE", &row, None).await.status, StatusCode::OK);
     let gone = on_phone(&app, &phone, "GET", "/api/v1/snapshot", json!({})).await;
     assert_eq!(gone.status, StatusCode::UNAUTHORIZED);
-    let phone = sign_in(&app, &site, &mine).await;
+    let phone = sign_in_here(&app, &site, &mine).await;
     assert_eq!(
         on_phone(&app, &phone, "DELETE", "/api/v1/phone", json!({}))
             .await
@@ -792,6 +765,8 @@ async fn the_whole_story() {
     assert_eq!(line["edge"]["codes"], json!({ "200": 9.0, "503": 1.0 }));
     let bad = b.call("GET", "/api/v1/traffic/node?id=jus/a%22b&range=1h", None).await;
     assert_eq!(bad.status, StatusCode::NOT_FOUND);
+
+    aliases_show_everywhere(&b, &stranger, server, service, &site).await;
 
     // ── 外人：看不到、改不动，也不能借面板伸手进内网 ──
     not_theirs(&a, &stranger, server, service, channel, rule).await;

@@ -153,9 +153,14 @@ async fn login(State(apollo): State<Arc<Apollo>>, ip: ClientIp, Body(req): Body<
         return Err(AppError::Invalid);
     }
     crate::oauth::verify_turnstile(&apollo, &req.cloudflare_token, ip.0, "login").await?;
+    let id = check_password(&apollo, &req.email, &req.password).await?;
+    Ok(Data(login_data(&apollo, id).await?))
+}
 
+/// 邮箱与密码对得上时给出账户。防猜由调用方负责：网页靠人机验证，应用靠限次（`app_login.rs`）。
+pub(crate) async fn check_password(apollo: &Apollo, email: &str, password: &str) -> AppResult<AccountId> {
     // 不存在的账户与错误密码：同一个错误，同样的耗时（FR-02）。
-    let found = match Email::parse(&req.email) {
+    let found = match Email::parse(email) {
         Result::Ok(email) => sqlx::query_scalar::<_, i64>("SELECT id FROM apollo.account WHERE email_index = $1")
             .bind(apollo.vault.index(&email.canonical()))
             .fetch_optional(&apollo.db)
@@ -170,14 +175,14 @@ async fn login(State(apollo): State<Arc<Apollo>>, ip: ClientIp, Body(req): Body<
         }
         None => None,
     };
-    if !apollo.passwords.verify(&req.password, hash.as_ref()) {
+    if !apollo.passwords.verify(password, hash.as_ref()) {
         return Err(AppError::Credentials);
     }
     let id = found.ok_or(AppError::Credentials)?;
 
     // 旧 bcrypt 哈希：登录成功的这一刻透明升级为 Argon2id，用户无感。
     if hash.as_ref().is_some_and(PasswordHash::is_legacy)
-        && let Result::Ok(password) = Password::parse(req.password.clone())
+        && let Result::Ok(password) = Password::parse(password.to_owned())
     {
         let new = apollo.passwords.hash(&password);
         let _ = apollo
@@ -185,7 +190,7 @@ async fn login(State(apollo): State<Arc<Apollo>>, ip: ClientIp, Body(req): Body<
             .await;
     }
     store::touch_login(&apollo.db, id, apollo.now()).await?;
-    Ok(Data(login_data(&apollo, id).await?))
+    Ok(id)
 }
 
 /// 登录成功后给前端的资料（LoginData），密码、Passkey、OAuth 三种登录共用。

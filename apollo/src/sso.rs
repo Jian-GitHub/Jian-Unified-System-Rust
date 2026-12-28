@@ -90,6 +90,13 @@ impl Apollo {
         }
         Ok(c)
     }
+
+    /// 授权码只发给登记过的客户端与它登记过的地址。
+    pub(crate) fn check_authorize(&self, req: &AuthorizeReq) -> AppResult<()> {
+        let c = self.client(&req.client_id)?;
+        let ok = c.redirect_uris.contains(&req.redirect_uri) && is_proof(&req.code_challenge);
+        ok.then_some(()).ok_or(AppError::Invalid)
+    }
 }
 
 impl Codec for SsoCode {
@@ -135,7 +142,7 @@ async fn logout(State(apollo): State<Arc<Apollo>>, s: Session) -> AppResult<Data
 }
 
 #[derive(Deserialize)]
-struct AuthorizeReq {
+pub(crate) struct AuthorizeReq {
     client_id: String,
     redirect_uri: String,
     code_challenge: String,
@@ -146,14 +153,28 @@ async fn authorize(
     s: Session,
     Body(req): Body<AuthorizeReq>,
 ) -> AppResult<Response> {
-    let c = apollo.client(&req.client_id)?;
-    if !c.redirect_uris.contains(&req.redirect_uri) || !is_proof(&req.code_challenge) {
-        return Err(AppError::Invalid);
-    }
+    apollo.check_authorize(&req)?;
+    let code = issue_code(&apollo, s.account, s.auth_version, req).await?;
+    // 与 Go 版逐字节一致：这个接口不套 {code,message,data} 信封，直接返回 {"code":"…"}，
+    // 线上前端读的就是 response.data.code。授权码只能用一次，禁止任何缓存。
+    Ok((
+        [(header::CACHE_CONTROL, "no-store"), (header::PRAGMA, "no-cache")],
+        Json(json!({ "code": code })),
+    )
+        .into_response())
+}
+
+/// 发一个一次性授权码。调用前先过 [`Apollo::check_authorize`]。
+pub(crate) async fn issue_code(
+    apollo: &Apollo,
+    account: AccountId,
+    auth_version: AuthVersion,
+    req: AuthorizeReq,
+) -> AppResult<String> {
     let code = CeremonyId::parse(&random_token()).expect("random token");
     let payload = SsoCodePayload {
-        account: s.account,
-        auth_version: s.auth_version,
+        account,
+        auth_version,
         client_id: req.client_id,
         redirect_uri: req.redirect_uri,
         code_challenge: req.code_challenge,
@@ -161,16 +182,10 @@ async fn authorize(
     store::put_ceremony(
         &apollo.db,
         &Ceremony::<SsoCode>::start(code.clone(), apollo.now(), payload),
-        Some(s.account),
+        Some(account),
     )
     .await?;
-    // 与 Go 版逐字节一致：这个接口不套 {code,message,data} 信封，直接返回 {"code":"…"}，
-    // 线上前端读的就是 response.data.code。授权码只能用一次，禁止任何缓存。
-    Ok((
-        [(header::CACHE_CONTROL, "no-store"), (header::PRAGMA, "no-cache")],
-        Json(json!({ "code": code.as_str() })),
-    )
-        .into_response())
+    Ok(code.as_str().to_owned())
 }
 
 // ───────────────────────────── 客户端的调用（经内部接口） ─────────────────────────────

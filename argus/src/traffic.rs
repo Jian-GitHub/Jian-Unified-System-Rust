@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use crate::session::Me;
 use crate::web::{Places, ServiceList};
-use crate::{Argus, now};
+use crate::{Argus, World, now};
 
 /// 同一时段的图在这段时间里共用一份：开着几个窗口都只查一遍。
 const FRESH: Duration = Duration::from_secs(10);
@@ -449,7 +449,7 @@ impl View {
             .filter(move |p| p.live && matches!(n, Node::Workload(ns, name) if *ns == p.ns && *name == p.workload))
     }
 
-    fn describe(&self, n: &Node) -> Value {
+    fn describe(&self, w: &World, n: &Node) -> Value {
         let id = n.id();
         let (ns, name) = n.place();
         // 站点与本机端口没有命名空间，归在它们所在的机器名下
@@ -457,7 +457,8 @@ impl View {
             Node::Site(at, _) | Node::Port(at, _) => Some(*at),
             _ => None,
         };
-        let ns = server.map_or(ns, |at| self.places.name(at));
+        let named = |at: i64| w.servers.get(&at).map_or("", |s| &s.name);
+        let ns = server.map_or(ns, named);
         // nginx 转进网格的请求，接收方的边车也报了一遍（算在没有边车的来客名下）；有它报的就不加 nginx 这边的
         let told = self.edges.iter().any(|e| e.to == id && !e.from.starts_with("web:"));
         let sum = |inward: bool, f: fn(&Edge) -> f64| -> f64 {
@@ -470,8 +471,17 @@ impl View {
         let pods: Vec<&Pod> = self.pods_of(n).collect();
         let replicas = (!pods.is_empty()).then(|| (pods.iter().filter(|p| p.ready).count(), pods.len()));
         let (rps, failed) = (sum(true, |e| e.rps), sum(true, |e| e.failed));
+        // 在哪几台机器上：没登记进面板的集群节点，用它在集群里的名字
+        let on: BTreeSet<&str> = match server {
+            Some(at) => [named(at)].into(),
+            None => pods
+                .iter()
+                .filter(|p| !p.node.is_empty())
+                .map(|p| self.places.at_node(&p.node).map_or(&p.node[..], named))
+                .collect(),
+        };
         json!({
-            "id": id, "kind": n.kind(), "ns": ns, "name": name, "server": server,
+            "id": id, "kind": n.kind(), "ns": ns, "name": w.alias(self.owner, &id).unwrap_or(name), "original": name, "server": server, "on": on,
             "rps_in": rps, "failed_in": failed, "refused_in": sum(true, |e| e.refused), "bytes_in": sum(true, |e| e.bytes),
             "rps_out": sum(false, |e| e.rps), "failed_out": sum(false, |e| e.failed), "bytes_out": sum(false, |e| e.bytes),
             "replicas": replicas, "restarts": pods.iter().map(|p| p.restarts).sum::<u64>(),
@@ -488,10 +498,11 @@ struct GraphReq {
 
 async fn overview(State(a): State<Arc<Argus>>, me: Me, Query(q): Query<GraphReq>) -> AppResult<Data<Value>> {
     let v = a.view(me.owner, q.range).await?;
+    let w = a.world();
     Ok(Data(json!({
         "at": v.at, "configured": (v.cluster && a.config.metrics_url.is_some()) || !v.edges.is_empty(),
         "cluster": v.cluster, "kubernetes": v.pods.is_some(),
-        "nodes": v.all_nodes().iter().map(|n| v.describe(n)).collect::<Vec<_>>(),
+        "nodes": v.all_nodes().iter().map(|n| v.describe(&w, n)).collect::<Vec<_>>(),
         "edges": v.edges,
     })))
 }
@@ -647,8 +658,9 @@ async fn node(State(a): State<Arc<Argus>>, me: Me, Query(q): Query<NodeReq>) -> 
     let edges: Vec<&Edge> = v.edges.iter().filter(|e| e.to == q.id || e.from == q.id).collect();
     let peers: BTreeSet<&str> = edges.iter().flat_map(|e| [&e.from[..], &e.to]).collect();
     let nodes = v.nodes.iter().filter(|n| peers.contains(&n.id()[..]));
+    let w = a.world();
     Ok(Data(json!({
-        "at": v.at, "node": v.describe(&n), "edges": edges, "peers": nodes.map(|n| v.describe(n)).collect::<Vec<_>>(),
+        "at": v.at, "node": v.describe(&w, &n), "edges": edges, "peers": nodes.map(|n| v.describe(&w, n)).collect::<Vec<_>>(),
         "inward": inward, "curve": curve, "usage": usage, "pods": pods,
     })))
 }
@@ -664,8 +676,9 @@ async fn edge(State(a): State<Arc<Argus>>, me: Me, Query(q): Query<EdgeReq>) -> 
     let v = a.view(me.owner, q.range).await?;
     let (from, to) = Node::parse(&q.from).zip(Node::parse(&q.to)).ok_or(AppError::NotFound)?;
     let curve = a.curve(&v, Some(&from), Some(&to), q.range).await?;
+    let w = a.world();
     Ok(Data(json!({
-        "at": v.at, "from": v.describe(&from), "to": v.describe(&to),
+        "at": v.at, "from": v.describe(&w, &from), "to": v.describe(&w, &to),
         // 这段时间没有流量时是 null，页面仍在
         "edge": v.edges.iter().find(|e| e.from == q.from && e.to == q.to), "curve": curve,
     })))

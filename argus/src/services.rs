@@ -44,6 +44,8 @@ pub(crate) struct Service {
     pub id: i64,
     pub owner: i64,
     pub name: String,
+    /// 原名；`name` 有别名就是别名。
+    original: String,
     task: Task,
     tolerance: u32,
     panel: bool,
@@ -69,6 +71,7 @@ pub(crate) async fn load(db: &PgPool) -> sqlx::Result<Vec<Service>> {
                 id,
                 owner: r.try_get("owner_id")?,
                 name: r.try_get("name")?,
+                original: r.try_get("name")?,
                 task: Task {
                     service: id,
                     // CHECK 约束保证认识
@@ -157,7 +160,7 @@ impl Service {
             .collect();
         let latency = (!ok.is_empty()).then(|| ok.iter().sum::<f64>() / ok.len() as f64);
         json!({
-            "id": self.id, "name": self.name, "kind": self.task.kind.name(), "target": self.task.target,
+            "id": self.id, "name": self.name, "original": self.original, "kind": self.task.kind.name(), "target": self.task.target,
             "expect": self.task.expect, "every_s": self.task.every_s, "timeout_s": self.task.timeout_s,
             "tolerance": self.tolerance, "panel": self.panel, "servers": self.servers, "notify": self.notify,
             "paused": self.paused, "sort": self.sort,
@@ -488,6 +491,10 @@ async fn remove(State(a): State<Arc<Argus>>, me: Me, Path(id): Path<i64>) -> App
     if n == 0 {
         return Err(AppError::NotFound);
     }
+    sqlx::query("DELETE FROM argus.alias WHERE thing = 'service:' || $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     a.reload().await?;
     Ok(done())

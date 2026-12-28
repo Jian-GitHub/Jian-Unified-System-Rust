@@ -468,11 +468,11 @@ async fn settings(State(a): State<Arc<Argus>>, me: Me) -> Data<Value> {
         .map(Rule::view)
         .collect();
     let mine = w.channels.iter().filter(|c| c.owner == me.owner);
-    // Webhook 的网址里带着令牌：手机上只给到主机名
+    // Webhook 的网址里带着令牌：手机没解锁改动时只给到主机名
     let channels: Vec<Channel> = mine
         .cloned()
         .map(|mut c| {
-            if me.on_phone() {
+            if me.only_looks() {
                 let origin = url::Url::parse(&c.url).map(|u| u.origin().ascii_serialization());
                 (c.url, c.body) = (origin.unwrap_or_default(), String::new());
             }

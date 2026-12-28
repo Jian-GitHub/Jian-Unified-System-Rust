@@ -163,19 +163,20 @@ pub struct Me {
 enum How {
     /// 网页：Apollo 的会话与它的令牌。
     Web(Box<SsoSession>, String),
-    /// 手机应用自己的钥匙（`phone.rs`）：只能看。
-    Phone(phone::Phone),
+    /// 手机应用自己的钥匙（`phone.rs`），与它有没有带上改动的那一把。
+    Phone(phone::Phone, bool),
 }
 
 impl Me {
-    pub(crate) fn on_phone(&self) -> bool {
-        self.phone().is_some()
+    /// 手机没带改动钥匙：只能看，也看不到会泄密的部分。
+    pub(crate) fn only_looks(&self) -> bool {
+        matches!(self.how, How::Phone(_, false))
     }
 
     /// 从哪台手机来；网页是 None。
     pub(crate) fn phone(&self) -> Option<i64> {
         match &self.how {
-            How::Phone(p) => Some(p.id),
+            How::Phone(p, _) => Some(p.id),
             How::Web(..) => None,
         }
     }
@@ -202,14 +203,15 @@ impl FromRequestParts<Arc<Argus>> for Me {
     async fn from_request_parts(parts: &mut Parts, a: &Arc<Argus>) -> AppResult<Self> {
         let write = !matches!(parts.method, Method::GET | Method::HEAD);
         if let Some(p) = phone::bearer(a, &parts.headers)? {
-            // 丢了的手机最多被人看见，改不了任何东西
-            return match write {
-                true => Err(AppError::Forbidden),
-                false => Ok(Self {
-                    owner: p.owner,
-                    how: How::Phone(p),
-                }),
-            };
+            // 没带改动钥匙的手机只能看：捡到手机的人改不了任何东西
+            let edits = p.may_edit(&parts.headers);
+            if write && !edits {
+                return Err(AppError::Forbidden);
+            }
+            return Ok(Self {
+                owner: p.owner,
+                how: How::Phone(p, edits),
+            });
         }
         let token = cookie(&parts.headers, COOKIE)
             .filter(|t| !t.is_empty())
@@ -281,6 +283,41 @@ impl Argus {
 
     fn callback_url(&self) -> String {
         format!("{}/api/v1/auth/callback", self.config.public_url)
+    }
+
+    /// 拿 Apollo 的授权码换会话；第一次来的人顺便得到默认规则。
+    pub(crate) async fn redeem(&self, code: String, verifier: String) -> AppResult<SsoSession> {
+        let exchange = SsoExchange {
+            client: self.config.client_id.clone(),
+            code,
+            redirect_uri: self.callback_url(),
+            verifier,
+        };
+        let view = self
+            .apollo
+            .call::<SsoSession>(wire::SSO_EXCHANGE_ROUTE, &exchange)
+            .await?;
+        if seconds_left(&view) <= 0 || view.token.is_empty() {
+            return Err(AppError::Credentials);
+        }
+        // 默认规则没给成不该挡住登录：库坏了的时候也要进得来，下次登录会再给
+        if let Ok(me) = owner(&view)
+            && let Err(e) = self.welcome(me).await
+        {
+            tracing::warn!(error = %e, "default rules were not created");
+        }
+        Ok(view)
+    }
+
+    /// 手机用自己的钥匙：记下这是谁，会话用不上，当场还回去。
+    pub(crate) async fn keep_person(&self, view: SsoSession) -> AppResult<(i64, Value)> {
+        let (me, person) = (owner(&view)?, person(&view));
+        let req = SsoToken {
+            client: self.config.client_id.clone(),
+            token: view.token,
+        };
+        let _ = self.apollo.call::<Value>(wire::SSO_REVOKE_ROUTE, &req).await;
+        Ok((me, person))
     }
 }
 
@@ -378,42 +415,20 @@ async fn callback(
     if !q.error.is_empty() || q.code.is_empty() {
         return fail("denied");
     }
-    let exchange = SsoExchange {
-        client: a.config.client_id.clone(),
-        code: q.code,
-        redirect_uri: a.callback_url(),
-        verifier: p.verifier.clone(),
-    };
-    let view = match a.apollo.call::<SsoSession>(wire::SSO_EXCHANGE_ROUTE, &exchange).await {
+    let view = match a.redeem(q.code, p.verifier.clone()).await {
         Ok(v) => v,
         Err(AppError::Forbidden) => return fail("denied"),
         Err(AppError::Credentials) => return fail("invalid_callback"),
         Err(_) => return fail("unavailable"),
     };
-    let left = seconds_left(&view);
-    if left <= 0 || view.token.is_empty() {
-        return fail("invalid_callback");
-    }
-    // 默认规则没给成不该挡住登录：库坏了的时候也要进得来，下次登录会再给
-    if let Ok(me) = owner(&view)
-        && let Err(e) = a.welcome(me).await
-    {
-        tracing::warn!(error = %e, "default rules were not created");
-    }
     if !p.app.is_empty() {
-        let Ok(me) = owner(&view) else {
+        let Ok((me, person)) = a.keep_person(view).await else {
             return fail("invalid_callback");
         };
-        // 手机用自己的钥匙，这个网页会话用不上，当场还回去
-        let person = person(&view);
-        let req = SsoToken {
-            client: a.config.client_id.clone(),
-            token: view.token,
-        };
-        let _ = a.apollo.call::<Value>(wire::SSO_REVOKE_ROUTE, &req).await;
         let code = a.codes.issue(me, person, p.app);
         return go(&format!("{}?code={code}", phone::BACK), None);
     }
+    let left = seconds_left(&view);
     let session = a.set_cookie(COOKIE, &view.token, "/", left);
     go(&site(safe_return(&p.return_to)), Some(session))
 }
@@ -426,7 +441,7 @@ fn person(v: &SsoSession) -> Value {
 async fn session(State(a): State<Arc<Argus>>, me: Me) -> hermes::http::Data<Value> {
     let (person, csrf) = match &me.how {
         How::Web(v, _) => (person(v), Some(&v.csrf_token)),
-        How::Phone(p) => (p.person.clone(), None),
+        How::Phone(p, _) => (p.person.clone(), None),
     };
     hermes::http::Data(json!({
         "display_name": person["display_name"],

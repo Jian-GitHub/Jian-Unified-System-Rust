@@ -57,6 +57,8 @@ pub(crate) struct Server {
     pub owner: i64,
     pub name: String,
     sort: i32,
+    /// 原名；`name` 是给人看的那个，有别名就是别名（`alias.rs`）。
+    original: String,
     region: String,
     plan: String,
     expires_on: Option<Date>,
@@ -81,6 +83,7 @@ pub(crate) async fn load(db: &PgPool) -> sqlx::Result<Vec<Server>> {
                 id: r.try_get("id")?,
                 owner: r.try_get("owner_id")?,
                 name: r.try_get("name")?,
+                original: r.try_get("name")?,
                 sort: r.try_get("sort")?,
                 region: r.try_get("region")?,
                 plan: r.try_get("plan")?,
@@ -119,7 +122,7 @@ impl Server {
     fn view(&self, t: i64) -> Value {
         let on = online(t, self.last_seen);
         json!({
-            "id": self.id, "name": self.name, "sort": self.sort, "region": self.region,
+            "id": self.id, "name": self.name, "original": self.original, "sort": self.sort, "region": self.region,
             "plan": self.plan, "expires_on": self.expires_on.map(|d| d.to_string()),
             "online": on, "last_seen": self.last_seen, "host": self.host,
             // 离线的机器没有“此刻”
@@ -467,6 +470,8 @@ async fn remove(State(a): State<Arc<Argus>>, me: Me, Path(id): Path<i64>) -> App
                 paused = paused OR (NOT panel AND servers = ARRAY[$1]) WHERE $1 = ANY(servers)",
         "DELETE FROM argus.slot WHERE prober = $1",
         "UPDATE argus.incident SET closed_at = now() WHERE kind = 'rule' AND subject_id = $1 AND closed_at IS NULL",
+        // 它自己的别名，与它名下站点、端口的
+        "DELETE FROM argus.alias WHERE thing ~ ('^(server:' || $1 || '$|(web|port):' || $1 || '/)')",
     ] {
         sqlx::query(sql).bind(id).execute(&mut *tx).await?;
     }

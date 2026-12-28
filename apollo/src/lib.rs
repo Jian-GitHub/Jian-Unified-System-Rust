@@ -9,6 +9,7 @@
 //! 同一进程里的其他上下文（Hephaestus、JQuantum）直接调用 [`Apollo`] 的公开方法，不走网络。
 
 pub mod account;
+mod app_login;
 pub mod crypto;
 pub mod grant;
 pub mod http;
@@ -129,6 +130,7 @@ pub struct Apollo {
     pub(crate) geo: Option<maxminddb::Reader<Vec<u8>>>,
     pub(crate) web: reqwest::Client,
     pub(crate) mail_seal: Option<crypto_box::PublicKey>,
+    pub(crate) attempts: app_login::Attempts,
 }
 
 impl Apollo {
@@ -160,6 +162,7 @@ impl Apollo {
             geo,
             web,
             mail_seal,
+            attempts: Default::default(),
         }))
     }
 
@@ -171,6 +174,7 @@ impl Apollo {
             .merge(oauth::routes())
             .merge(grant::routes())
             .merge(sso::routes())
+            .merge(app_login::routes())
             .with_state(self.clone())
     }
 

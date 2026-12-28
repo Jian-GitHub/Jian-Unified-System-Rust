@@ -1,8 +1,13 @@
 //! 手机应用（仓库 Jian-Unified-System-iOS）：登录一次就记住，以及出事时让手机响。
 //!
-//! 登录借用网页那一套（Apollo SSO），最后一步不发 Cookie，而是把一个一次性的码交给应用；应用拿它与自己藏着的
-//! verifier 换一把长期钥匙。码从自定义网址（`argus://`）回去，别的应用即使截到，没有 verifier 也换不了。
-//! 钥匙只能看、只能收通知；网页面板里能看到每一台，随时移除。
+//! 登录有两条路，最后都换成一把长期钥匙：
+//! - 邮箱与密码：应用自己的界面，直接交给 Apollo（`/v1/sso/password`），拿到的授权码连同自己藏着的 verifier 交到
+//!   这里，我们再去 Apollo 换。密码从不经过 Argus。
+//! - 通行密钥与第三方账户只能在系统的登录窗口里走：借用网页那一套，最后不发 Cookie，而是经 `argus://` 交给应用
+//!   一个一次性的码；别的应用即使截到，没有 verifier 也换不了。
+//!
+//! 其实是两把：平时用的那把只能看、只能收通知；改动另要一把（请求头 [`EDIT`]），手机把它锁在面容 ID 或锁屏密码后面。
+//! 网页面板里能看到每一台，随时移除，两把一起作废。
 //!
 //! 直接向苹果推送要付费的开发者账号，所以响铃借用 App Store 里的 Bark：我们发给 Bark，点开通知由 `argus://` 回到应用里
 //! 出事的那一页。哪天有了账号，换掉的只是 [`Argus::ring`] 发往哪里。
@@ -34,6 +39,8 @@ use crate::{Argus, now, random_hex, room};
 
 /// 应用登记的自定义网址，登录完回到这里。
 pub(crate) const BACK: &str = "argus://signed-in";
+/// 改动钥匙放在这个请求头里。
+const EDIT: &str = "x-argus-edit";
 const CODE_FOR: Duration = Duration::from_secs(120);
 const IDLE_DAYS: i64 = 90;
 /// 最近来过的时刻隔这么久才写一次库。
@@ -42,6 +49,7 @@ const SEEN_EVERY_S: i64 = 3600;
 pub fn routes() -> Router<Arc<Argus>> {
     Router::new()
         .route("/api/v1/phone/claim", activity("argus.phone.claim", post(claim)))
+        .route("/api/v1/phone/sign-in", activity("argus.phone.sign_in", post(sign_in)))
         .route(
             "/api/v1/phone",
             activity("argus.phone.register", put(register)).merge(activity("argus.phone.leave", delete(leave))),
@@ -59,6 +67,8 @@ pub(crate) struct Phone {
     model: String,
     pub person: Value,
     token_hash: Vec<u8>,
+    /// 早先登录的手机没有这一把，只能看。
+    edit_hash: Option<Vec<u8>>,
     lang: String,
     /// `https://主机/钥匙`；没开通知就没有。
     bark: Option<String>,
@@ -78,6 +88,7 @@ pub(crate) async fn load(db: &PgPool) -> sqlx::Result<Vec<Phone>> {
                 model: r.try_get("model")?,
                 person: r.try_get("person")?,
                 token_hash: r.try_get("token_hash")?,
+                edit_hash: r.try_get("edit_hash")?,
                 lang: r.try_get("lang")?,
                 bark: r.try_get("bark")?,
                 created: at(r, "created_at")?,
@@ -138,29 +149,46 @@ struct Claim {
     model: String,
 }
 
+/// 码是我们自己发的：人从系统的登录窗口回来。
 async fn claim(State(a): State<Arc<Argus>>, ip: ClientIp, Body(c): Body<Claim>) -> AppResult<Response> {
     if !a.apollo.allow(ip) {
         return Ok(too_many());
     }
-    let (owner, person) = a.codes.take(&c.code, &c.verifier).ok_or(AppError::Credentials)?;
+    let who = a.codes.take(&c.code, &c.verifier).ok_or(AppError::Credentials)?;
+    hand_key(&a, who, &c).await
+}
+
+/// 码是 Apollo 直接发给应用的。
+async fn sign_in(State(a): State<Arc<Argus>>, ip: ClientIp, Body(c): Body<Claim>) -> AppResult<Response> {
+    if !a.apollo.allow(ip) {
+        return Ok(too_many());
+    }
+    let view = a.redeem(c.code.clone(), c.verifier.clone()).await?;
+    let who = a.keep_person(view).await?;
+    hand_key(&a, who, &c).await
+}
+
+async fn hand_key(a: &Arc<Argus>, (owner, person): (i64, Value), c: &Claim) -> AppResult<Response> {
     room(a.world().phones.values().filter(|p| p.owner == owner).count())?;
     let short = |s: &str| s.trim().chars().take(60).collect::<String>();
     let name = Some(short(&c.name))
         .filter(|n| !n.is_empty())
         .unwrap_or("iPhone".into());
-    let token = random_hex();
+    let (token, edit) = (random_hex(), random_hex());
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO argus.phone (owner_id, name, model, person, token_hash) VALUES ($1, $2, $3, $4, $5) RETURNING id",
+        "INSERT INTO argus.phone (owner_id, name, model, person, token_hash, edit_hash)
+         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
     )
     .bind(owner)
     .bind(name)
     .bind(short(&c.model))
     .bind(&person)
     .bind(Sha256::digest(&token).to_vec())
+    .bind(Sha256::digest(&edit).to_vec())
     .fetch_one(&a.db)
     .await?;
     a.reload().await?;
-    Ok(Data(json!({ "id": id, "token": token, "person": person })).into_response())
+    Ok(Data(json!({ "id": id, "token": token, "edit": edit, "person": person })).into_response())
 }
 
 /// 请求头里带着哪台手机的钥匙。没带是 None，带了但不认识是错误。
@@ -193,6 +221,14 @@ pub(crate) fn bearer(a: &Arc<Argus>, headers: &HeaderMap) -> AppResult<Option<Ph
         });
     }
     Ok(Some(phone))
+}
+
+impl Phone {
+    /// 这个请求带着这台手机的改动钥匙。
+    pub(crate) fn may_edit(&self, headers: &HeaderMap) -> bool {
+        let given = headers.get(EDIT).map(|v| Sha256::digest(v.as_bytes()));
+        matches!((given, &self.edit_hash), (Some(g), Some(h)) if same(&g, h))
+    }
 }
 
 impl FromRequestParts<Arc<Argus>> for Phone {
@@ -402,8 +438,87 @@ impl Argus {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::flow::{Reply, cookie, login_to, send};
+    use axum::body::Body as HttpBody;
+    use axum::http::{Request, StatusCode};
+
+    async fn ask(app: &Router, path: &str, body: &Value) -> Reply {
+        let r = Request::post(path).header("content-type", "application/json");
+        send(app, r.body(HttpBody::from(body.to_string())).unwrap()).await
+    }
+
+    fn proof(verifier: &str) -> String {
+        URL_SAFE_NO_PAD.encode(Sha256::digest(verifier))
+    }
+
+    /// 经系统的登录窗口：网页那一套走完，拿一次性的码换两把钥匙（看的、改的）。
+    pub(crate) async fn sign_in(app: &Router, apollo: &Router, token: &str) -> (String, String) {
+        let verifier = random_hex();
+        let back = login_to(app, apollo, token, &format!("app={}", proof(&verifier))).await;
+        assert_eq!(cookie(&back, "argus_session"), None, "手机不留网页会话");
+        let to = back.headers[header::LOCATION].to_str().unwrap();
+        let code = to.strip_prefix("argus://signed-in?code=").unwrap();
+        let claim = json!({ "code": code, "verifier": verifier, "name": " Jian's iPhone ", "model": "iPhone17,1" });
+        let made = ask(app, "/api/v1/phone/claim", &claim).await;
+        assert_eq!(made.status, StatusCode::OK, "{}", made.json);
+        let again = ask(app, "/api/v1/phone/claim", &claim).await;
+        assert_eq!(again.status, StatusCode::UNAUTHORIZED, "码只能用一次");
+        let key = |name: &str| made.json["data"][name].as_str().unwrap().to_owned();
+        (key("token"), key("edit"))
+    }
+
+    /// 在应用自己的界面里登录：码由 Apollo 直接发给应用（那一半在 `apollo/src/app_login.rs` 里测）。
+    pub(crate) async fn sign_in_here(app: &Router, apollo: &Router, token: &str) -> String {
+        let verifier = random_hex();
+        let wanted = json!({ "client_id": "argus", "redirect_uri": "https://a.test/api/v1/auth/callback",
+                             "code_challenge": proof(&verifier) });
+        let mut keys = Vec::new();
+        for verifier in [random_hex(), verifier] {
+            let r = Request::post("/v1/sso/authorize")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"));
+            let code = send(apollo, r.body(HttpBody::from(wanted.to_string())).unwrap()).await;
+            let body = json!({ "code": code.json["code"], "verifier": verifier, "name": "" });
+            keys.push(ask(app, "/api/v1/phone/sign-in", &body).await);
+        }
+        assert_eq!(keys[0].status, StatusCode::UNAUTHORIZED, "截到码的人没有 verifier");
+        assert_eq!(keys[1].status, StatusCode::OK, "{}", keys[1].json);
+        keys[1].json["data"]["token"].as_str().unwrap().to_owned()
+    }
+
+    pub(crate) async fn on_phone(app: &Router, key: &str, method: &str, path: &str, body: Value) -> Reply {
+        with_edit(app, key, None, method, path, body).await
+    }
+
+    async fn with_edit(app: &Router, key: &str, edit: Option<&str>, method: &str, path: &str, body: Value) -> Reply {
+        let mut r = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {key}"));
+        if let Some(edit) = edit {
+            r = r.header(EDIT, edit);
+        }
+        send(app, r.body(HttpBody::from(body.to_string())).unwrap()).await
+    }
+
+    /// 带上改动钥匙才改得了，也才看得到渠道的全文。
+    pub(crate) async fn phone_edits(app: &Router, key: &str, edit: &str) {
+        let new = json!({ "name": "from phone" });
+        let wrong = with_edit(app, key, Some(key), "POST", "/api/v1/servers", new.clone()).await;
+        assert_eq!(wrong.status, StatusCode::FORBIDDEN, "看的那把改不了");
+        let alone = with_edit(app, edit, Some(edit), "GET", "/api/v1/snapshot", json!({})).await;
+        assert_eq!(alone.status, StatusCode::UNAUTHORIZED, "改的那把单独没用");
+        let made = with_edit(app, key, Some(edit), "POST", "/api/v1/servers", new).await;
+        assert_eq!(made.status, StatusCode::OK, "{}", made.json);
+        let path = format!("/api/v1/servers/{}", made.json["data"]["id"]);
+        let gone = with_edit(app, key, Some(edit), "DELETE", &path, json!({})).await;
+        assert_eq!(gone.status, StatusCode::OK);
+        let shown = with_edit(app, key, Some(edit), "GET", "/api/v1/alerts", json!({})).await;
+        assert!(shown.json.to_string().contains("/hook"), "{}", shown.json);
+    }
 
     #[test]
     fn a_bark_address_is_cut_to_its_key() {

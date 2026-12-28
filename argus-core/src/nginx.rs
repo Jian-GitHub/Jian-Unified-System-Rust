@@ -256,8 +256,11 @@ pub fn line(text: &str) -> Option<(&str, u16, u64)> {
 // ───────────────────────────── 来客 ─────────────────────────────
 
 /// 这一行是谁来的。经反向代理来的，行首写的是代理；日志末尾若多记了一段 `X-Forwarded-For`（nginx 自带的 `main` 就是），取那里的第一个。
-/// 只有对面确实是代理时才信它，谁都能自己写这个头。
+/// 只有对面确实是代理时才信它，谁都能自己写这个头。Argus 自己的探测与上报不算来客。
 pub fn caller(text: &str) -> Option<IpAddr> {
+    if text.contains("\"Argus\"") || text.contains("\"argus-agent/") {
+        return None;
+    }
     let peer: IpAddr = text.split(' ').next()?.parse().ok()?;
     let told = || {
         text.trim_end()
@@ -445,6 +448,11 @@ mod tests {
             "没记下来，就只知道是代理"
         );
         assert_eq!(caller("garbage"), None);
+        assert_eq!(caller(&row("81.2.69.142", "").replace("Mozilla", "Argus")), None);
+        assert_eq!(
+            caller(&row("81.2.69.142", "").replace("Mozilla", "argus-agent/0.1.0")),
+            None
+        );
         assert_eq!(block(ip("81.2.69.142")), ip("81.2.69.0"));
         assert_eq!(block(ip("::ffff:81.2.69.142")), ip("81.2.69.0"));
         assert_eq!(block(ip("2001:db8:1:2::9")), ip("2001:db8:1::"));

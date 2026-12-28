@@ -106,7 +106,7 @@ fn prometheus() -> Router {
         .route("/api/v1/query_range", post(answer))
 }
 
-/// VictoriaLogs 的替身：伦敦来了 9 次（2 次没答好），内网 1 次，还有 4 次找错了门。
+/// VictoriaLogs 的替身：伦敦来了 9 次（2 次没答好），内网 1 次，还有 4 次找错了门，算在网关头上。
 fn logs() -> Router {
     async fn answer(body: String) -> String {
         let q: HashMap<String, String> = url::form_urlencoded::parse(body.as_bytes()).into_owned().collect();
@@ -815,11 +815,12 @@ async fn the_whole_story() {
             .position(|n| n["id"] == id)
             .unwrap()
     };
-    let (shop, nginx) = (who("jus/shop"), who(&site));
+    let (shop, nginx, gate) = (who("jus/shop"), who(&site), who("istio-system/istio-ingressgateway"));
     let mut hits = o["hits"].as_array().unwrap().clone();
     hits.sort_by_key(|h| h[2].as_i64());
     let want = [
         json!([shop, -1, 1, 0]),
+        json!([gate, london["id"], 4, 4]),
         json!([nginx, -2, 5, 1]),
         json!([shop, london["id"], 9, 2]),
         json!([nginx, london["id"], 30, 1]),

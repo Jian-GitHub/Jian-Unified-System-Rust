@@ -108,9 +108,13 @@ impl Atlas {
     }
 }
 
+/// 入口网关：所在的命名空间与名字。
+const GATEWAY: [&str; 2] = ["istio-system", "istio-ingressgateway"];
+
 /// 日志库答的一行；数也是写成字符串的。
 #[derive(Deserialize)]
 struct Line {
+    #[serde(default)]
     upstream: String,
     client_ip: String,
     n: String,
@@ -187,8 +191,10 @@ impl Argus {
         if let Some(e) = cached() {
             return Ok(e);
         }
+        // 探针每几秒报一次数，面板与探针还不停地探测：不拿掉它们，地球上只剩自己
         let query = format!(
-            "_time:{}s {{\"k8s.namespace.name\"=\"istio-system\"}} client_ip:* | stats by (upstream, client_ip) \
+            "_time:{}s {{\"k8s.namespace.name\"=\"istio-system\"}} client_ip:* !path:=\"/agent/v1/report\" \
+             !user_agent:=\"Argus\" !user_agent:=\"argus-agent/\"* | stats by (upstream, client_ip) \
              count() n, count() if (status:>=400) bad | sort by (n) desc | limit {MOST}",
             span.span_and_step().0
         );
@@ -201,10 +207,9 @@ impl Argus {
         let told = told.await.map_err(|e: reqwest::Error| e.without_url().to_string())?;
         let (mut tally, mut seen) = (Tally::new(), HashMap::new());
         for l in told.lines().filter_map(|l| serde_json::from_str::<Line>(l).ok()) {
-            // 没有转给谁的，是找错了门，网关自己答的 404
-            let Some((ip, to)) = l.client_ip.parse().ok().zip(upstream(&l.upstream)) else {
-                continue;
-            };
+            let Ok(ip) = l.client_ip.parse() else { continue };
+            // 找错了门的，网关自己答 404；日志格式里没配 upstream 的，说不出转给了谁：都算在网关头上
+            let to = upstream(&l.upstream).unwrap_or_else(|| GATEWAY.map(str::to_owned).into());
             let cell: &mut (i64, i64) = tally.entry((to, self.atlas.place(ip, &mut seen))).or_default();
             cell.0 += l.n.parse().unwrap_or(0);
             cell.1 += l.bad.parse().unwrap_or(0);
@@ -242,7 +247,7 @@ async fn origins(State(a): State<Arc<Argus>>, me: Me, Query(q): Query<GraphReq>)
             r.try_get("place")?,
         );
         // 转给入口网关的站点，同一批请求网关也记了，而且记得更清楚
-        if v.cluster && a.config.logs_url.is_some() && v.only_to(&site, "istio-system/istio-ingressgateway") {
+        if v.cluster && a.config.logs_url.is_some() && v.only_to(&site, &GATEWAY.join("/")) {
             continue;
         }
         if let Some(country) = r.try_get::<Option<String>, _>("country")? {
@@ -267,7 +272,13 @@ async fn origins(State(a): State<Arc<Argus>>, me: Me, Query(q): Query<GraphReq>)
             Ok(e) => {
                 spots.extend(e.1.iter().map(|(id, s)| (*id, s.clone())));
                 for (((ns, name), place), (hits, bad)) in &e.0 {
-                    add(v.behind(ns, name), *place, *hits, *bad);
+                    // 没人在网格里找网关，所以它的服务对不上名字，直接认工作负载
+                    let who = if [ns, name] == GATEWAY {
+                        Node::Workload(ns.clone(), name.clone())
+                    } else {
+                        v.behind(ns, name)
+                    };
+                    add(who, *place, *hits, *bad);
                 }
             }
             // 日志库答不上来，就只有 nginx 那一半，并且说清楚

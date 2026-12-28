@@ -30,7 +30,14 @@ someone() { (: < /dev/tty) 2>/dev/null; }
 panel() {
   bearer=$1; shift
   printf 'header = "Authorization: Bearer %s"\n' "$bearer" |
-    curl -sS -K - --max-time 20 -o "$tmp/reply" -w '%{http_code}' "$@" || true
+    curl -sS -K - --max-time 20 -D "$tmp/head" -o "$tmp/reply" -w '%{http_code}' "$@" || true
+}
+# 上一次请求是不是被 Cloudflare 拦下的：它会写 cf-mitigated，这时请求根本没到面板，重试也没用。
+# 探针以后的上报走同一条路，所以要先放行，装上才有意义。
+unblocked() {
+  grep -qi '^cf-mitigated:' "$tmp/head" 2>/dev/null || return 0
+  ip=$(curl -s --max-time 10 "$1/cdn-cgi/trace" 2>/dev/null | sed -n 's/^ip=\([0-9a-fA-F.:]*\)$/\1/p')
+  die "Cloudflare blocked this server before it reached the panel (usually Bot Fight Mode). Allow its address ${ip:-(its public IP)} in Cloudflare: Security > WAF > Tools > IP Access Rules, then run the same command again"
 }
 nginx_conf() {
   for f in /www/server/nginx/conf/nginx.conf /etc/nginx/nginx.conf /usr/local/nginx/conf/nginx.conf; do
@@ -59,7 +66,9 @@ asked=
 if [ -z "$key" ] && [ -f "$ENV" ]; then
   old=$(sed -n 's/^ARGUS_KEY=//p' "$ENV")
   url=$(sed -n 's/^ARGUS_URL=//p' "$ENV")
-  case "$(panel "$old" "$url/agent/v1/key")" in
+  status=$(panel "$old" "$url/agent/v1/key")
+  unblocked "$url"
+  case "$status" in
     204) key=$old ARGUS_URL=$url; echo "argus-agent: already on the panel, upgrading" ;;
     401) echo "argus-agent: the panel no longer knows this machine, adding it again" ;;
     # 旧面板没有这个入口，或面板此刻不在：密钥照旧，只升级
@@ -87,6 +96,7 @@ if [ -z "$key" ]; then
   case "$token" in '' | *[!A-Za-z0-9._-]*) die "that does not look like a token" ;; esac
   name=$(uname -n | tr -cd 'A-Za-z0-9._-')
   status=$(panel "$token" -H 'content-type: application/json' -d "{\"name\":\"$name\"}" "$ARGUS_URL/agent/v1/enroll")
+  unblocked "$ARGUS_URL"
   case "$status" in
     200) ;;
     401) die "the token is invalid, expired or revoked; create a new one in Apollo" ;;
@@ -136,8 +146,10 @@ esac
 
 file=argus-agent-$arch-linux.tar.gz
 for f in "$file" "$file.sha256"; do
-  curl -fsSL --connect-timeout 15 --max-time 300 --retry 3 -o "$tmp/$f" "$ARGUS_URL/agent/v1/download/$f" ||
-    die "cannot download the agent from $ARGUS_URL. This machine is already registered: run the same command again, no token needed"
+  curl -fsSL --connect-timeout 15 --max-time 300 --retry 3 -D "$tmp/head" -o "$tmp/$f" "$ARGUS_URL/agent/v1/download/$f" || {
+    unblocked "$ARGUS_URL"
+    die "cannot download the agent from $ARGUS_URL. The key is saved: run the same command again to continue"
+  }
 done
 (cd "$tmp" && sha256sum -c "$file.sha256" >/dev/null) || die "checksum mismatch; try again in a minute"
 tar -xzf "$tmp/$file" -C "$tmp" argus-agent

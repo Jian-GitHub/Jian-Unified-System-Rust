@@ -1,7 +1,7 @@
-//! 请求从哪里来。两个来处：各台机器的 nginx（探针报来网段与次数，查出城市后存库），和集群的入口网关
-//! （访问日志在 VictoriaLogs 里，用时现查，只给集群的主人）。访客的地址只在内存里停留到查完为止，不存、不写日志、不给界面。
+//! 请求从哪里来。三个来处：各台机器的 nginx（探针报来网段与次数，查出城市后存库），集群的入口网关
+//! （访问日志在 VictoriaLogs 里，用时现查，只给集群的主人），和 Cloudflare 的统计（`cloudflare.rs`，定时取来存库）。访客的地址只在内存里停留到查完为止，不存、不写日志、不给界面。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use sqlx::Row;
 
 use crate::session::Me;
-use crate::traffic::{GraphReq, Span};
+use crate::traffic::{GraphReq, Span, View};
 use crate::{Argus, now};
 
 /// 库里的一格是五分钟。
@@ -29,6 +29,8 @@ const FRESH: Duration = Duration::from_secs(30);
 const NOWHERE: i64 = 0;
 const INSIDE: i64 = -1;
 const RELAYED: i64 = -2;
+/// 只知道国家的，编号从这里往上排。
+const LANDS: i64 = 2_000_000_000;
 /// 一次最多从日志库取这么多个（服务, 地址）；多的那些是零头。
 const MOST: usize = 5000;
 
@@ -41,7 +43,7 @@ pub fn routes() -> Router<Arc<Argus>> {
 
 /// 地球上的一个地方。
 #[derive(Clone)]
-struct Spot {
+pub(crate) struct Spot {
     id: i64,
     country: String,
     names: Value,
@@ -101,6 +103,24 @@ impl Atlas {
         }
     }
 
+    /// 查不出城市时，画在它说的那个国家（编号由国家码算出，不与 GeoNames 的撞）。
+    pub(crate) fn place_or_land(&self, ip: IpAddr, land: &str, seen: &mut HashMap<i64, Spot>) -> i64 {
+        let id = self.place(ip, seen);
+        let (NOWHERE, &[a @ b'A'..=b'Z', b @ b'A'..=b'Z']) = (id, land.as_bytes()) else {
+            return id;
+        };
+        let Some((lat, lon)) = capital(land) else { return id };
+        let id = LANDS + i64::from(a) * 256 + i64::from(b);
+        seen.entry(id).or_insert_with(|| Spot {
+            id,
+            country: land.to_owned(),
+            names: json!({}),
+            lat,
+            lon,
+        });
+        id
+    }
+
     /// 经 Cloudflare 来的这个请求，来客在哪个国家的哪里。
     pub(crate) fn visitor(&self, headers: &HeaderMap) -> Option<Home> {
         let ip = headers.get("cf-connecting-ip")?.to_str().ok()?.parse().ok()?;
@@ -153,7 +173,74 @@ fn upstream(cluster: &str) -> Option<(String, String)> {
     Some((ns.to_owned(), name.to_owned()))
 }
 
+impl Spot {
+    /// 从连着 `argus.place` 查出的一行里读；说不出地方的没有。
+    fn read(id: i64, r: &sqlx::postgres::PgRow) -> sqlx::Result<Option<Self>> {
+        let Some(country) = r.try_get("country")? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            id,
+            country,
+            names: r.try_get("names")?,
+            lat: r.try_get::<f32, _>("lat")?.into(),
+            lon: r.try_get::<f32, _>("lon")?.into(),
+        }))
+    }
+}
+
+/// Cloudflare 说的那一份。
+#[derive(Default)]
+struct Told {
+    hits: Vec<(Node, i64, (i64, i64))>,
+    spots: HashMap<i64, Spot>,
+    /// 这些 nginx 站点由它来说。
+    sites: HashSet<Node>,
+    /// 接上了没有、取到哪里、有什么毛病。
+    link: Value,
+}
+
 impl Argus {
+    /// 这个域名由入口网关来说：它记得一次不落。
+    pub(crate) fn gate_tells(&self, v: &View, host: &str) -> bool {
+        v.cluster && self.config.logs_url.is_some() && v.gated(host)
+    }
+
+    async fn domains(&self, owner: i64, from: i64, v: &View) -> AppResult<Told> {
+        let Some(link) = crate::cloudflare::link(self, owner).await? else {
+            return Ok(Told::default());
+        };
+        let sites = crate::cloudflare::sites(self, owner).await?;
+        let rows = sqlx::query(
+            "SELECT d.host, d.place, sum(d.hits)::bigint AS hits, sum(d.bad)::bigint AS bad, p.country, p.names, p.lat, p.lon
+             FROM argus.domain d LEFT JOIN argus.place p ON p.id = d.place
+             WHERE d.owner_id = $1 AND d.at > to_timestamp($2)
+             GROUP BY d.host, d.place, p.id",
+        )
+        .bind(owner)
+        .bind((from - CELL_S) as f64)
+        .fetch_all(&self.db)
+        .await?;
+        let mut told = Told {
+            link: json!({ "problem": link.problem, "synced": link.synced }),
+            ..Told::default()
+        };
+        for r in &rows {
+            let (host, place): (String, i64) = (r.try_get("host")?, r.try_get("place")?);
+            if link.skip.contains(&host) || self.gate_tells(v, &host) {
+                continue;
+            }
+            let site = sites.get(&host).cloned();
+            told.sites.extend(site.clone());
+            if let Some(s) = Spot::read(place, r)? {
+                told.spots.insert(place, s);
+            }
+            let sums = (r.try_get("hits")?, r.try_get("bad")?);
+            told.hits.push((site.unwrap_or(Node::Domain(host)), place, sums));
+        }
+        Ok(told)
+    }
+
     /// 存下探针报来的来处。站点的名字不可全信，写不进网址的不要。
     pub(crate) async fn record_callers(&self, server: i64, callers: Vec<Callers>, t: i64) -> sqlx::Result<()> {
         let (mut cells, mut seen) = (Tally::<String>::new(), HashMap::new());
@@ -168,19 +255,7 @@ impl Argus {
         if cells.is_empty() {
             return Ok(());
         }
-        let spots: Vec<Spot> = seen.into_values().collect();
-        sqlx::query(
-            "INSERT INTO argus.place (id, country, names, lat, lon)
-             SELECT * FROM unnest($1::bigint[], $2::text[], $3::jsonb[], $4::float8[], $5::float8[])
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(spots.iter().map(|s| s.id).collect::<Vec<_>>())
-        .bind(spots.iter().map(|s| &s.country[..]).collect::<Vec<_>>())
-        .bind(spots.iter().map(|s| s.names.clone()).collect::<Vec<_>>())
-        .bind(spots.iter().map(|s| s.lat).collect::<Vec<_>>())
-        .bind(spots.iter().map(|s| s.lon).collect::<Vec<_>>())
-        .execute(&self.db)
-        .await?;
+        self.save_places(seen).await?;
         let (keys, sums): (Vec<_>, Vec<_>) = cells.into_iter().unzip();
         sqlx::query(
             "INSERT INTO argus.origin AS o (server_id, at, site, place, hits, bad)
@@ -195,6 +270,23 @@ impl Argus {
         .bind(keys.iter().map(|k| k.1).collect::<Vec<_>>())
         .bind(sums.iter().map(|s| s.0).collect::<Vec<_>>())
         .bind(sums.iter().map(|s| s.1).collect::<Vec<_>>())
+        .execute(&self.db)
+        .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn save_places(&self, seen: HashMap<i64, Spot>) -> sqlx::Result<()> {
+        let spots: Vec<Spot> = seen.into_values().collect();
+        sqlx::query(
+            "INSERT INTO argus.place (id, country, names, lat, lon)
+             SELECT * FROM unnest($1::bigint[], $2::text[], $3::jsonb[], $4::float8[], $5::float8[])
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(spots.iter().map(|s| s.id).collect::<Vec<_>>())
+        .bind(spots.iter().map(|s| &s.country[..]).collect::<Vec<_>>())
+        .bind(spots.iter().map(|s| s.names.clone()).collect::<Vec<_>>())
+        .bind(spots.iter().map(|s| s.lat).collect::<Vec<_>>())
+        .bind(spots.iter().map(|s| s.lon).collect::<Vec<_>>())
         .execute(&self.db)
         .await?;
         Ok(())
@@ -248,7 +340,10 @@ impl Argus {
 
 /// 谁（图上的点）从哪里来了多少次。界面要按服务器、命名空间、服务筛选，所以不在这里合并。
 async fn origins(State(a): State<Arc<Argus>>, me: Me, Query(q): Query<GraphReq>) -> AppResult<Data<Value>> {
-    let v = a.view(me.owner, q.range).await?;
+    // 图只用来认人，一个月的图没有那么多数据可画
+    let v = a
+        .view(me.owner, if q.range == Span::Month { Span::Week } else { q.range })
+        .await?;
     let (at, seconds) = (now(), q.range.span_and_step().0);
     let rows = sqlx::query(
         "SELECT o.server_id, o.site, o.place, sum(o.hits)::bigint AS hits, sum(o.bad)::bigint AS bad, p.country, p.names, p.lat, p.lon
@@ -261,6 +356,7 @@ async fn origins(State(a): State<Arc<Argus>>, me: Me, Query(q): Query<GraphReq>)
     .bind((at - seconds - CELL_S) as f64)
     .fetch_all(&a.db)
     .await?;
+    let mut told = a.domains(me.owner, at - seconds, &v).await?;
     let (mut tally, mut spots) = (Tally::<Node>::new(), HashMap::<i64, Spot>::new());
     let mut add = |who: Node, place: i64, hits: i64, bad: i64| {
         let cell = tally.entry((who, place)).or_default();
@@ -275,22 +371,19 @@ async fn origins(State(a): State<Arc<Argus>>, me: Me, Query(q): Query<GraphReq>)
         if v.cluster && a.config.logs_url.is_some() && v.only_to(&site, &GATEWAY.join("/")) {
             continue;
         }
-        if let Some(country) = r.try_get::<Option<String>, _>("country")? {
-            let (lat, lon) = (r.try_get::<f32, _>("lat")?.into(), r.try_get::<f32, _>("lon")?.into());
-            let names = r.try_get("names")?;
-            spots.insert(
-                place,
-                Spot {
-                    id: place,
-                    country,
-                    names,
-                    lat,
-                    lon,
-                },
-            );
+        // Cloudflare 说得出这个站点的来处，就用它的：它看得更全，也有我们装上之前的
+        if told.sites.contains(&site) {
+            continue;
+        }
+        if let Some(s) = Spot::read(place, r)? {
+            spots.insert(place, s);
         }
         add(site, place, r.try_get("hits")?, r.try_get("bad")?);
     }
+    for (who, place, (hits, bad)) in told.hits.drain(..) {
+        add(who, place, hits, bad);
+    }
+    spots.extend(told.spots.drain());
     let mut partial = false;
     if v.cluster {
         match a.entry(q.range).await {
@@ -319,7 +412,7 @@ async fn origins(State(a): State<Arc<Argus>>, me: Me, Query(q): Query<GraphReq>)
     let index: HashMap<&Node, usize> = who.iter().enumerate().map(|(i, n)| (*n, i)).collect();
     let homes = w.servers.values().filter(|s| s.owner == me.owner);
     Ok(Data(json!({
-        "at": at, "configured": a.atlas.geo.is_some(), "partial": partial,
+        "at": at, "configured": a.atlas.geo.is_some(), "partial": partial, "cloudflare": told.link,
         "nodes": who.iter().map(|n| v.describe(&w, n)).collect::<Vec<_>>(),
         "places": spots.values().map(|s| json!({ "id": s.id, "country": s.country, "names": s.names, "lat": s.lat, "lon": s.lon })).collect::<Vec<_>>(),
         "homes": homes.filter_map(|s| s.home().map(|(lat, lon)| json!({ "name": s.name, "lat": lat, "lon": lon }))).collect::<Vec<_>>(),

@@ -18,6 +18,7 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 
 use crate::alias::tests::aliases_show_everywhere;
+use crate::cloudflare::tests::{cloudflare, domains_have_origins};
 use crate::phone::tests::{on_phone, phone_edits, sign_in, sign_in_here};
 use crate::{Argus, Config, now, random_hex};
 
@@ -146,6 +147,10 @@ fn kubernetes() -> Router {
     Router::new()
         .route("/api/v1/pods", get(move || async move { axum::Json(list) }))
         .route("/api/v1/services", get(move || async move { axum::Json(services) }))
+        .route("/apis/networking.istio.io/v1/virtualservices", get(async || {
+            let route = |host: &str, gate: &str| json!({ "spec": { "hosts": [host], "gateways": [gate] } });
+            axum::Json(json!({ "items": [route("*.a.test", "edge/public"), route("blog.test", "mesh"), { "spec": { "hosts": ["blog.test"] } }] }))
+        }))
 }
 
 pub(crate) struct Browser {
@@ -428,6 +433,7 @@ async fn the_whole_story() {
         agent_dir: agent_dir.to_str().unwrap().into(),
         metrics_url: Some(prometheus),
         logs_url: Some(serve(logs()).await),
+        cloudflare_url: serve(cloudflare()).await,
         geoip: Some(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/GeoLite2-City-Test.mmdb").into()),
         kubernetes_url: Some(kubernetes),
         language: "zh".into(),
@@ -843,6 +849,7 @@ async fn the_whole_story() {
     let theirs = stranger.get("/api/v1/traffic/origins?range=1h").await;
     assert_eq!((&theirs["hits"], &theirs["homes"]), (&json!([]), &json!([])));
 
+    domains_have_origins(&a, &b, &stranger, &site).await;
     aliases_show_everywhere(&b, &stranger, server, service, &site).await;
 
     // ── 外人：看不到、改不动，也不能借面板伸手进内网 ──

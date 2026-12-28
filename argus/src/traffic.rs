@@ -45,6 +45,9 @@ pub(crate) enum Span {
     Day,
     #[serde(rename = "7d")]
     Week,
+    /// 只有“从哪里来”用得到，别的没留这么久。
+    #[serde(rename = "30d")]
+    Month,
 }
 
 impl Span {
@@ -56,6 +59,7 @@ impl Span {
             Self::Hours => (6 * 3600, 180),
             Self::Day => (86_400, 600),
             Self::Week => (7 * 86_400, 3600),
+            Self::Month => (30 * 86_400, 14_400),
         }
     }
 }
@@ -73,6 +77,8 @@ pub(crate) struct View {
     /// k8s 答不上来就是 None。
     pods: Option<Vec<Pod>>,
     places: Places,
+    /// 入口网关替哪些域名开着门；可能是 `*.example.com`。
+    gated: Vec<String>,
 }
 
 pub struct Mesh {
@@ -195,7 +201,7 @@ impl Argus {
         let cluster = self.owns_cluster(owner);
         let kube = || self.mesh.kube.as_ref().filter(|_| cluster);
         let warn = |what: &'static str| move |e: &anyhow::Error| tracing::warn!(error = %e, "listing {what} failed");
-        let (raw, pods, services) = tokio::join!(
+        let (raw, pods, services, gated) = tokio::join!(
             async {
                 match self.config.metrics_url {
                     Some(_) if cluster => self.raw("", seconds, None).await,
@@ -204,6 +210,7 @@ impl Argus {
             },
             async { kube()?.pods().await.inspect_err(warn("pods")).ok() },
             async { kube()?.services().await.inspect_err(warn("services")).ok() },
+            async { kube()?.gated().await.inspect_err(warn("virtual services")).ok() },
         );
         let raw = raw.map_err(unreachable)?;
         let mut known = mesh::aliases(&[&raw.requests[..], &raw.bytes].concat());
@@ -230,6 +237,7 @@ impl Argus {
             edges,
             known,
             pods,
+            gated: gated.unwrap_or_default(),
         });
         let mut views = self.mesh.views.lock().expect("not poisoned");
         views.retain(|_, v| v.made.elapsed() < FRESH);
@@ -245,7 +253,7 @@ fn unreachable(e: String) -> AppError {
 
 // ───────────────────────────── 查 k8s ─────────────────────────────
 
-/// 只读的 k8s 客户端，只会两件事：列出 Pod、列出 Service。
+/// 只读的 k8s 客户端，只会三件事：列出 Pod、Service 与 VirtualService。
 struct Kube {
     http: reqwest::Client,
     base: String,
@@ -300,22 +308,47 @@ impl Kube {
     async fn pods(&self) -> anyhow::Result<Vec<Pod>> {
         // 跑完的 Pod 记录会越积越多，在服务器那边就滤掉
         let list: PodList = self
-            .list("pods?fieldSelector=status.phase!%3DSucceeded,status.phase!%3DFailed")
+            .list("api/v1/pods?fieldSelector=status.phase!%3DSucceeded,status.phase!%3DFailed")
             .await?;
         Ok(list.items.into_iter().map(Pod::from).collect())
     }
 
     async fn services(&self) -> anyhow::Result<ServiceList> {
-        self.list("services").await
+        self.list("api/v1/services").await
+    }
+
+    /// 挂在网关上的路由写着的域名；只在网格里头用的（没写 `gateways`，或写的是 `mesh`）不算。
+    async fn gated(&self) -> anyhow::Result<Vec<String>> {
+        let list: RouteList = self.list("apis/networking.istio.io/v1/virtualservices").await?;
+        let open = list.items.into_iter().map(|r| r.spec);
+        let open = open.filter(|s| s.gateways.iter().any(|g| g != "mesh"));
+        Ok(open.flat_map(|s| s.hosts).collect())
     }
 
     async fn list<T: serde::de::DeserializeOwned>(&self, what: &str) -> anyhow::Result<T> {
-        let mut req = self.http.get(format!("{}/api/v1/{what}", self.base));
+        let mut req = self.http.get(format!("{}/{what}", self.base));
         if let Some(path) = self.token {
             req = req.bearer_auth(tokio::fs::read_to_string(path).await?.trim());
         }
         Ok(req.send().await?.error_for_status()?.json().await?)
     }
+}
+
+/// Istio 的 VirtualService，只写出用得到的字段。
+#[derive(Deserialize)]
+struct RouteList {
+    items: Vec<Route>,
+}
+#[derive(Deserialize)]
+struct Route {
+    spec: RouteSpec,
+}
+#[derive(Deserialize)]
+struct RouteSpec {
+    #[serde(default)]
+    hosts: Vec<String>,
+    #[serde(default)]
+    gateways: Vec<String>,
 }
 
 /// k8s 的 Pod，只写出用得到的字段。
@@ -458,6 +491,14 @@ impl View {
         out.peek().is_some() && out.all(|e| e.to == to)
     }
 
+    /// 入口网关替这个域名开着门。
+    pub(crate) fn gated(&self, host: &str) -> bool {
+        self.gated.iter().any(|g| match g.strip_prefix('*') {
+            Some(rest) => rest.is_empty() || host.ends_with(rest),
+            None => g == host,
+        })
+    }
+
     fn pods_of<'a>(&'a self, n: &'a Node) -> impl Iterator<Item = &'a Pod> {
         self.pods
             .iter()
@@ -490,6 +531,7 @@ impl View {
         // 在哪几台机器上：没登记进面板的集群节点，用它在集群里的名字
         let on: BTreeSet<&str> = match server {
             Some(at) => [named(at)].into(),
+            None if matches!(n, Node::Domain(_)) => ["Cloudflare"].into(),
             None => pods
                 .iter()
                 .filter(|p| !p.node.is_empty())
@@ -558,7 +600,7 @@ fn matchers(n: &Node, side: &str, known: &Aliases) -> Vec<String> {
         Node::Service(_, s) | Node::Outside(s) => vec![service(s)],
         Node::Unknown if side == "source" => vec!["source_workload=\"unknown\"".into()],
         // 不在 Istio 的指标里
-        Node::Site(..) | Node::Port(..) | Node::Visitors => vec![],
+        Node::Site(..) | Node::Port(..) | Node::Visitors | Node::Domain(_) => vec![],
         Node::Unknown => vec!["destination_workload=\"unknown\", destination_service_name=~\"unknown|\"".into()],
     }
 }

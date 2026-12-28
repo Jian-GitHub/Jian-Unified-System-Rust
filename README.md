@@ -232,6 +232,7 @@ state_secret = "…"                                      # 至少 32 个字符
 cluster_owner = 1                                       # 这个集群是哪个 Apollo 账户的：只有他看得到集群的流量、能探测内网
 metrics_url = "http://victoria-metrics.observability:8428"   # 可选：开启“指标”探测与流量页
 logs_url = "http://victoria-logs.observability:9428"         # 可选：入口网关的访客来自哪里（流量页的地球）
+# 不经过 nginx 与网关的域名，来处由每人在网页设置里接上自己的 Cloudflare，不用在这里配
 geoip = "/usr/share/geoip/GeoLite2-City.mmdb"           # 可选：把地址换成国家与城市；不给就没有地球
 language = "zh"                                         # Webhook 与邮件的语言（zh en ja ko）；手机按应用自己的
 utc_offset_minutes = 720                                # 通知里的时区

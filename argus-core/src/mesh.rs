@@ -46,6 +46,8 @@ pub enum Node {
     Port(i64, String),
     /// nginx 前面的来客。
     Visitors,
+    /// Cloudflare 上的一个域名：请求不经过 nginx 与网格，只有它说得出来处，所以只在“从哪里来”里出现。
+    Domain(String),
 }
 
 impl Node {
@@ -58,6 +60,7 @@ impl Node {
             Self::Site(at, n) => format!("web:{at}/{n}"),
             Self::Port(at, n) => format!("port:{at}/{n}"),
             Self::Visitors => "visitors".into(),
+            Self::Domain(h) => format!("cf:{h}"),
         }
     }
 
@@ -81,6 +84,9 @@ impl Node {
         if let Some(s) = id.strip_prefix("port:") {
             return local(s).map(|(at, n)| Self::Port(at, n));
         }
+        if let Some(h) = id.strip_prefix("cf:") {
+            return name(h).map(Self::Domain);
+        }
         if let Some(h) = id.strip_prefix("out:") {
             return name(h).map(Self::Outside);
         }
@@ -99,13 +105,14 @@ impl Node {
             Self::Site(..) => "site",
             Self::Port(..) => "port",
             Self::Visitors => "visitors",
+            Self::Domain(_) => "domain",
         }
     }
 
     pub fn place(&self) -> (&str, &str) {
         match self {
             Self::Workload(ns, n) | Self::Service(ns, n) => (ns, n),
-            Self::Outside(h) | Self::Site(_, h) | Self::Port(_, h) => ("", h),
+            Self::Outside(h) | Self::Site(_, h) | Self::Port(_, h) | Self::Domain(h) => ("", h),
             Self::Unknown | Self::Visitors => ("", ""),
         }
     }

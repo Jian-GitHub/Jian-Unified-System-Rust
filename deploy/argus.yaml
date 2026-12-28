@@ -14,13 +14,15 @@ kind: ServiceAccount
 metadata: { name: argus, namespace: jus }
 ---
 # 流量页要知道每个工作负载有几个副本、重启过几次、跑的什么镜像；nginx 转给集群 IP 或 NodePort 的请求，要认出后面是谁。
-# 只给列出 Pod 与 Service 两个权限，不能看日志、不能进容器、读不到 Secret。
+# 哪些域名从入口网关进来（VirtualService），Cloudflare 那边就不再算一遍。
+# 只给列出这三样的权限，不能看日志、不能进容器、读不到 Secret。
 # Pod 的定义里可能写着明文环境变量，后端不解析也不外传（argus/src/traffic.rs 的 Pod）。
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata: { name: argus-read }
 rules:
   - { apiGroups: [""], resources: [pods, services], verbs: [list] }
+  - { apiGroups: [networking.istio.io], resources: [virtualservices], verbs: [list] }
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

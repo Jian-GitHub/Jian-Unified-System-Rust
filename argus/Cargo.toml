@@ -19,6 +19,7 @@ argus-agent.workspace = true
 hermes = { workspace = true, features = ["telemetry"] }
 jus-kernel.workspace = true
 jus-contracts.workspace = true
+aes-gcm.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 base64.workspace = true

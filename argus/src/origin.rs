@@ -121,9 +121,13 @@ struct Line {
     bad: String,
 }
 
-/// `outbound|8080||shop.jus.svc.cluster.local` → (`jus`, `shop`)
+/// `outbound|8080||shop.jus.svc.cluster.local;` → (`jus`, `shop`)；末尾的分号是 Istio 加的，新旧版本不一样。
 fn upstream(cluster: &str) -> Option<(String, String)> {
-    let host = cluster.rsplit('|').next()?.strip_suffix(".svc.cluster.local")?;
+    let host = cluster
+        .trim_end_matches(';')
+        .rsplit('|')
+        .next()?
+        .strip_suffix(".svc.cluster.local")?;
     let (name, ns) = host.split_once('.')?;
     Some((ns.to_owned(), name.to_owned()))
 }
@@ -311,6 +315,7 @@ mod tests {
     fn gateway_upstreams_name_a_service() {
         let shop = upstream("outbound|8080||shop.jus.svc.cluster.local");
         assert_eq!(shop, Some(("jus".into(), "shop".into())));
+        assert_eq!(upstream("outbound|8080||shop.jus.svc.cluster.local;"), shop);
         assert_eq!(upstream("BlackHoleCluster"), None);
         assert_eq!(upstream("outbound|443||example.com"), None);
     }

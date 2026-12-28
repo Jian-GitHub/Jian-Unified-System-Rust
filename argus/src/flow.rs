@@ -114,8 +114,12 @@ fn logs() -> Router {
         let row = |to: &str, ip: &str, n: &str, bad: &str| {
             json!({ "upstream": to, "client_ip": ip, "n": n, "bad": bad }).to_string() + "\n"
         };
-        row("outbound|8080||shop-api.jus.svc.cluster.local", "81.2.69.142", "9", "2")
-            + &row("outbound|8080||shop-api.jus.svc.cluster.local", "10.0.0.1", "1", "0")
+        row(
+            "outbound|8080||shop-api.jus.svc.cluster.local;",
+            "81.2.69.142",
+            "9",
+            "2",
+        ) + &row("outbound|8080||shop-api.jus.svc.cluster.local", "10.0.0.1", "1", "0")
             + &row("-", "81.2.69.142", "4", "4")
     }
     Router::new().route("/select/logsql/query", post(answer))

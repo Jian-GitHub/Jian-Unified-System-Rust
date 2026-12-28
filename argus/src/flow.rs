@@ -106,6 +106,21 @@ fn prometheus() -> Router {
         .route("/api/v1/query_range", post(answer))
 }
 
+/// VictoriaLogs 的替身：伦敦来了 9 次（2 次没答好），内网 1 次，还有 4 次找错了门。
+fn logs() -> Router {
+    async fn answer(body: String) -> String {
+        let q: HashMap<String, String> = url::form_urlencoded::parse(body.as_bytes()).into_owned().collect();
+        assert!(q["query"].starts_with("_time:3600s "), "{}", q["query"]);
+        let row = |to: &str, ip: &str, n: &str, bad: &str| {
+            json!({ "upstream": to, "client_ip": ip, "n": n, "bad": bad }).to_string() + "\n"
+        };
+        row("outbound|8080||shop-api.jus.svc.cluster.local", "81.2.69.142", "9", "2")
+            + &row("outbound|8080||shop-api.jus.svc.cluster.local", "10.0.0.1", "1", "0")
+            + &row("-", "81.2.69.142", "4", "4")
+    }
+    Router::new().route("/select/logsql/query", post(answer))
+}
+
 fn kubernetes() -> Router {
     let pod = |name: &str, kind: &str, owner: &str, ready: bool| {
         json!({
@@ -404,6 +419,8 @@ async fn the_whole_story() {
         cluster_owner: Some(me),
         agent_url: "https://api.a.test".into(),
         metrics_url: Some(prometheus),
+        logs_url: Some(serve(logs()).await),
+        geoip: Some(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/GeoLite2-City-Test.mmdb").into()),
         kubernetes_url: Some(kubernetes),
         language: "zh".into(),
         utc_offset_minutes: 780,
@@ -695,7 +712,13 @@ async fn the_whole_story() {
     assert_eq!(b.get("/api/v1/phones").await["phones"], json!([]));
 
     // ── 事件的详情 ──
-    let first = b.get("/api/v1/incidents").await["past"][0].clone();
+    let all = b.get("/api/v1/incidents").await;
+    let first = all["past"][0].clone();
+    assert_eq!(all["total"], all["past"].as_array().unwrap().len());
+    let one = b.get("/api/v1/incidents?page=1&size=1").await;
+    assert_eq!((&one["past"], &one["more"]), (&json!([first]), &json!(false)));
+    let none = b.get("/api/v1/incidents?page=2&size=1").await;
+    assert_eq!((&none["past"], &none["total"]), (&json!([]), &json!(1)));
     assert_eq!(b.get(&format!("/api/v1/incidents/{}", first["id"])).await, first);
     assert_eq!(
         b.call("GET", "/api/v1/incidents/0", None).await.status,
@@ -707,6 +730,12 @@ async fn the_whole_story() {
     let mut body = report(0, 500, json!([]));
     body["web"] = json!([hit("shop.test:30080", 200, 3600), hit("localhost:3000", 502, 7200), hit("", 404, 36),
                          hit("bad\"target", 404, 36), { "site": "a b", "code": 200, "n": 1, "bytes": 1 }]);
+    let from = |site: &str, block: &str, n: u64| json!({ "site": site, "block": block, "n": n, "bad": 1 });
+    body["callers"] = json!([
+        from("shop.test", "81.2.69.160", 30),
+        from("shop.test", "172.68.1.0", 5),
+        from("a b", "81.2.69.0", 1)
+    ]);
     assert_eq!(agent(&app, &key, body).await.status, StatusCode::OK);
     let g = b.get("/api/v1/traffic?range=1h").await;
     let edges = g["edges"].as_array().unwrap();
@@ -765,6 +794,40 @@ async fn the_whole_story() {
     assert_eq!(line["edge"]["codes"], json!({ "200": 9.0, "503": 1.0 }));
     let bad = b.call("GET", "/api/v1/traffic/node?id=jus/a%22b&range=1h", None).await;
     assert_eq!(bad.status, StatusCode::NOT_FOUND);
+
+    // ── 从哪里来 ──
+    let o = b.get("/api/v1/traffic/origins?range=1h").await;
+    let london = &o["places"][0];
+    assert_eq!(
+        (o["places"].as_array().unwrap().len(), &london["country"]),
+        (1, &json!("GB")),
+        "{o}"
+    );
+    assert_eq!(
+        (&london["names"]["en"], &london["names"]["ja"]),
+        (&json!("London"), &json!("ロンドン"))
+    );
+    let who = |id: &str| {
+        o["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|n| n["id"] == id)
+            .unwrap()
+    };
+    let (shop, nginx) = (who("jus/shop"), who(&site));
+    let mut hits = o["hits"].as_array().unwrap().clone();
+    hits.sort_by_key(|h| h[2].as_i64());
+    let want = [
+        json!([shop, -1, 1, 0]),
+        json!([nginx, -2, 5, 1]),
+        json!([shop, london["id"], 9, 2]),
+        json!([nginx, london["id"], 30, 1]),
+    ];
+    assert_eq!(hits, want, "Cloudflare 的机房与内网不算地方");
+    assert!(!o.to_string().contains("81.2.69"), "访客的地址不给界面");
+    let theirs = stranger.get("/api/v1/traffic/origins?range=1h").await;
+    assert_eq!((&theirs["hits"], &theirs["homes"]), (&json!([]), &json!([])));
 
     aliases_show_everywhere(&b, &stranger, server, service, &site).await;
 

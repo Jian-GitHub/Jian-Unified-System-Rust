@@ -217,6 +217,7 @@ dependencies = [
  "http-body-util",
  "jus-contracts",
  "jus-kernel",
+ "maxminddb",
  "rand_core 0.6.4",
  "reqwest",
  "russh",

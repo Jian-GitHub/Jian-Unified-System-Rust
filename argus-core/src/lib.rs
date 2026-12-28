@@ -153,6 +153,8 @@ pub struct Report {
     pub probes: Vec<Probe>,
     /// 上次上报以来 nginx 接待了谁；没有开启就一直是空的。
     pub web: Vec<nginx::Hits>,
+    /// 同一段时间里，他们从哪些网段来。
+    pub callers: Vec<nginx::Callers>,
     /// 手里这份任务表的版本；面板据此决定要不要重发。
     pub tasks_rev: u64,
 }

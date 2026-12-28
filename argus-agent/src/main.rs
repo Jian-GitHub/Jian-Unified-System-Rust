@@ -7,7 +7,7 @@
 //! 两项必填、一项可选，用环境变量给（命令行参数会出现在进程列表里）：
 //!   ARGUS_URL  面板 API 的地址，例如 https://argus.example.com
 //!   ARGUS_KEY  这台机器的密钥，登记时由面板给出，只出现一次
-//!   ARGUS_NGINX  可选：nginx.conf 的路径。给了就汇总各站点的访问日志（只报次数与字节，不报访客与路径）
+//!   ARGUS_NGINX  可选：nginx.conf 的路径。给了就汇总各站点的访问日志（只报次数、字节与来客的网段，不报完整地址与路径）
 //!
 //! 只往外连，不监听端口；面板派来的只有“探测这个地址”，没有执行命令的能力，密钥泄漏也换不来一个 shell。
 
@@ -77,11 +77,13 @@ async fn main() -> anyhow::Result<()> {
             _ = &mut quit => return Ok(()),
         }
         desk.work();
+        let (hits, callers) = web.as_mut().map(nginx::Nginx::collect).unwrap_or_default();
         let report = Report {
             host: want_host.then(|| machine.host()),
             state: machine.state(),
             probes: desk.outgoing(),
-            web: web.as_mut().map(nginx::Nginx::collect).unwrap_or_default(),
+            web: hits,
+            callers,
             tasks_rev: desk.rev,
         };
         match send(&http, &url, &key, &report).await {

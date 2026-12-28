@@ -397,10 +397,14 @@ impl Argus {
 
 #[derive(Deserialize)]
 struct Page {
+    /// 接着这一条往前取 50 条（旧版应用这样翻）。
     before: Option<i64>,
+    /// 第几页，从 1 起；每页 `size` 条。
+    page: Option<i64>,
+    size: Option<i64>,
 }
 
-/// 事件，未结束的在最前，其余新的在前；每页 50 条，用最后一条的 id 翻页。
+/// 事件，未结束的在最前，其余新的在前。
 const INCIDENT: &str = "SELECT id, kind, subject_id, subject, metric, above, value, detail,
     extract(epoch FROM opened_at)::bigint AS opened, extract(epoch FROM closed_at)::bigint AS closed
     FROM argus.incident";
@@ -433,6 +437,8 @@ async fn incident(State(a): State<Arc<Argus>>, me: Me, Path(id): Path<i64>) -> A
 }
 
 async fn incidents(State(a): State<Arc<Argus>>, me: Me, Query(q): Query<Page>) -> AppResult<Data<Value>> {
+    let size = q.size.unwrap_or(50).clamp(1, 100);
+    let skip = q.page.map_or(0, |p| (p.clamp(1, 1 << 32) - 1) * size);
     let open = match q.before {
         None => {
             sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -445,17 +451,27 @@ async fn incidents(State(a): State<Arc<Argus>>, me: Me, Query(q): Query<Page>) -
         Some(_) => Vec::new(),
     };
     let past = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "{INCIDENT} WHERE owner_id = $2 AND closed_at IS NOT NULL AND ($1::bigint IS NULL OR id < $1) ORDER BY id DESC LIMIT 51"
+        "{INCIDENT} WHERE owner_id = $2 AND closed_at IS NOT NULL AND ($1::bigint IS NULL OR id < $1)
+         ORDER BY id DESC LIMIT $3 OFFSET $4"
     )))
     .bind(q.before)
     .bind(me.owner)
+    .bind(size + 1)
+    .bind(skip)
     .fetch_all(&a.db)
     .await?;
+    let total: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM argus.incident WHERE owner_id = $1 AND closed_at IS NOT NULL")
+            .bind(me.owner)
+            .fetch_one(&a.db)
+            .await?;
     let list = |rows: &[sqlx::postgres::PgRow]| rows.iter().map(view).collect::<sqlx::Result<Vec<_>>>();
+    let shown = past.len().min(size as usize);
     Ok(Data(json!({
         "open": list(&open)?,
-        "past": list(&past[..past.len().min(50)])?,
-        "more": past.len() > 50,
+        "past": list(&past[..shown])?,
+        "more": past.len() > shown,
+        "total": total,
     })))
 }
 

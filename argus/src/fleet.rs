@@ -69,6 +69,8 @@ pub(crate) struct Server {
     pub last_seen: i64,
     recent: VecDeque<Point>,
     mean: Mean,
+    /// 大概在地球上的哪里（纬度、经度），由它上报时的来处得知。
+    pub spot: Option<(f64, f64)>,
 }
 
 pub(crate) async fn load(db: &PgPool) -> sqlx::Result<Vec<Server>> {
@@ -98,6 +100,7 @@ pub(crate) async fn load(db: &PgPool) -> sqlx::Result<Vec<Server>> {
                     .map_or(0, OffsetDateTime::unix_timestamp),
                 recent: VecDeque::new(),
                 mean: Mean::default(),
+                spot: None,
             })
         })
         .collect()
@@ -113,6 +116,7 @@ impl Server {
                 last_seen: o.last_seen,
                 recent: o.recent,
                 mean: o.mean,
+                spot: o.spot,
                 ..self
             },
             None => self,
@@ -201,6 +205,9 @@ async fn report(State(a): State<Arc<Argus>>, headers: HeaderMap, Body(r): Body<R
             .ok_or(AppError::Credentials)?;
         s.state = r.state.sane();
         s.last_seen = t;
+        if s.spot.is_none() {
+            s.spot = a.atlas.visitor(&headers);
+        }
         s.mean.add(&s.state);
         s.recent.push_back(s.state.point(t));
         if s.recent.len() > RECENT {
@@ -233,6 +240,10 @@ async fn report(State(a): State<Arc<Argus>>, headers: HeaderMap, Body(r): Body<R
     }
     a.record(id, r.probes, t).await?;
     a.record_web(id, r.web, t).await?;
+    // 前一样已经记下了；这里失败不让探针重报，否则次数会算两遍
+    if let Err(e) = a.record_callers(id, r.callers, t).await {
+        tracing::warn!(error = %e, "recording where requests come from failed");
+    }
     Ok(Json(reply))
 }
 

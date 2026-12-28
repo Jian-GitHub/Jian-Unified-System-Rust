@@ -6,7 +6,7 @@
 //!
 //! 本文件：配置、内存里的世界（[`World`]）、从库里装载、后台的节拍。
 //! `session`：登录；`enroll`：一条命令登记机器；`ssh`：经 SSH 代装；`fleet`：服务器、探针上报、实时推送与历史；
-//! `services`：服务探测与可用率；`traffic`：流量图（Istio 的指标 + k8s 的 Pod）；`web`：图里 nginx 的那一段；`alerts`：规则、事件、通知（文字在 `note`）；
+//! `services`：服务探测与可用率；`traffic`：流量图（Istio 的指标 + k8s 的 Pod）；`web`：图里 nginx 的那一段；`origin`：请求来自哪些地方；`alerts`：规则、事件、通知（文字在 `note`）；
 //! `phone`：手机应用的登录与响铃。独立服务的组合根是 `main.rs`。
 
 pub mod alerts;
@@ -14,6 +14,7 @@ mod alias;
 pub mod enroll;
 pub mod fleet;
 mod note;
+mod origin;
 pub mod phone;
 pub mod services;
 pub mod session;
@@ -57,6 +58,10 @@ pub struct Config {
     pub agent_url: String,
     /// Prometheus 兼容的查询地址；给了才有“指标”这种探测，也才有流量图。
     pub metrics_url: Option<String>,
+    /// VictoriaLogs 的查询地址；给了，地球上才有经入口网关来的那些请求。
+    pub logs_url: Option<String>,
+    /// GeoLite2-City.mmdb 的路径；不给就说不出请求来自哪里。
+    pub geoip: Option<String>,
     /// k8s API 的地址。在集群里跑时不用写，按 ServiceAccount 自动连；写了是为了在外面调试（不带凭据）。
     pub kubernetes_url: Option<String>,
     /// Webhook 与邮件用的语言：zh en ja ko。手机按应用自己的。
@@ -84,6 +89,7 @@ pub struct Argus {
     pub(crate) prober: argus_agent::Prober,
     pub(crate) outside_prober: argus_agent::Prober,
     pub(crate) mesh: traffic::Mesh,
+    pub(crate) atlas: origin::Atlas,
     pub(crate) codes: phone::Codes,
     pub(crate) tries: ssh::Tries,
     world: Mutex<World>,
@@ -156,6 +162,7 @@ impl Argus {
             prober: argus_agent::Prober::new()?,
             outside_prober: argus_agent::Prober::outside()?,
             mesh: traffic::Mesh::new(config.kubernetes_url.as_deref())?,
+            atlas: origin::Atlas::open(config.geoip.as_deref())?,
             codes: phone::Codes::default(),
             tries: ssh::Tries::default(),
             http: client().build()?,
@@ -229,6 +236,7 @@ impl Argus {
             .merge(services::routes())
             .merge(alerts::routes())
             .merge(traffic::routes())
+            .merge(origin::routes())
             .merge(alias::routes())
             .merge(phone::routes())
             .merge(ssh::routes())
@@ -301,6 +309,7 @@ impl Argus {
         for sql in [
             "DELETE FROM argus.sample WHERE at < now() - interval '30 days'",
             "DELETE FROM argus.web WHERE at < now() - interval '8 days'",
+            "DELETE FROM argus.origin WHERE at < now() - interval '8 days'",
             "DELETE FROM argus.slot WHERE at < now() - interval '31 days'",
             "DELETE FROM argus.incident WHERE closed_at < now() - interval '180 days'",
             "DELETE FROM argus.phone WHERE seen_at < now() - interval '90 days'",

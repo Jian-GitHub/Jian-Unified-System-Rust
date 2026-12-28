@@ -88,7 +88,7 @@ spec:
             - { containerPort: 8080, name: http }
             - { containerPort: 9464, name: metrics }
           resources:
-            requests: { cpu: 20m, memory: 48Mi }
+            requests: { cpu: 20m, memory: 112Mi }   # 其中约 60Mi 是地理库
             limits: { cpu: 500m, memory: 256Mi }
           livenessProbe:
             httpGet: { path: /healthz, port: http }
@@ -97,7 +97,11 @@ spec:
             httpGet: { path: /readyz, port: http }
             periodSeconds: 10
           securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
-          volumeMounts: [{ name: config, mountPath: /etc/argus, readOnly: true }]
+          volumeMounts:
+            - { name: config, mountPath: /etc/argus, readOnly: true }
+            - { name: geoip, mountPath: /usr/share/geoip/GeoLite2-City.mmdb, readOnly: true }
       volumes:
         - name: config
           secret: { secretName: argus-config, defaultMode: 0440 }
+        - name: geoip                 # 与 apollo 用同一份
+          hostPath: { path: /harmoniacore/jus/GeoLite2-City.mmdb, type: File }

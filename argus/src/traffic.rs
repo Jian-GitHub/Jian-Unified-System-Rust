@@ -34,7 +34,7 @@ pub fn routes() -> Router<Arc<Argus>> {
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq, Hash)]
-enum Span {
+pub(crate) enum Span {
     #[serde(rename = "5m")]
     Minutes,
     #[serde(rename = "1h")]
@@ -49,7 +49,7 @@ enum Span {
 
 impl Span {
     /// 总秒数；曲线上一点代表的秒数。5 分钟的图太短，曲线仍画最近一小时。
-    fn span_and_step(self) -> (i64, i64) {
+    pub(crate) fn span_and_step(self) -> (i64, i64) {
         match self {
             Self::Minutes => (300, 30),
             Self::Hour => (3600, 30),
@@ -61,11 +61,11 @@ impl Span {
 }
 
 /// 图、归并用的服务表与 Pod，都是一次查询的结果。
-struct View {
+pub(crate) struct View {
     made: Instant,
     owner: i64,
     /// 看的人是不是集群的主人；不是就一条指标也不查。
-    cluster: bool,
+    pub cluster: bool,
     at: i64,
     nodes: BTreeSet<Node>,
     edges: Vec<Edge>,
@@ -179,7 +179,7 @@ impl Argus {
         })
     }
 
-    async fn view(&self, owner: i64, span: Span) -> AppResult<Arc<View>> {
+    pub(crate) async fn view(&self, owner: i64, span: Span) -> AppResult<Arc<View>> {
         let cached = || {
             let views = self.mesh.views.lock().expect("not poisoned");
             views.get(&(owner, span)).filter(|v| v.made.elapsed() < FRESH).cloned()
@@ -442,6 +442,22 @@ impl View {
         self.nodes.iter().cloned().chain(idle).collect()
     }
 
+    /// 这个服务背后是谁。
+    pub(crate) fn behind(&self, ns: &str, service: &str) -> Node {
+        let (ns, name) = (ns.to_owned(), service.to_owned());
+        self.known
+            .get(&(ns.clone(), name.clone()))
+            .cloned()
+            .unwrap_or(Node::Service(ns, name))
+    }
+
+    /// 从 `from` 出去的线是不是全都到 `to`。
+    pub(crate) fn only_to(&self, from: &Node, to: &str) -> bool {
+        let id = from.id();
+        let mut out = self.edges.iter().filter(|e| e.from == id).peekable();
+        out.peek().is_some() && out.all(|e| e.to == to)
+    }
+
     fn pods_of<'a>(&'a self, n: &'a Node) -> impl Iterator<Item = &'a Pod> {
         self.pods
             .iter()
@@ -449,7 +465,7 @@ impl View {
             .filter(move |p| p.live && matches!(n, Node::Workload(ns, name) if *ns == p.ns && *name == p.workload))
     }
 
-    fn describe(&self, w: &World, n: &Node) -> Value {
+    pub(crate) fn describe(&self, w: &World, n: &Node) -> Value {
         let id = n.id();
         let (ns, name) = n.place();
         // 站点与本机端口没有命名空间，归在它们所在的机器名下
@@ -492,8 +508,8 @@ impl View {
 }
 
 #[derive(Deserialize)]
-struct GraphReq {
-    range: Span,
+pub(crate) struct GraphReq {
+    pub range: Span,
 }
 
 async fn overview(State(a): State<Arc<Argus>>, me: Me, Query(q): Query<GraphReq>) -> AppResult<Data<Value>> {

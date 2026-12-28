@@ -24,6 +24,7 @@ axum.workspace = true
 base64.workspace = true
 futures-util.workspace = true
 hmac.workspace = true
+maxminddb.workspace = true
 rand_core.workspace = true
 reqwest.workspace = true
 russh.workspace = true

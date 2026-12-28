@@ -1,8 +1,10 @@
 //! 从 nginx 的配置与访问日志里读出流量：配置说每个站点叫什么、日志写在哪、哪段路径转给谁；日志说来了多少、答了什么。
 //!
-//! 探针在本机做完这些，只上报汇总（[`Hits`]）：站点、去向、状态码、次数、字节。访客地址、路径、来源、Cookie 都不离开那台机器。
+//! 探针在本机做完这些，只上报汇总：[`Hits`] 是站点、去向、状态码、次数、字节；[`Callers`] 是来客所在的网段与次数，
+//! 面板拿它查出国家与城市后就丢掉。完整的地址、路径、来源、Cookie 都不离开那台机器。
 
 use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +18,16 @@ pub struct Hits {
     pub code: u16,
     pub n: u64,
     pub bytes: u64,
+}
+
+/// 一段时间里，某站点从某个网段来了多少次，其中多少次答的是 4xx、5xx。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Callers {
+    pub site: String,
+    /// 见 [`block`]：抹掉了最后几位，认得出城市，认不出是谁。
+    pub block: IpAddr,
+    pub n: u64,
+    pub bad: u64,
 }
 
 /// 一个有自己日志文件的站点。
@@ -240,6 +252,88 @@ pub fn line(text: &str) -> Option<(&str, u16, u64)> {
     Some((path, code, bytes))
 }
 
+// ───────────────────────────── 来客 ─────────────────────────────
+
+/// 这一行是谁来的。经反向代理来的，行首写的是代理；日志末尾若多记了一段 `X-Forwarded-For`（nginx 自带的 `main` 就是），取那里的第一个。
+/// 只有对面确实是代理时才信它，谁都能自己写这个头。
+pub fn caller(text: &str) -> Option<IpAddr> {
+    let peer: IpAddr = text.split(' ').next()?.parse().ok()?;
+    let told = || {
+        text.trim_end()
+            .strip_suffix('"')?
+            .rsplit('"')
+            .next()?
+            .split(',')
+            .next()?
+            .trim()
+            .parse()
+            .ok()
+    };
+    Some(if inside(peer) || cloudflare(peer) {
+        told().unwrap_or(peer)
+    } else {
+        peer
+    })
+}
+
+/// 抹掉尾巴：IPv4 留 24 位，IPv6 留 48 位。
+pub fn block(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V4(v) => Ipv4Addr::from_bits(v.to_bits() & (!0 << 8)).into(),
+        IpAddr::V6(v) => Ipv6Addr::from_bits(v.to_bits() & (!0 << 80)).into(),
+    }
+}
+
+/// 自己人：内网、本机、运营商的共享地址，不在地图上的任何地方。
+pub fn inside(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v) => {
+            let shared = v.octets()[0] == 100 && v.octets()[1] & 0xc0 == 64;
+            v.is_private() || v.is_loopback() || v.is_link_local() || v.is_unspecified() || shared
+        }
+        IpAddr::V6(v) => v.is_loopback() || v.is_unspecified() || v.is_unique_local() || v.is_unicast_link_local(),
+    }
+}
+
+/// Cloudflare 的边缘节点（<https://www.cloudflare.com/ips/>，几年才动一次）。来自这里的请求，看得见的是离访客最近的机房，不是访客。
+pub fn cloudflare(ip: IpAddr) -> bool {
+    const V4: [([u8; 4], u32); 15] = [
+        ([173, 245, 48, 0], 20),
+        ([103, 21, 244, 0], 22),
+        ([103, 22, 200, 0], 22),
+        ([103, 31, 4, 0], 22),
+        ([141, 101, 64, 0], 18),
+        ([108, 162, 192, 0], 18),
+        ([190, 93, 240, 0], 20),
+        ([188, 114, 96, 0], 20),
+        ([197, 234, 240, 0], 22),
+        ([198, 41, 128, 0], 17),
+        ([162, 158, 0, 0], 15),
+        ([104, 16, 0, 0], 13),
+        ([104, 24, 0, 0], 14),
+        ([172, 64, 0, 0], 13),
+        ([131, 0, 72, 0], 22),
+    ];
+    const V6: [(u16, u16, u32); 7] = [
+        (0x2400, 0xcb00, 32),
+        (0x2606, 0x4700, 32),
+        (0x2803, 0xf800, 32),
+        (0x2405, 0xb500, 32),
+        (0x2405, 0x8100, 32),
+        (0x2a06, 0x98c0, 29),
+        (0x2c0f, 0xf248, 32),
+    ];
+    match ip.to_canonical() {
+        IpAddr::V4(v) => V4
+            .iter()
+            .any(|(net, bits)| (v.to_bits() ^ Ipv4Addr::from(*net).to_bits()) >> (32 - bits) == 0),
+        IpAddr::V6(v) => V6.iter().any(|(a, b, bits)| {
+            let net = Ipv6Addr::new(*a, *b, 0, 0, 0, 0, 0, 0);
+            (v.to_bits() ^ net.to_bits()) >> (128 - bits) == 0
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,6 +421,45 @@ mod tests {
         assert_eq!(line(l), Some(("", 400, 150)));
         for bad in ["", "{\"status\":200}", "a [b] \"GET / HTTP/1.1\" x 1", "a [b] \"GET /"] {
             assert_eq!(line(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn callers_are_blurred_and_relays_are_seen_through() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let row = |peer: &str, tail: &str| format!("{peer} - - [x] \"GET / HTTP/1.1\" 200 10 \"-\" \"Mozilla\"{tail}");
+        assert_eq!(caller(&row("81.2.69.142", "")), Some(ip("81.2.69.142")));
+        assert_eq!(
+            caller(&row("81.2.69.142", " \"9.9.9.9\"")),
+            Some(ip("81.2.69.142")),
+            "直接来的，不信它自称是谁"
+        );
+        assert_eq!(
+            caller(&row("172.68.1.2", " \"81.2.69.142, 172.68.1.2\"")),
+            Some(ip("81.2.69.142"))
+        );
+        assert_eq!(
+            caller(&row("172.68.1.2", "")),
+            Some(ip("172.68.1.2")),
+            "没记下来，就只知道是代理"
+        );
+        assert_eq!(caller("garbage"), None);
+        assert_eq!(block(ip("81.2.69.142")), ip("81.2.69.0"));
+        assert_eq!(block(ip("::ffff:81.2.69.142")), ip("81.2.69.0"));
+        assert_eq!(block(ip("2001:db8:1:2::9")), ip("2001:db8:1::"));
+        for far in ["104.16.0.1", "172.71.255.255", "2606:4700::1", "2a06:98c7::1"] {
+            assert!(cloudflare(ip(far)) && !inside(ip(far)), "{far}");
+        }
+        assert!(!cloudflare(ip("104.32.0.1")) && !cloudflare(ip("2001:db8::1")));
+        for near in [
+            "10.0.0.1",
+            "127.0.0.1",
+            "100.64.0.1",
+            "::1",
+            "fd00::1",
+            "::ffff:192.168.1.1",
+        ] {
+            assert!(inside(ip(near)), "{near}");
         }
     }
 }

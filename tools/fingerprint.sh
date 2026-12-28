@@ -23,7 +23,8 @@ extras() {
     # hermes::db 把全部 schema 的迁移编进每个链接它的二进制，所以列整个 migrations 目录。
     jquantum) echo deploy/jquantum-api.Dockerfile migrations ;;
     hephaestus) echo deploy/hephaestus.Dockerfile migrations ;;
-    argus) echo deploy/argus.Dockerfile deploy/argus-agent/install.sh migrations ;;
+    # 镜像里带着探针的安装包，探针变了镜像也要变。
+    argus) echo deploy/argus.Dockerfile deploy/argus-agent/install.sh argus-agent/ migrations ;;
     apollo) echo deploy/apollo.Dockerfile migrations ;;
   esac
 }

@@ -56,6 +56,9 @@ pub struct Config {
     pub cluster_owner: Option<u64>,
     /// 机器直达本服务的地址（不经前端的代理）：探针上报、登记，也从这里取安装脚本。
     pub agent_url: String,
+    /// 探针安装包所在的目录，镜像里自带。
+    #[serde(default = "default_agent_dir")]
+    pub agent_dir: String,
     /// Prometheus 兼容的查询地址；给了才有“指标”这种探测，也才有流量图。
     pub metrics_url: Option<String>,
     /// VictoriaLogs 的查询地址；给了，地球上才有经入口网关来的那些请求。
@@ -75,6 +78,9 @@ pub struct Config {
 fn default_client() -> String {
     "argus".into()
 }
+fn default_agent_dir() -> String {
+    "/usr/local/share/argus-agent".into()
+}
 fn default_language() -> String {
     "zh".into()
 }
@@ -92,6 +98,7 @@ pub struct Argus {
     pub(crate) atlas: origin::Atlas,
     pub(crate) codes: phone::Codes,
     pub(crate) tries: ssh::Tries,
+    pub(crate) downloads: enroll::Downloads,
     world: Mutex<World>,
     /// 每个节拍的时刻；打开着的浏览器各自据此取自己那一帧。
     pub(crate) live: watch::Sender<i64>,
@@ -165,6 +172,7 @@ impl Argus {
             atlas: origin::Atlas::open(config.geoip.as_deref())?,
             codes: phone::Codes::default(),
             tries: ssh::Tries::default(),
+            downloads: enroll::Downloads::open(&config.agent_dir),
             http: client().build()?,
             outside: argus_agent::public_only(client()).build()?,
             world: Mutex::new(World {

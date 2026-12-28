@@ -1,7 +1,8 @@
 # 机器上的探针 argus-agent：静态二进制（musl），任何发行版都能跑。在各架构的原生 runner 上构建。
-# 产物放在一个滚动的 Release `argus-agent` 里，deploy/argus-agent/install.sh 从那里下载：
+# 每个内容指纹（tools/fingerprint.sh argus-agent）一个 Release argus-agent-fp-<指纹>；argus 镜像按指纹取走，由面板发给各机器。
+# 另有一个滚动的 Release `argus-agent` 指向最新一份。产物：
 #   argus-agent-<x86_64|aarch64>-linux.tar.gz 与 .sha256
-# 内容指纹（tools/fingerprint.sh argus-agent）没变就不重新构建；每个指纹另留一个 Release argus-agent-fp-<指纹>，供回退。
+# 指纹没变就不重新构建。
 name: argus-agent
 
 on:

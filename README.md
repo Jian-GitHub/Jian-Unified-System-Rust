@@ -245,7 +245,8 @@ otlp_endpoint = "http://otel-collector.observability:4318"
 
 机器上的探针：`curl -fsSL <agent_url>/install.sh | sudo sh`，每台机器都是这一条，要求 systemd。它会要一枚 Apollo 令牌
 （作用域含 Argus）；命令与去生成令牌的链接都在面板的“添加服务器”里，那里也能改用 SSH 代装（鉴权见规格 §2）。脚本是
-`deploy/argus-agent/install.sh`，编进 argus 的镜像；二进制由 `.github/workflows/argus-agent.yml` 构建，x86_64 与 aarch64，静态链接。
+`deploy/argus-agent/install.sh`，编进 argus 的镜像；二进制由 `.github/workflows/argus-agent.yml` 构建
+（x86_64 与 aarch64，静态链接），也装在 argus 的镜像里，由面板给出，机器不用连 GitHub。
 再跑一次就是升级，`| sudo sh -s -- --uninstall` 卸载干净。机器上有 nginx 时，脚本会问要不要把它的站点画进流量图
 （多一项读文件的权限，见规格 §4）。
 

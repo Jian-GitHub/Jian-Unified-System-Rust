@@ -9,7 +9,8 @@
 # 卸载：
 #   curl -fsSL https://<面板的机器入口>/install.sh | sudo sh -s -- --uninstall
 #
-# 只做这些事：下载静态二进制到 /usr/local/bin/argus-agent（校验 SHA-256），密钥写进 /etc/argus-agent.env（只有 root 可读），
+# 只连面板，不连别处。
+# 只做这些事：从面板下载静态二进制到 /usr/local/bin/argus-agent（校验 SHA-256），密钥写进 /etc/argus-agent.env（只有 root 可读），
 # 装一个 systemd 服务。探针以临时的无特权用户运行，不监听端口，不执行面板发来的命令；不碰 sshd、防火墙与任何已有的用户。
 # 只有选了 nginx，探针才多一项“能读任何文件”的权限（访问日志通常只有 root 与 nginx 自己可读），此时家目录、口令与 SSH 密钥
 # 对它不可见；它不改 nginx 的配置，也不需要重载。
@@ -18,7 +19,6 @@ set -eu
 # 面板给出脚本时把下一行填成自己的地址（argus/src/enroll.rs）。
 PANEL=
 ARGUS_URL=${ARGUS_URL:-$PANEL}
-RELEASE=${ARGUS_RELEASE:-https://github.com/Jian-GitHub/Jian-Unified-System-Rust/releases/download/argus-agent}
 BIN=/usr/local/bin/argus-agent
 ENV=/etc/argus-agent.env
 UNIT=/etc/systemd/system/argus-agent.service
@@ -65,6 +65,8 @@ if [ -z "$key" ] && [ -f "$ENV" ]; then
     # 旧面板没有这个入口，或面板此刻不在：密钥照旧，只升级
     *) key=$old ARGUS_URL=$url; echo "argus-agent: could not ask the panel, keeping the key" ;;
   esac
+  # 上次登记了却没装完：接着装，该问的照样问
+  if [ ! -x "$BIN" ] && someone; then asked=yes; fi
 fi
 case "$ARGUS_URL" in https://* | http://*) ;; *) die "ARGUS_URL must start with https://" ;; esac
 [ -n "$key" ] || key=${ARGUS_NEW_KEY:-}
@@ -124,6 +126,7 @@ case "$nginx" in
   *) die "ARGUS_NGINX must be yes, no or an absolute path" ;;
 esac
 [ -z "$nginx" ] || [ -f "$nginx" ] || die "$nginx does not exist"
+keep "$nginx"
 
 case "$(uname -m)" in
   x86_64 | amd64) arch=x86_64 ;;
@@ -132,15 +135,15 @@ case "$(uname -m)" in
 esac
 
 file=argus-agent-$arch-linux.tar.gz
-curl -fsSL --retry 3 -o "$tmp/$file" "$RELEASE/$file"
-curl -fsSL --retry 3 -o "$tmp/$file.sha256" "$RELEASE/$file.sha256"
+for f in "$file" "$file.sha256"; do
+  curl -fsSL --connect-timeout 15 --max-time 300 --retry 3 -o "$tmp/$f" "$ARGUS_URL/agent/v1/download/$f" ||
+    die "cannot download the agent from $ARGUS_URL. This machine is already registered: run the same command again, no token needed"
+done
 (cd "$tmp" && sha256sum -c "$file.sha256" >/dev/null) || die "checksum mismatch; try again in a minute"
 tar -xzf "$tmp/$file" -C "$tmp" argus-agent
 "$tmp/argus-agent" --version
 install -m 0755 "$tmp/argus-agent" "$BIN.new"
 mv "$BIN.new" "$BIN"
-
-keep "$nginx"
 
 caps=CAP_NET_RAW
 hidden=

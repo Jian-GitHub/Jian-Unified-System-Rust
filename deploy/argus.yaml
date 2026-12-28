@@ -1,6 +1,6 @@
 # Argus：服务器与服务监控面板的后端。登录经 Apollo 的内部接口 apollo-internal:8081；面板与探针共用一个端口：
 #   /api/v1/…            浏览器（经 Cloudflare Pages 上前端的 /api 代理）
-#   /agent/v1/…、/install.sh   各机器（直达；上报用机器的密钥，登记用 Apollo 令牌，安装脚本谁都能取）
+#   /agent/v1/…、/install.sh   各机器（直达；上报用机器的密钥，登记用 Apollo 令牌，安装脚本与探针的安装包谁都能取）
 #
 # 从零上线的步骤（每一步都可单独回退）：
 #   1. Apollo 的 [[apollo.sso_clients]] 加 id = "argus"、redirect_uris = ["https://<面板域名>/api/v1/auth/callback"]、scope = 4；

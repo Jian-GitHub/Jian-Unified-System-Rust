@@ -20,6 +20,7 @@ on:
       - "migrations/**"
       - "deploy/Dockerfile"
       - "deploy/*.Dockerfile"
+      - "deploy/argus-agent/install.sh"
       - "tools/fingerprint.sh"
       - ".github/workflows/image.yml"
 
@@ -59,6 +60,7 @@ jobs:
       tag: ${{ steps.plan.outputs.tag }}
       images: ${{ steps.plan.outputs.images }}
       build: ${{ steps.plan.outputs.build }}
+      agent: ${{ steps.plan.outputs.agent }}
     steps:
       - uses: actions/checkout@v4
 
@@ -106,6 +108,7 @@ jobs:
             echo "tag=$tag"
             echo "images=$images"
             echo "build=$build"
+            echo "agent=$(tools/fingerprint.sh argus-agent)"   # argus 镜像里带的探针
           } >> "$GITHUB_OUTPUT"
 
   build:
@@ -146,7 +149,9 @@ jobs:
           tags: |
             ${{ matrix.image }}:fp-${{ matrix.fp }}
             ${{ matrix.image }}:${{ needs.plan.outputs.tag }}
-          build-args: FINGERPRINT=${{ matrix.fp }}
+          build-args: |
+            FINGERPRINT=${{ matrix.fp }}
+            AGENT=${{ needs.plan.outputs.agent }}
           labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
           cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=${{ matrix.image }}-${{ matrix.arch }}
@@ -168,7 +173,9 @@ jobs:
           context: .
           file: ${{ matrix.dockerfile }}
           platforms: linux/${{ matrix.arch }}
-          build-args: FINGERPRINT=${{ matrix.fp }}
+          build-args: |
+            FINGERPRINT=${{ matrix.fp }}
+            AGENT=${{ needs.plan.outputs.agent }}
           labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
           provenance: false
           outputs: type=image,name=${{ env.REGISTRY }}/${{ matrix.image }},push-by-digest=true,name-canonical=true,push=true

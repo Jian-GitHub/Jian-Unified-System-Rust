@@ -415,6 +415,9 @@ async fn the_whole_story() {
     let (mine, me) = register(&site, &db).await;
     let (theirs, them) = register(&site, &db).await;
     let (prometheus, kubernetes) = (serve(prometheus()).await, serve(kubernetes()).await);
+    let agent_dir = std::env::temp_dir().join(format!("argus-agent-{}", std::process::id()));
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::write(agent_dir.join("argus-agent-x86_64-linux.tar.gz"), "agent").unwrap();
     let config = Config {
         client_id: "argus".into(),
         authorize_url: "https://id.test/authorize".into(),
@@ -422,6 +425,7 @@ async fn the_whole_story() {
         state_secret: "x".repeat(32),
         cluster_owner: Some(me),
         agent_url: "https://api.a.test".into(),
+        agent_dir: agent_dir.to_str().unwrap().into(),
         metrics_url: Some(prometheus),
         logs_url: Some(serve(logs()).await),
         geoip: Some(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/GeoLite2-City-Test.mmdb").into()),

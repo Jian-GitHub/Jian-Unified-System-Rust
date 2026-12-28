@@ -174,5 +174,6 @@ mod tests {
         .unwrap();
         assert_eq!((c.max_connections, c.listen.port()), (4, 8080));
         assert_eq!((c.argus.client_id.as_str(), c.argus.language.as_str()), ("argus", "zh"));
+        assert_eq!(c.argus.agent_dir, "/usr/local/share/argus-agent");
     }
 }

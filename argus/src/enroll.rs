@@ -7,10 +7,14 @@
 //! - 编辑里“更换密钥”给出的命令（`fleet::rekey`）：直接带着密钥。
 //!
 //! 脚本编进本服务，由 `/install.sh` 给出，面板的地址已经填好，所以命令很短，脚本与面板的版本也总是一致。
+//! 探针的安装包装在同一个镜像里，由 [`DOWNLOAD_ROUTE`] 给出：机器只要连得上面板就装得了，不用去 GitHub。
 
+use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use axum::Router;
+use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -29,11 +33,13 @@ const SCRIPT: &str = include_str!("../../deploy/argus-agent/install.sh");
 const PANEL_LINE: &str = "\nPANEL=\n";
 pub const ENROLL_ROUTE: &str = "/agent/v1/enroll";
 pub const KEY_ROUTE: &str = "/agent/v1/key";
+pub const DOWNLOAD_ROUTE: &str = "/agent/v1/download/{file}";
 
 /// 机器来的请求：身份是令牌或密钥，不是会话。
 pub fn agent_routes() -> Router<Arc<Argus>> {
     Router::new()
         .route("/install.sh", activity("argus.agent.script", get(install_sh)))
+        .route(DOWNLOAD_ROUTE, activity("argus.agent.download", get(download)))
         .route(ENROLL_ROUTE, activity("argus.agent.enroll", post(enroll)))
         .route(KEY_ROUTE, activity("argus.agent.key", get(known)))
 }
@@ -60,6 +66,39 @@ async fn install_sh(State(a): State<Arc<Argus>>) -> impl IntoResponse {
         ],
         script(&a.config.agent_url),
     )
+}
+
+/// 探针的安装包：每种架构一个压缩包和它的 SHA-256。启动时读进内存（共几 MB），同时来多少台机器都只有这一份。
+pub(crate) struct Downloads(HashMap<String, Bytes>);
+
+impl Downloads {
+    /// 缺了哪个就少哪个，不耽误面板启动：本地开发时整个目录都没有。
+    pub(crate) fn open(dir: &str) -> Self {
+        let mut files = HashMap::new();
+        for arch in ["x86_64", "aarch64"] {
+            for end in ["", ".sha256"] {
+                let name = format!("argus-agent-{arch}-linux.tar.gz{end}");
+                match std::fs::read(Path::new(dir).join(&name)) {
+                    Ok(b) => drop(files.insert(name, b.into())),
+                    Err(e) => tracing::warn!(dir, file = name, error = %e, "agent download is missing"),
+                }
+            }
+        }
+        Self(files)
+    }
+}
+
+async fn download(
+    State(a): State<Arc<Argus>>,
+    axum::extract::Path(file): axum::extract::Path<String>,
+) -> AppResult<Response> {
+    let body = a.downloads.0.get(&file).cloned().ok_or(AppError::NotFound)?;
+    // 不让 Cloudflare 按扩展名缓存：升级后新的校验和会对上旧的压缩包
+    let headers = [
+        (header::CONTENT_TYPE, "application/octet-stream"),
+        (header::CACHE_CONTROL, "no-store"),
+    ];
+    Ok((headers, body).into_response())
 }
 
 pub(crate) fn bearer(headers: &HeaderMap) -> AppResult<&str> {
@@ -199,6 +238,16 @@ pub(crate) mod tests {
             .unwrap()
             .to_bytes();
         assert!(String::from_utf8_lossy(&script).contains("PANEL='https://api.a.test'"));
+
+        let fetch = async |file: &str| {
+            let r = Request::get(format!("/agent/v1/download/{file}"));
+            let r = app.clone().oneshot(r.body(HttpBody::empty()).unwrap()).await.unwrap();
+            (r.status(), r.into_body().collect().await.unwrap().to_bytes())
+        };
+        let file = "argus-agent-x86_64-linux.tar.gz";
+        assert_eq!(fetch(file).await, (StatusCode::OK, "agent".into()));
+        assert_eq!(fetch("argus-agent-aarch64-linux.tar.gz").await.0, StatusCode::NOT_FOUND);
+        assert_eq!(fetch("..%2Fsecret").await.0, StatusCode::NOT_FOUND, "只给名单上的");
 
         let narrow = account("GenerateSubsystemToken", json!({ "name": "q", "scope": [1] })).await;
         let denied = ask("POST", ENROLL_ROUTE, narrow["value"].as_str().unwrap()).await;

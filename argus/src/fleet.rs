@@ -21,6 +21,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 use time::{Date, OffsetDateTime};
 
+use crate::origin::{self, Home};
 use crate::session::Me;
 use crate::{Argus, now, random_hex, room};
 
@@ -69,8 +70,8 @@ pub(crate) struct Server {
     pub last_seen: i64,
     recent: VecDeque<Point>,
     mean: Mean,
-    /// 大概在地球上的哪里（纬度、经度），由它上报时的来处得知。
-    pub spot: Option<(f64, f64)>,
+    /// 由它上报时的地址查出的国家与地方；画在哪里看 [`Server::home`]。
+    spot: Option<Home>,
 }
 
 pub(crate) async fn load(db: &PgPool) -> sqlx::Result<Vec<Server>> {
@@ -121,6 +122,11 @@ impl Server {
             },
             None => self,
         }
+    }
+
+    /// 画在地球上的哪里（纬度、经度）。
+    pub(crate) fn home(&self) -> Option<(f64, f64)> {
+        origin::home(&self.region, self.spot.as_ref())
     }
 
     fn view(&self, t: i64) -> Value {

@@ -835,6 +835,11 @@ async fn the_whole_story() {
     ];
     assert_eq!(hits, want, "Cloudflare 的机房与内网不算地方");
     assert!(!o.to_string().contains("81.2.69"), "访客的地址不给界面");
+    assert_eq!(
+        (&o["homes"][0]["lat"], &o["homes"][0]["lon"]),
+        (&json!(35.69), &json!(139.69)),
+        "地址查不出时画在国家码的首都"
+    );
     let theirs = stranger.get("/api/v1/traffic/origins?range=1h").await;
     assert_eq!((&theirs["hits"], &theirs["homes"]), (&json!([]), &json!([])));
 

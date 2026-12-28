@@ -101,11 +101,32 @@ impl Atlas {
         }
     }
 
-    /// 经 Cloudflare 来的这个请求，来客在哪里。
-    pub(crate) fn visitor(&self, headers: &HeaderMap) -> Option<(f64, f64)> {
+    /// 经 Cloudflare 来的这个请求，来客在哪个国家的哪里。
+    pub(crate) fn visitor(&self, headers: &HeaderMap) -> Option<Home> {
         let ip = headers.get("cf-connecting-ip")?.to_str().ok()?.parse().ok()?;
-        self.spot(ip).map(|s| (s.lat, s.lon))
+        self.spot(ip).map(|s| (s.country, (s.lat, s.lon)))
     }
+}
+
+/// 一台服务器的地址查出来的地方：国家码，（纬度，经度）。
+pub(crate) type Home = (String, (f64, f64));
+
+/// 服务器画在地球上的哪里。国家码说了算，它可以由人改；地址查出来的只在国家对得上时才用，因为它更细：
+/// 机房的地址常被地理库算到公司注册的国家去。对不上就画在那个国家的首都。
+pub(crate) fn home(region: &str, found: Option<&Home>) -> Option<(f64, f64)> {
+    match found {
+        Some((land, at)) if region.is_empty() || region == land => Some(*at),
+        _ => capital(region).or(found.map(|f| f.1)),
+    }
+}
+
+fn capital(region: &str) -> Option<(f64, f64)> {
+    let mut at = include_str!("../data/capitals.txt")
+        .lines()
+        .find_map(|l| l.strip_prefix(region)?.strip_prefix(' '))?
+        .split(' ')
+        .map(|n| n.parse().ok());
+    Some((at.next()??, at.next()??))
 }
 
 /// 入口网关：所在的命名空间与名字。
@@ -301,7 +322,7 @@ async fn origins(State(a): State<Arc<Argus>>, me: Me, Query(q): Query<GraphReq>)
         "at": at, "configured": a.atlas.geo.is_some(), "partial": partial,
         "nodes": who.iter().map(|n| v.describe(&w, n)).collect::<Vec<_>>(),
         "places": spots.values().map(|s| json!({ "id": s.id, "country": s.country, "names": s.names, "lat": s.lat, "lon": s.lon })).collect::<Vec<_>>(),
-        "homes": homes.filter_map(|s| Some(json!({ "name": s.name, "lat": s.spot?.0, "lon": s.spot?.1 }))).collect::<Vec<_>>(),
+        "homes": homes.filter_map(|s| s.home().map(|(lat, lon)| json!({ "name": s.name, "lat": lat, "lon": lon }))).collect::<Vec<_>>(),
         // [谁（nodes 里的第几个）, 地方, 次数, 其中没答好的]
         "hits": tally.iter().map(|((n, p), (hits, bad))| (index[n], *p, *hits, *bad)).collect::<Vec<_>>(),
     })))
@@ -318,5 +339,21 @@ mod tests {
         assert_eq!(upstream("outbound|8080||shop.jus.svc.cluster.local;"), shop);
         assert_eq!(upstream("BlackHoleCluster"), None);
         assert_eq!(upstream("outbound|443||example.com"), None);
+    }
+
+    #[test]
+    fn the_region_decides_where_a_server_stands() {
+        let (ashburn, osaka) = (("US".to_owned(), (39.0, -77.5)), ("JP".to_owned(), (34.7, 135.5)));
+        let tokyo = Some((35.69, 139.69));
+        assert_eq!(home("JP", Some(&ashburn)), tokyo, "地址查错了国家");
+        assert_eq!(home("JP", Some(&osaka)), Some(osaka.1), "国家对得上就用更细的");
+        assert_eq!(home("JP", None), tokyo);
+        assert_eq!(home("", Some(&ashburn)), Some(ashburn.1));
+        assert_eq!(home("AQ", Some(&ashburn)), Some(ashburn.1), "没有首都");
+        assert_eq!(home("", None), None);
+        for l in include_str!("../data/capitals.txt").lines().skip(1) {
+            let (lat, lon) = capital(&l[..2]).expect(l);
+            assert!(lat.abs() <= 90.0 && lon.abs() <= 180.0, "{l}");
+        }
     }
 }

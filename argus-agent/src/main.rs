@@ -221,6 +221,20 @@ struct Machine {
     last: Option<(Instant, u64, u64)>,
 }
 
+/// 几个物理核心。Linux 看每个线程与谁同在一核（ARM 的 cpuinfo 里没有这一项）；别的系统问 sysinfo。说不出就是 0。
+fn physical_cores() -> u32 {
+    let cores: std::collections::HashSet<String> = std::fs::read_dir("/sys/devices/system/cpu")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| std::fs::read_to_string(e.path().join("topology/thread_siblings_list")).ok())
+        .collect();
+    match cores.len() {
+        0 => System::physical_core_count().unwrap_or(0) as u32,
+        n => n as u32,
+    }
+}
+
 impl Machine {
     fn new() -> Self {
         let mut sys = System::new();
@@ -247,6 +261,7 @@ impl Machine {
             arch: System::cpu_arch(),
             cpu: cpu.unwrap_or_default(),
             cores: self.sys.cpus().len() as u32,
+            physical: physical_cores(),
             mem_total: self.sys.total_memory(),
             swap_total: self.sys.total_swap(),
             disk_total,
@@ -381,6 +396,7 @@ mod tests {
     fn this_machine_can_be_read() {
         let mut m = Machine::new();
         let (h, s) = (m.host(), m.state());
+        assert!((1..=h.cores).contains(&h.physical), "{h:?}");
         assert!(h.cores > 0 && h.mem_total > 0 && h.boot > 0, "{h:?}");
         assert!(s.mem > 0 && s.procs > 0 && s.mem <= h.mem_total, "{s:?}");
     }

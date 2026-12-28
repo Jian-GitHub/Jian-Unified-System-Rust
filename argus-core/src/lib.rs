@@ -28,7 +28,10 @@ pub struct Host {
     pub kernel: String,
     pub arch: String,
     pub cpu: String,
+    /// 线程数，也就是系统看到几个 CPU。
     pub cores: u32,
+    /// 物理核心数；旧探针不报，或虚拟机不说，就是 0。
+    pub physical: u32,
     pub mem_total: u64,
     pub swap_total: u64,
     pub disk_total: u64,
